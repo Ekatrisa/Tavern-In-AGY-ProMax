@@ -662,6 +662,8 @@ export function AppView() {
     ((text: string, origin?: { source?: 'ui' | 'im'; imTarget?: ImTargetRef }) => Promise<void>) | null
   >(null);
 
+  const imPendingRef = useRef(pendingSend);
+  imPendingRef.current = pendingSend;
   useEffect(() => {
     if (!imRelayActive) return;
     let cancelled = false;
@@ -672,7 +674,8 @@ export function AppView() {
       const app = appRef.current;
       if (app && !sendingRef.current) {
         try {
-          const res = await callAppTool(app, 'story_app_im_poll_inbox', {});
+          // While a local turn is pending keep our heartbeat without taking off the queue.
+          const res = await callAppTool(app, 'story_app_im_poll_inbox', { takeMessage: !imPendingRef.current });
           const sc = res?.structuredContent as
             | { message?: ImQueuedInboundMessage | null; imBridgeStatus?: ImBridgeStatusSummary }
             | undefined;
@@ -680,7 +683,7 @@ export function AppView() {
             if (sc.imBridgeStatus) {
               setData((prev) => (prev ? { ...prev, imBridgeStatus: sc.imBridgeStatus } : prev));
             }
-            if (sc.message && !pendingSend && !sendingRef.current && sendTextToChatRef.current) {
+            if (sc.message && !imPendingRef.current && !sendingRef.current && sendTextToChatRef.current) {
               setStatusMsg(`收到外部 IM 指令（${sc.message.provider}），正在触发演绎...`);
               void sendTextToChatRef.current(sc.message.text, {
                 source: 'im',
@@ -698,7 +701,7 @@ export function AppView() {
         }
       }
       if (!cancelled) {
-        timer = window.setTimeout(pollInbox, pendingSend ? 5000 : 2500);
+        timer = window.setTimeout(pollInbox, imPendingRef.current ? 5000 : 2500);
       }
     };
 
@@ -707,7 +710,7 @@ export function AppView() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [imRelayActive, pendingSend]);
+  }, [imRelayActive]);
 
   async function callTool(
     name: string, args: Record<string, unknown>, options?: { throwOnError?: boolean },
@@ -807,7 +810,7 @@ export function AppView() {
     origin?: { source?: 'ui' | 'im'; imTarget?: ImTargetRef },
   ) {
     const text = rawText.trim();
-    if (!text || sendingRef.current) return;
+    if (!text || sendingRef.current || pendingSend) return;
     const app = appRef.current;
     if (!app || !canMessage) {
       setStatusMsg('左侧尚未建立对话：请先在左侧发送第一句，再重开或刷新此面板以启用直聊。');
@@ -2685,7 +2688,7 @@ export function AppView() {
               <button
                 id="send_but"
                 className="btn btn-primary composer-send"
-                disabled={!canMessage}
+                disabled={!canMessage || Boolean(pendingSend)}
                 style={{ opacity: composerText.trim() ? 1 : 0.65 }}
                 onClick={() => sendTextToChat(composerRef.current?.value ?? composerTextRef.current)}
               >
@@ -2700,6 +2703,7 @@ export function AppView() {
                     className="input"
                     style={{ padding: '2px 6px', fontSize: 11, height: 24, width: 'auto', minWidth: 96 }}
                     value={data.activeChatSlot || 'default'}
+                    disabled={Boolean(pendingSend)}
                     onChange={(e) =>
                       callTool('story_app_switch_chat_slot', { slotId: e.target.value }).then(() =>
                         setStatusMsg('已切换至选定存档'),
@@ -2718,6 +2722,7 @@ export function AppView() {
                   <button
                     className="btn btn-xs"
                     style={{ whiteSpace: 'nowrap' }}
+                    disabled={Boolean(pendingSend)}
                     onClick={async () => {
                       await callTool('story_app_new_chat_slot', {});
                       setStatusMsg('已开启新存档（旧记录完好保留，随时可在下拉栏切回）');
@@ -2737,6 +2742,7 @@ export function AppView() {
                     <input
                       type="file"
                       accept=".jsonl,application/x-ndjson,text/plain"
+                      disabled={Boolean(pendingSend)}
                       style={{ display: 'none' }}
                       onChange={handleImportChatHistory}
                     />
@@ -2814,7 +2820,7 @@ export function AppView() {
                       <div className="row">
                         <button
                           className={`btn ${isActive ? 'btn-primary' : ''}`}
-                          disabled={regexBusy}
+                          disabled={regexBusy || Boolean(pendingSend)}
                           onClick={() =>
                             callTool('story_app_update_config', {
                               activeCardId: isActive ? null : card.id,
@@ -3963,6 +3969,7 @@ export function AppView() {
                     <strong>多周目存档管理（{activeCard.name}）</strong>
                     <button
                       className="btn btn-xs btn-primary"
+                      disabled={Boolean(pendingSend)}
                       onClick={async () => {
                         await callTool('story_app_new_chat_slot', {});
                         setStatusMsg('已开启新周目（旧周目记录完好保留）');
@@ -3983,6 +3990,7 @@ export function AppView() {
                           {!isCurrent && (
                             <button
                               className="btn btn-xs"
+                              disabled={Boolean(pendingSend)}
                               onClick={() =>
                                 callTool('story_app_switch_chat_slot', { slotId: slot.slotId })
                               }

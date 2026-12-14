@@ -1,5 +1,6 @@
 import { isDirectMain } from './is-direct-main.js';
 import { activePersonaSignature, readTurnPersona } from '../core/user-personas.js';
+import { formatTurnHandoff } from '../core/story-turn-handoff.js';
 import { TavernStorage } from '../core/storage.js';
 import { assembleSessionStart, splitIntoInjectChunks } from '../core/prompt-assembler.js';
 import { hasEjsInAssets, initEjsSandbox } from '../core/ejs-engine.js';
@@ -49,6 +50,7 @@ export function handleSessionStart(
   const session = storage.getSession(convId);
   // Sync latest live state & MVU statData written by MCP server ('default' shared store)
   let pendingDirectorInput = '';
+  let turnId: string | undefined;
   let scriptInjectedPrompts: ScriptInjectedPrompt[] | undefined;
   const shared = convId === 'default' ? session : storage.getSession('default');
   if (convId !== 'default') {
@@ -89,6 +91,7 @@ export function handleSessionStart(
     const dispatchedPersona = pendingDirectorInput === shared.lastUserInputForCommit
       ? readTurnPersona(shared, resolveStoryKey(card.id, config.activeChatSlots?.[card.id])) : undefined;
     if (dispatchedPersona) {
+      turnId = shared.lastIssuedCommitId;
       config = { ...config, userName: dispatchedPersona.userName, userPersona: dispatchedPersona.userPersona };
     }
     scriptInjectedPrompts = shared.pendingDirectorScriptPrompts;
@@ -198,6 +201,8 @@ export function handleSessionStart(
   session.variables = bundle.variables;
   session.statData = bundle.statData;
   session.sessionStartCardId = card.id;
+  session.sessionStartStoryKey = resolveStoryKey(card.id, config.activeChatSlots?.[card.id]);
+  session.sessionStartContextEpoch = shared.storyContextEpoch;
   session.sessionStartPresetId = preset?.id ?? '';
   session.sessionStartPersonaSignature = activePersonaSignature(config);
   if (config.enablePostHistoryInjection) {
@@ -223,7 +228,8 @@ export function handleSessionStart(
     }
   }
 
-  const chunks = splitIntoInjectChunks(bundle.systemMessage, 20480);
+  const systemMessage = turnId ? `${bundle.systemMessage}\n\n${formatTurnHandoff(turnId)}` : bundle.systemMessage;
+  const chunks = splitIntoInjectChunks(systemMessage, 20480);
   if (chunks.length === 0) {
     return {};
   }

@@ -158,13 +158,8 @@ export interface StoryTurn {
   thought?: string;
   /** Per-turn concise plot summary (~200 chars) used when this floor falls outside the full-prose window */
   memorySummary?: string;
-  statsSnapshot?: {
-    location?: string;
-    timeOfDay?: string;
-    mood?: string;
-    outfit?: string;
-    affection?: number;
-  };
+  /** Optional fields keep existing JSONL snapshots readable after a plugin upgrade. */
+  statsSnapshot?: Partial<LiveCharacterState>;
   /** Per-floor MVU stat_data snapshot for exact rollback on Swipe/Re-roll */
   statData?: Record<string, unknown>;
   /** Explicit message-variable replacement, including intentionally removed or empty data. */
@@ -232,6 +227,10 @@ export interface SessionRuntime {
   lastUserInputHash: string;
   /** Tracks which card & preset had SessionStart injected into this conversation */
   sessionStartCardId?: string;
+  sessionStartStoryKey?: string;
+  sessionStartContextEpoch?: number;
+  /** Changes when the active save or its history is replaced. */
+  storyContextEpoch?: number;
   sessionStartPresetId?: string;
   sessionStartPersonaSignature?: string;
   /** Lorebook entry key (`${bookId}:${uid}`) -> last turn injected */
@@ -259,6 +258,8 @@ export interface SessionRuntime {
   pendingDirectorScriptPrompts?: ScriptInjectedPrompt[];
   /** Fallback user message captured by PreInvocation in case story_commit_turn omits userMessage */
   lastUserInputForCommit?: string;
+  /** Last issued handoff ID, retained after consumption so untagged/delayed writes cannot bypass it. */
+  lastIssuedCommitId?: string;
   /** Persona that was active when lastUserInputForCommit entered the RP hooks. */
   lastTurnPersona?: {
     storyKey: string;

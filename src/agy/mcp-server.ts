@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { clearTurnHandoff } from '../core/story-turn-handoff.js';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
@@ -298,6 +299,7 @@ function syncSessionToStoryKey(config: TavernConfig, storyKey: string): void {
   const session = storage.getSession(DEFAULT_SESSION_ID);
   const turns = storyLog.readTurns(storyKey);
   const lastTurn = turns[turns.length - 1];
+  const lastState = [...turns].reverse().find(t => t.statsSnapshot)?.statsSnapshot;
   const lastTurnWithStat = [...turns].reverse().find((t) => t.statData && (t.statDataReplaced || Object.keys(t.statData).length > 0));
 
   if (lastTurnWithStat?.statData) {
@@ -328,30 +330,10 @@ function syncSessionToStoryKey(config: TavernConfig, storyKey: string): void {
     session.statData = {};
   }
 
-  if (lastTurn?.statsSnapshot) {
-    session.state = {
-      ...createDefaultState(),
-      location: lastTurn.statsSnapshot.location ?? '',
-      timeOfDay: lastTurn.statsSnapshot.timeOfDay ?? '',
-      mood: lastTurn.statsSnapshot.mood ?? '',
-      outfit: lastTurn.statsSnapshot.outfit ?? '',
-      affection: lastTurn.statsSnapshot.affection ?? 0,
-    };
-  } else {
-    session.state = createDefaultState();
-  }
+  session.state = { ...createDefaultState(), ...lastState };
   session.latestOptions = lastTurn?.options ?? [];
-  if (session.lastTurnPersona && session.lastTurnPersona.storyKey !== storyKey) {
-    // An old in-flight turn must not regain its identity or text when switching back.
-    session.lastTurnPersona = undefined;
-    session.lastUserInputForCommit = undefined;
-    session.pendingDirectorInput = undefined;
-    session.pendingDirectorInputAt = undefined;
-    session.pendingDirectorScriptPrompts = undefined;
-    session.lastTurnSource = undefined;
-    session.lastTurnImTarget = undefined;
-    session.directorTurnState = 'idle';
-  }
+  session.storyContextEpoch = (session.storyContextEpoch ?? 0) + 1;
+  clearTurnHandoff(session);
   storage.saveSession(session);
 }
 
@@ -759,6 +741,7 @@ server.registerTool(
       'Primary single-delivery channel for TavernInAGY RP turns. Pass the complete turn output (including all preset/card CoT, option tags, MVU <update> blocks, <StatusPlaceHolderImpl/>, and story prose) in `narrative` so the side-pane renderer applies preset & card display regexes faithfully, persists the JSONL floor, and applies MVU updates. Do not duplicate story prose in the main chat reply—reply with only a 1-line status index after calling this tool.',
     inputSchema: {
       conversationId: z.string().nullish(),
+      turnId: z.string().nullish().describe('Copy the current [Current Story Turn] turnId from the hook context.'),
       userMessage: z.string().nullish(),
       narrative: z.string(),
       thought: z.string().nullish(),
@@ -793,6 +776,15 @@ server.registerTool(
     const st = session.state;
     const storyKey = getActiveStoryKey(config);
     const turnPersona = readTurnPersona(session, storyKey);
+    if (
+      (session.lastIssuedCommitId || args.turnId) &&
+      (!turnPersona || !args.turnId || args.turnId !== session.lastIssuedCommitId || !config.enabled)
+    ) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: 'Stale or missing story turn ID. The active turn or save has changed; do not retry this reply.' }],
+      };
+    }
     const userName = turnPersona?.userName ?? (config.userName || 'User');
 
     const toNum = (v: number | string | null | undefined): number | undefined => {
@@ -865,22 +857,13 @@ server.registerTool(
       ...(mvuCommands.length ? { mvuCommands } : {}),
       thought: args.thought ?? undefined,
       memorySummary: text.memorySummary || args.summary?.trim() || undefined,
-      statsSnapshot: {
-        location: st.location,
-        timeOfDay: st.timeOfDay,
-        mood: st.mood,
-        outfit: st.outfit,
-        affection: st.affection,
-      },
+      statsSnapshot: { ...st },
       statData: session.statData,
       options: normalizedOptions.length > 0 ? normalizedOptions : undefined,
     });
 
     // Consume the pending input and its persona only once the floor is on disk.
-    session.lastUserInputForCommit = undefined;
-    session.lastTurnPersona = undefined;
-    session.lastTurnSource = undefined;
-    session.lastTurnImTarget = undefined;
+    clearTurnHandoff(session);
     session.latestOptions = normalizedOptions;
     session.directorTurnState = 'committed';
     session.directorCommittedAt = Date.now();
@@ -2917,6 +2900,12 @@ registerAppAction(
       });
     }
     const next = storage.saveConfig(mergedPatch);
+    if ((patch.enabled === false && prev.enabled) ||
+        (patch.directorMode !== undefined && patch.directorMode !== prev.directorMode)) {
+      const session = storage.getSession(DEFAULT_SESSION_ID);
+      clearTurnHandoff(session);
+      storage.saveSession(session);
+    }
     // When switching active card, restore active chat slot's statData or card [initvar]
     if (patch.activeCardId !== undefined && patch.activeCardId !== prev.activeCardId) {
       if (patch.activeCardId) {
@@ -2926,6 +2915,8 @@ registerAppAction(
         session.statData = {};
         session.state = createDefaultState();
         session.latestOptions = [];
+        session.storyContextEpoch = (session.storyContextEpoch ?? 0) + 1;
+        clearTurnHandoff(session);
         storage.saveSession(session);
       }
     }
@@ -3185,6 +3176,9 @@ registerAppAction(
         structuredContent: buildBootstrapPayload(),
       };
     }
+    if (target === (config.activeChatSlots?.[config.activeCardId] || 'default')) {
+      return { content: [{ type: 'text', text: 'slot already active' }], structuredContent: buildBootstrapPayload() };
+    }
     const next = storage.saveConfig({
       activeChatSlots: {
         ...(config.activeChatSlots ?? {}),
@@ -3242,7 +3236,7 @@ registerAppAction(
         },
       });
     }
-    syncSessionToStoryKey(next, getActiveStoryKey(next));
+    if (currentSlot === slotId) syncSessionToStoryKey(next, getActiveStoryKey(next));
     return {
       content: [{ type: 'text', text: `deleted slot ${slotId}` }],
       structuredContent: buildBootstrapPayload(),
@@ -3557,18 +3551,6 @@ registerAppAction(
 
     // Restore MVU stat_data (including alternate greeting index), live state, and latestOptions atomically
     syncSessionToStoryKey(config, storyKey);
-    const shared = storage.getSession(DEFAULT_SESSION_ID);
-    shared.directorTurnState = 'idle';
-    shared.lastUserInputForCommit = undefined;
-    shared.lastTurnPersona = undefined;
-    shared.stagedSidePaneInput = undefined;
-    shared.stagedSidePaneInputAt = undefined;
-    shared.pendingDirectorInput = undefined;
-    shared.pendingDirectorInputAt = undefined;
-    shared.stagedScriptPrompts = undefined;
-    shared.stagedScriptPromptsAt = undefined;
-    shared.pendingDirectorScriptPrompts = undefined;
-    storage.saveSession(shared);
 
     return {
       content: [{ type: 'text', text: 'story and stat_data rolled back' }],
@@ -3711,6 +3693,8 @@ registerAppAction(
         session.statData = {};
         session.state = createDefaultState();
         session.latestOptions = [];
+        session.storyContextEpoch = (session.storyContextEpoch ?? 0) + 1;
+        clearTurnHandoff(session);
         storage.saveSession(session);
       }
     }
@@ -3877,18 +3861,18 @@ registerAppAction(
   {
     title: 'Poll External IM Inbound Relay Queue',
     description:
-      'Refreshes sidebar relay heartbeat and pops the next queued external IM inbound message when sidecar is offline.',
-    inputSchema: {},
+      'Refreshes sidebar relay heartbeat; pops the next queued inbound only when the sidebar is ready.',
+    inputSchema: { takeMessage: z.boolean().default(false) },
     _meta: APP_ONLY_META,
   },
-  async () => {
+  async ({ takeMessage }) => {
     storage.updateImRuntime((cur) => ({
       ...cur,
       relayHeartbeatAt: Date.now(),
     }));
     imRelayManager.syncNow();
     const status = buildSanitizedImBridgeStatus(storage);
-    const shouldPopForRelay = status.effectiveOwner === 'relay';
+    const shouldPopForRelay = takeMessage && status.effectiveOwner === 'relay';
     const message = shouldPopForRelay ? popNextReadyInboundMessage(storage) : null;
     return {
       content: [{ type: 'text', text: message ? 'message' : 'empty' }],

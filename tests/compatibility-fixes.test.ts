@@ -844,7 +844,7 @@ describe('MCP App compatibility through the registered tools and resource', () =
     expect(deletedEvents).toEqual([0]);
     expect(stage.frame.getLastMessageId()).toBe(0);
 
-    await call('story_commit_turn', { narrative: 'First floor prose.' });
+    await call('story_commit_turn', { turnId: store.getSession('default').lastIssuedCommitId, narrative: 'First floor prose.' });
     const boot1 = await call('story_app_bootstrap');
     const turnId = boot1.storyTurns.at(-1).turnId;
     await call('story_app_stage_director_input', { text: 'stale', injectedPrompts: prepResult?.prompts });
@@ -958,8 +958,9 @@ describe('MCP App compatibility through the registered tools and resource', () =
     await call('story_app_set_stat_data', { statData: { counter: 0 } });
     const conversationId = 'counter-reader';
     handlePreInvocation({ conversationId, lastUserInput: '/rp' }, store);
+    handlePreInvocation({ conversationId, lastUserInput: 'Begin the counter story' }, store);
     const narrative = '<update>_.add("counter", 2);</update>';
-    const { committedTurn, statData } = await call('story_commit_turn', { narrative });
+    const { committedTurn, statData } = await call('story_commit_turn', { turnId: store.getSession('default').lastIssuedCommitId, narrative });
     expect(statData.counter).toBe(2);
     expect(committedTurn).toMatchObject({
       narrative: '', displayNarrative: narrative, mvuCommands: [{ type: 'add' }],

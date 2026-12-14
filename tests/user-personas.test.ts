@@ -165,12 +165,12 @@ describe('player personas through the side-pane MCP bridge', () => {
     expect(storage.getSession('default').lastUserInputForCommit).toBe('推门进来');
     const original = await call(action);
     await call(action, { revision: original.revision, change: create });
-    await call('story_commit_turn', { narrative: '店主回头' });
+    await call('story_commit_turn', { turnId: storage.getSession('default').lastIssuedCommitId, narrative: '店主回头' });
     const turn = new StoryLogStore(dataDir).readTurns('hero').at(-1);
     expect(turn?.userMessage).toBe('推门进来');
     expect(turn?.userName).toBe('沈砚');
     handlePreInvocation({ conversationId, lastUserInput: '推门进来', invocationNum: 1 }, storage);
-    await call('story_commit_turn', { narrative: '店主再次回头', userMessage: '推门进来' });
+    await call('story_commit_turn', { turnId: storage.getSession('default').lastIssuedCommitId, narrative: '店主再次回头', userMessage: '推门进来' });
     expect(new StoryLogStore(dataDir).readTurns('hero').map(t => t.userName)).toEqual(['沈砚', '林溪']);
   });
 
@@ -190,14 +190,25 @@ describe('player personas through the side-pane MCP bridge', () => {
     expect(context).toContain('沈砚：人设甲');
     expect(context).not.toContain('人设乙');
     expect(context).toContain('走近柜台');
-    await call('story_commit_turn', { narrative: '顺手把柜台擦干净' });
+    const turnId = storage.getSession('default').lastIssuedCommitId;
+    expect(turnId).toBeDefined();
+    expect(context).toContain(turnId);
+    await call('story_commit_turn', { turnId, narrative: '顺手把柜台擦干净' });
     const log = new StoryLogStore(dataDir);
     expect(log.readTurns('hero')[0]).toMatchObject({ userName: '沈砚', userMessage: '走近柜台' });
     expect(storage.getSession('default').lastTurnPersona).toBeUndefined();
     expect((await call(action)).activeId).toBe(added.activeId);
-    await call('story_commit_turn', { narrative: '收好桌布' });
+    const repeat = await client.callTool({ name: 'story_commit_turn', arguments: { turnId, narrative: '重复回复' } });
+    expect(repeat.isError).toBe(true);
+    const nextInput = source === 'host' ? '收桌布' : stageImInboundTurn(storage, {
+      id: 'local-fixture-2', provider: 'telegram', chatId: 'fixture-chat', messageId: '2',
+      text: '收桌布', receivedAt: Date.now(),
+    }, 2);
+    handlePreInvocation({ conversationId, lastUserInput: nextInput, invocationNum: 1 }, storage);
+    handleSessionStart({ conversationId: 'next-writer' }, storage);
+    await call('story_commit_turn', { turnId: storage.getSession('default').lastIssuedCommitId, narrative: '收好桌布' });
     expect(log.readTurns('hero')[1]).toMatchObject({ userName: '林溪' });
-    expect(log.readTurns('hero')[1].userMessage).toBeUndefined();
+    expect(log.readTurns('hero')[1].userMessage).toBe('收桌布');
   });
 
   it('keeps a pending author on write failure, but will not reuse an expired or cross-slot snapshot', async () => {
@@ -206,15 +217,16 @@ describe('player personas through the side-pane MCP bridge', () => {
     handlePreInvocation({ conversationId, lastUserInput: '推门进来', invocationNum: 1 }, storage);
     const original = await call(action);
     await call(action, { revision: original.revision, change: create });
+    const turnId = storage.getSession('default').lastIssuedCommitId;
     const mock = vi.spyOn(fs, 'appendFileSync').mockImplementationOnce(() => { throw new Error('fixture write failure'); });
     try {
-      const failure = await client.callTool({ name: 'story_commit_turn', arguments: { narrative: '重试之前' } });
+      const failure = await client.callTool({ name: 'story_commit_turn', arguments: { turnId, narrative: '重试之前' } });
       expect(failure.isError).toBe(true);
     } finally { mock.mockRestore(); }
     const log = new StoryLogStore(dataDir);
     expect(log.readTurns('hero')).toHaveLength(0);
     expect(storage.getSession('default').lastTurnPersona?.userName).toBe('沈砚');
-    await call('story_commit_turn', { narrative: '重试成功' });
+    await call('story_commit_turn', { turnId, narrative: '重试成功' });
     expect(log.readTurns('hero')[0]).toMatchObject({ userName: '沈砚', userMessage: '推门进来' });
     for (const stale of ['ttl', 'other-slot']) {
       handlePreInvocation({ conversationId, lastUserInput: '不该被继承', invocationNum: 1 }, storage);
@@ -223,9 +235,11 @@ describe('player personas through the side-pane MCP bridge', () => {
       if (stale === 'ttl') session.lastTurnPersona!.startedAt -= 31 * 60_000;
       else session.lastTurnPersona!.storyKey = 'hero__slot_other';
       storage.saveSession(session);
-      await call('story_commit_turn', { narrative: '来自新的一轮' });
-      expect(log.readTurns('hero').at(-1)?.userName).toBe('林溪');
-      expect(log.readTurns('hero').at(-1)?.userMessage).toBeUndefined();
+      const result = await client.callTool({ name: 'story_commit_turn', arguments: {
+        turnId: session.lastIssuedCommitId, narrative: '来自失效的旧轮',
+      } });
+      expect(result.isError).toBe(true);
+      expect(log.readTurns('hero')).toHaveLength(1);
     }
   });
 

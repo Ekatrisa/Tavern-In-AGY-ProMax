@@ -1,5 +1,6 @@
 import { isDirectMain } from './is-direct-main.js';
-import { activePersonaSignature, captureTurnPersona } from '../core/user-personas.js';
+import { activePersonaSignature } from '../core/user-personas.js';
+import { beginTurnHandoff, clearTurnHandoff, formatTurnHandoff } from '../core/story-turn-handoff.js';
 import { publishRuntimeDataDirPointer, TavernStorage } from '../core/storage.js';
 import {
   assemblePreInvocation,
@@ -61,8 +62,7 @@ export function handlePreInvocation(
       const sharedOnUnbind = convId === 'default' ? session : storage.getSession('default');
       if (sharedOnUnbind.activeRpConversationId === convId || convId === 'default') {
         if (sharedOnUnbind.activeRpConversationId === convId) sharedOnUnbind.activeRpConversationId = undefined;
-        sharedOnUnbind.lastUserInputForCommit = undefined;
-        sharedOnUnbind.lastTurnPersona = undefined;
+        clearTurnHandoff(sharedOnUnbind);
         storage.saveSession(sharedOnUnbind);
       }
     } else {
@@ -206,12 +206,8 @@ export function handlePreInvocation(
     //   return {} cleanly.
     const sameInputAsLast = session.lastUserInputHash === inputHash;
     if (sameInputAsLast && !hasFreshStagedInput) {
-      if (shared.directorTurnState === 'dispatched') {
-        if (!shared.pendingDirectorInput) {
-          // Writer already claimed pendingDirectorInput and exited without committing -> reset to idle
-          shared.directorTurnState = 'idle';
-          storage.saveSession(shared);
-        }
+      if (shared.directorTurnState === 'dispatched' &&
+          Date.now() - (shared.lastTurnPersona?.startedAt ?? shared.pendingDirectorInputAt ?? 0) <= 300_000) {
         return {};
       }
       if (shared.directorTurnState === 'committed') {
@@ -255,7 +251,6 @@ export function handlePreInvocation(
       const staged = shared.stagedSidePaneInput!;
       shared.pendingDirectorInput = staged;
       shared.pendingDirectorInputAt = shared.stagedSidePaneInputAt ?? Date.now();
-      shared.lastUserInputForCommit = staged;
       const hasFreshScriptPrompts =
         Array.isArray(shared.stagedScriptPrompts) &&
         shared.stagedScriptPrompts.length > 0 &&
@@ -274,7 +269,6 @@ export function handlePreInvocation(
       }
       shared.pendingDirectorInput = lastUserInput;
       shared.pendingDirectorInputAt = Date.now();
-      shared.lastUserInputForCommit = lastUserInput;
       shared.pendingDirectorScriptPrompts = undefined;
       shared.lastTurnSource = 'chat';
       shared.lastTurnImTarget = undefined;
@@ -283,7 +277,7 @@ export function handlePreInvocation(
     if (convId !== 'default') {
       shared.activeRpConversationId = convId;
     }
-    shared.lastTurnPersona = captureTurnPersona(config, resolveStoryKey(card.id, config.activeChatSlots?.[card.id]));
+    beginTurnHandoff(shared, config, resolveStoryKey(card.id, config.activeChatSlots?.[card.id]), shared.pendingDirectorInput);
     shared.directorTurnState = 'dispatched';
     shared.directorCommittedAt = undefined;
     session.lastUserInputHash = inputHash;
@@ -318,8 +312,21 @@ export function handlePreInvocation(
     .map((id) => storage.getLorebook(id))
     .filter((b): b is Lorebook => b !== null);
 
-  // Defensively merge transcript texts with local recentMessages cache
-  const transcriptTexts = readRecentTranscriptTexts(payload.transcriptPath, 30);
+  const activeSlot = config.activeChatSlots?.[card.id] || 'default';
+  const storyKey = resolveStoryKey(card.id, activeSlot);
+  const scopeSwitched = session.sessionStartCardId !== card.id ||
+    (session.sessionStartStoryKey !== undefined && session.sessionStartStoryKey !== storyKey) ||
+    session.sessionStartContextEpoch !== shared.storyContextEpoch;
+  // Host transcript belongs to the conversation, not the selected save.
+  // On a save change ignore its tail and rebuild from the selected JSONL instead.
+  const loadedTurns = scopeSwitched ? new StoryLogStore(storage.rootDir).readTurns(storyKey) : undefined;
+  if (loadedTurns) {
+    session.recentMessages = loadedTurns.slice(-10).flatMap(t => [t.userMessage, t.narrative].filter((x): x is string => Boolean(x)));
+    session.injectedLorebookTurns = {};
+    session.lastStateInjectedHash = '';
+    session.lastFallbackMvuSignature = undefined;
+  }
+  const transcriptTexts = loadedTurns ? [] : readRecentTranscriptTexts(payload.transcriptPath, 30);
   const latestOptions = extractWaveOptions(transcriptTexts);
   if (latestOptions.length > 0) {
     session.latestOptions = latestOptions;
@@ -337,8 +344,7 @@ export function handlePreInvocation(
   //      tail is still the old playthrough's text.
   //   3. Signatures are scoped by card#slot, so an identical `<update>` payload from another
   //      playthrough (common with template MVU cards) is not mistaken for "already applied".
-  const streamScope = `${card.id}#${config.activeChatSlots?.[card.id] || 'default'}`;
-  const scopeSwitched = session.sessionStartCardId !== card.id;
+  const streamScope = `${card.id}#${activeSlot}`;
   const committedSig = session.lastCommittedMvuSignature ?? '';
   const sigSep = committedSig.indexOf('|');
   const committedScope = sigSep > 0 ? committedSig.slice(0, sigSep) : '';
@@ -383,7 +389,7 @@ export function handlePreInvocation(
   const currentPresetId = preset?.id ?? '';
   let sessionStartPrefix = '';
   if (
-    session.sessionStartCardId !== card.id ||
+    scopeSwitched ||
     session.sessionStartPresetId !== currentPresetId ||
     session.sessionStartPersonaSignature !== personaSignature
   ) {
@@ -408,8 +414,7 @@ export function handlePreInvocation(
         activeRegexScripts,
       );
     } else {
-      const activeSlot = config.activeChatSlots?.[card.id] || 'default';
-      const existingTurns = storyLog.readTurns(resolveStoryKey(card.id, activeSlot));
+      const existingTurns = loadedTurns ?? storyLog.readTurns(storyKey);
       if (existingTurns.length > 0) {
         resumedStoryBlock = storyLog.formatForForkResume(
           existingTurns,
@@ -464,6 +469,8 @@ export function handlePreInvocation(
     scriptInjectedPrompts,
   });
 
+  session.sessionStartStoryKey = storyKey;
+  session.sessionStartContextEpoch = shared.storyContextEpoch;
   session.turnCount += 1;
   session.lastUserInputHash = inputHash;
   session.lastDispatchedUserStep = nonDirectorUserStep ?? undefined;
@@ -481,8 +488,7 @@ export function handlePreInvocation(
 
   storage.saveSession(session);
   const sharedForCommit = storage.getSession('default');
-  sharedForCommit.lastUserInputForCommit = lastUserInput;
-  sharedForCommit.lastTurnPersona = captureTurnPersona(config, resolveStoryKey(card.id, config.activeChatSlots?.[card.id]));
+  const turnId = beginTurnHandoff(sharedForCommit, config, storyKey, lastUserInput);
   if (sharedForCommit.stagedScriptPrompts || sharedForCommit.stagedScriptPromptsAt) {
     sharedForCommit.stagedScriptPrompts = undefined;
     sharedForCommit.stagedScriptPromptsAt = undefined;
@@ -492,7 +498,10 @@ export function handlePreInvocation(
   }
   storage.saveSession(sharedForCommit);
 
-  const combinedMessage = [sessionStartPrefix, bundle.systemMessage]
+  const scopeNote = scopeSwitched
+    ? '[Active Playthrough] Continue only from the selected save below. Ignore story details from any older save earlier in this host conversation.'
+    : '';
+  const combinedMessage = [scopeNote, sessionStartPrefix, bundle.systemMessage, formatTurnHandoff(turnId)]
     .filter((s) => s && s.trim().length > 0)
     .join('\n\n---\n\n');
 
