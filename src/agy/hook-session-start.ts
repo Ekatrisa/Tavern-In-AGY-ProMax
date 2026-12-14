@@ -1,4 +1,5 @@
 import { isDirectMain } from './is-direct-main.js';
+import { activePersonaSignature } from '../core/user-personas.js';
 import { TavernStorage } from '../core/storage.js';
 import { assembleSessionStart, splitIntoInjectChunks } from '../core/prompt-assembler.js';
 import { hasEjsInAssets, initEjsSandbox } from '../core/ejs-engine.js';
@@ -148,7 +149,7 @@ export function handleSessionStart(
     resumedStoryBlock = storyLog.formatForForkResume(
       pendingFork.turns,
       card.name,
-      config.userName || 'User',
+      config.legacyUserName || config.userName || 'User',
       { maxContextTokens: 150_000, memoryPlugin: config.memoryPlugin },
       activeRegexScripts,
     );
@@ -163,7 +164,7 @@ export function handleSessionStart(
       resumedStoryBlock = storyLog.formatForForkResume(
         existingTurns,
         card.name,
-        config.userName || 'User',
+        config.legacyUserName || config.userName || 'User',
         { maxContextTokens: 150_000, memoryPlugin: config.memoryPlugin },
         activeRegexScripts,
       );
@@ -189,6 +190,7 @@ export function handleSessionStart(
   session.statData = bundle.statData;
   session.sessionStartCardId = card.id;
   session.sessionStartPresetId = preset?.id ?? '';
+  session.sessionStartPersonaSignature = activePersonaSignature(config);
   if (config.enablePostHistoryInjection) {
     session.lastPostHistoryTurn = session.turnCount + 1;
   }

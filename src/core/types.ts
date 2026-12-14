@@ -146,6 +146,8 @@ export interface StoryTurn {
   turnId: string;
   index: number;
   userMessage?: string;
+  /** Speaker at the time of the turn. Older logs use the pre-migration name. */
+  userName?: string;
   narrative: string;
   /** Original floor text for display regexes that consume MVU markup. */
   displayNarrative?: string;
@@ -229,6 +231,7 @@ export interface SessionRuntime {
   /** Tracks which card & preset had SessionStart injected into this conversation */
   sessionStartCardId?: string;
   sessionStartPresetId?: string;
+  sessionStartPersonaSignature?: string;
   /** Lorebook entry key (`${bookId}:${uid}`) -> last turn injected */
   injectedLorebookTurns: Record<string, number>;
   lastStateInjectedHash: string;
@@ -460,6 +463,22 @@ export interface ChatSlotSummary {
   updatedAt: string;
 }
 
+export interface UserPersona {
+  id: string;
+  name: string;
+  description: string;
+}
+
+export interface UserPersonaLibrary {
+  activeId: string;
+  profiles: UserPersona[];
+}
+
+export type UserPersonaChange =
+  | { type: 'create'; name: string; description: string }
+  | { type: 'edit'; id: string; name: string; description: string }
+  | { type: 'activate' | 'delete'; id: string };
+
 export interface TavernConfig {
   enabled: boolean;
   allowExternalApiProxy?: boolean;
@@ -467,6 +486,8 @@ export interface TavernConfig {
   allowHostDomHelperMount?: boolean;
   userName: string;
   userPersona: string;
+  userPersonas?: UserPersonaLibrary;
+  legacyUserName?: string;
   activeCardId: string | null;
   activePresetId: string | null;
   activeLorebookIds: string[];

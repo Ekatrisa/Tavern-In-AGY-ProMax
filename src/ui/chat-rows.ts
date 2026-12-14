@@ -15,6 +15,7 @@ export interface ChatRowSourceTurn {
   turnId: string;
   index: number;
   userMessage?: string;
+  userName?: string;
   narrative: string;
 }
 
@@ -58,7 +59,7 @@ export function buildChatRows(input: ChatRowBuildInput): ChatRowView {
   }
   turns.forEach((turn, i) => {
     if (turn.userMessage) {
-      rows.push({ ...row(user, turn.userMessage, true), variables: [{}] });
+      rows.push({ ...row(turn.userName || user, turn.userMessage, true), variables: [{}] });
       targets.push({ kind: 'user', turnId: turn.turnId, index: turn.index });
     }
     rows.push({

@@ -12,7 +12,9 @@ import type {
   ScriptInjectedPrompt,
   TavernHelperScript,
   TavernHelperScriptButton,
+  UserPersonaChange,
 } from '../core/types';
+import { UserPersonas, type PersonaSnapshot } from './UserPersonas';
 import { ImBridgeSettings, type ImBridgeStatusSummary } from './ImBridgeSettings';
 import { createChatApiFetch, type SandboxApiProxy, type SandboxProxyResult } from './sandbox-api-proxy';
 import { installWindowExportBridge, type SandboxExportHandler } from './export-bridge';
@@ -150,6 +152,7 @@ interface StoryTurnItem {
   turnId: string;
   index: number;
   userMessage?: string;
+  userName?: string;
   narrative: string;
   displayNarrative?: string;
   memorySummary?: string;
@@ -180,6 +183,7 @@ interface TavernConfig {
   allowExternalApiProxy?: boolean;
   userName: string;
   userPersona: string;
+  legacyUserName?: string;
   activeCardId: string | null;
   activePresetId: string | null;
   activeLorebookIds: string[];
@@ -227,7 +231,7 @@ interface BootstrapData {
   dataDir: string;
 }
 
-type TabKey = 'chat' | 'cards' | 'presets' | 'lorebooks' | 'memory' | 'state';
+type TabKey = 'chat' | 'personas' | 'cards' | 'presets' | 'lorebooks' | 'memory' | 'state';
 type RegexScope = 'global' | 'preset' | 'card';
 
 interface RegexTarget {
@@ -287,6 +291,21 @@ export function AppView() {
   const composerTextRef = useRef<string>('');
   const [data, setData] = useState<BootstrapData | null>(null);
   const [tab, setTab] = useState<TabKey>('chat');
+  const [personaRefresh, setPersonaRefresh] = useState(0);
+  const requestPersonas = useCallback(async (change?: UserPersonaChange, revision?: string) => {
+    const app = appRef.current;
+    if (!app) throw new Error('面板尚未连接');
+    const res = await callAppTool(app, 'story_app_user_personas', change ? { change, revision } : {});
+    if (res.isError) throw new Error(res.content.find(c => c.type === 'text')?.text || '读取人设失败');
+    const snapshot = res.structuredContent as unknown as PersonaSnapshot;
+    const active = snapshot.profiles.find(p => p.id === snapshot.activeId);
+    if (!active) throw new Error('未找到当前玩家');
+    setData(prev => prev && ({
+      ...prev,
+      config: { ...prev.config, userName: active.name, userPersona: active.description, legacyUserName: snapshot.legacyUserName },
+    }));
+    return snapshot;
+  }, []);
   const [statusMsg, setStatusMsg] = useState<string>('正在连接 TavernInAGY 本地引擎...');
   const [helperNotice, setHelperNotice] = useState('');
   const noticeDialog = useRef<HTMLDialogElement>(null);
@@ -406,8 +425,6 @@ export function AppView() {
   const [draftFontSize, setDraftFontSize] = useState<number | null>(null);
   const [draftLineHeight, setDraftLineHeight] = useState<number | null>(null);
   const [authorsNoteDraft, setAuthorsNoteDraft] = useState<string>('');
-  const [userNameDraft, setUserNameDraft] = useState<string>('');
-  const [userPersonaDraft, setUserPersonaDraft] = useState<string>('');
   const [memoryPromptDraft, setMemoryPromptDraft] = useState<string>('');
   const [recentFloorsDraft, setRecentFloorsDraft] = useState<string>('10');
   const [summaryLengthDraft, setSummaryLengthDraft] = useState<string>('200');
@@ -518,16 +535,12 @@ export function AppView() {
   useEffect(() => {
     if (!data?.config) return;
     setAuthorsNoteDraft(data.config.authorsNote ?? '');
-    setUserNameDraft(data.config.userName ?? '');
-    setUserPersonaDraft(data.config.userPersona ?? '');
     setMemoryPromptDraft(data.config.memoryPlugin?.customPrompt ?? '');
     setRecentFloorsDraft(String(data.config.memoryPlugin?.recentFullFloors ?? 10));
     setSummaryLengthDraft(String(data.config.memoryPlugin?.summaryLengthHint ?? 200));
     setVisibleFloorLimitDraft(String(data.config.visibleFloorLimit ?? 10));
   }, [
     data?.config.authorsNote,
-    data?.config.userName,
-    data?.config.userPersona,
     data?.config.memoryPlugin?.customPrompt,
     data?.config.memoryPlugin?.recentFullFloors,
     data?.config.memoryPlugin?.summaryLengthHint,
@@ -1253,7 +1266,7 @@ export function AppView() {
   const chatView = useMemo(() => buildChatRows({
     opening,
     characterName: activeCard?.name || 'Character',
-    userName: data?.config.userName || 'User',
+    userName: data?.config.legacyUserName || data?.config.userName || 'User',
     activeGreetingIndex: activeCard?.activeGreetingIndex ?? 0,
     greetings: activeCard?.allGreetings?.length ? activeCard.allGreetings : [opening ?? ''],
     turns: data?.storyTurns ?? [],
@@ -1262,7 +1275,7 @@ export function AppView() {
     recentSnapshots,
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }), [opening, activeCard?.name, activeCard?.activeGreetingIndex, activeCard?.allGreetings,
-    data?.config.userName, data?.storyTurns, data?.statData, savedSnapshots, recentSnapshots]);
+    data?.config.legacyUserName, data?.config.userName, data?.storyTurns, data?.statData, savedSnapshots, recentSnapshots]);
   const storedChat = chatView.rows as unknown as Array<{ name: string; is_user: boolean; is_system: boolean; mes: string; message: string }>;
   const chatViewRef = useRef(chatView);
   chatViewRef.current = chatView;
@@ -2169,7 +2182,10 @@ export function AppView() {
           )}
           <button
             className="btn btn-xs"
-            onClick={() => callTool('story_app_bootstrap', {})}
+            onClick={() => {
+              if (tab === 'personas') setPersonaRefresh(n => n + 1);
+              void callTool('story_app_bootstrap', {});
+            }}
             title="手动同步最新楼层与状态"
           >
             刷新
@@ -2197,22 +2213,26 @@ export function AppView() {
       )}
       <div className="tabs">
         <button className={`tab-btn ${tab === 'chat' ? 'active' : ''}`} onClick={() => setTab('chat')}>
-          正文 ({data.storyTurns?.length ?? 0})
+          正文<span className="tab-extra"> ({data.storyTurns?.length ?? 0})</span>
         </button>
         <button className={`tab-btn ${tab === 'cards' ? 'active' : ''}`} onClick={() => setTab('cards')}>
-          角色 ({data.cards.length})
+          角色<span className="tab-extra"> ({data.cards.length})</span>
+        </button>
+        <button className={`tab-btn ${tab === 'personas' ? 'active' : ''}`} onClick={() => setTab('personas')}
+          title={`玩家人设：${data.config.userName || 'User'}`}>
+          玩家
         </button>
         <button className={`tab-btn ${tab === 'presets' ? 'active' : ''}`} onClick={() => setTab('presets')}>
-          预设 ({data.presets.length})
+          预设<span className="tab-extra"> ({data.presets.length})</span>
         </button>
         <button className={`tab-btn ${tab === 'lorebooks' ? 'active' : ''}`} onClick={() => setTab('lorebooks')}>
-          世界书 ({data.lorebooks.length + (activeCard?.hasEmbeddedLorebook ? 1 : 0)})
+          世界书<span className="tab-extra"> ({data.lorebooks.length + (activeCard?.hasEmbeddedLorebook ? 1 : 0)})</span>
         </button>
         <button className={`tab-btn ${tab === 'memory' ? 'active' : ''}`} onClick={() => setTab('memory')}>
-          记忆{data.config.memoryPlugin?.enabled ? ' ●' : ''}
+          记忆<span className="tab-extra">{data.config.memoryPlugin?.enabled ? ' ●' : ''}</span>
         </button>
         <button className={`tab-btn ${tab === 'state' ? 'active' : ''}`} onClick={() => setTab('state')}>
-          状态与设置
+          <span className="tab-extra">状态与</span>设置
         </button>
       </div>
 
@@ -2454,7 +2474,7 @@ export function AppView() {
                 <React.Fragment key={t.turnId}>
                   {includeUserFull && (
                     <div className="user-bubble">
-                      <span className="muted">{data.config.userName || 'User'}：</span>
+                      <span className="muted">{t.userName || data.config.legacyUserName || data.config.userName || 'User'}：</span>
                       {t.userMessage}
                     </div>
                   )}
@@ -2558,7 +2578,7 @@ export function AppView() {
                         memorySummary={t.memorySummary}
                         memorySummaryDisplayMode={data.config.memoryPlugin?.summaryDisplayMode ?? 'fold'}
                         charName={activeCard?.name ?? '角色'}
-                        userName={data.config.userName || 'User'}
+                        userName={t.userName || data.config.legacyUserName || data.config.userName || 'User'}
                         statData={floorStatMap.get(t.turnId) ?? data.statData ?? {}}
                         scopedVariables={activeScopedVars}
                         storyTurns={turnsWithCachedStat}
@@ -2739,7 +2759,9 @@ export function AppView() {
         </>
       )}
 
-      {tab !== 'chat' && (
+      <UserPersonas open={tab === 'personas'} request={requestPersonas} refresh={personaRefresh} pending={Boolean(pendingSend)} />
+
+      {tab !== 'chat' && tab !== 'personas' && (
         <div className="main-scroll">
           {tab === 'cards' && (
             <div className="card-box">
@@ -3651,26 +3673,6 @@ export function AppView() {
                 {data.sessionState.summary && (
                   <div className="muted">摘要：{data.sessionState.summary}</div>
                 )}
-              </div>
-
-              <div className="card-box">
-                <strong>玩家设定（User Persona）</strong>
-                <input
-                  className="input"
-                  placeholder="玩家称呼 ({{user}})"
-                  value={userNameDraft}
-                  onChange={(e) => setUserNameDraft(e.target.value)}
-                  onBlur={() => callTool('story_app_update_config', { userName: userNameDraft })}
-                />
-                <textarea
-                  className="textarea"
-                  placeholder="玩家人设描述 ({{persona}})"
-                  value={userPersonaDraft}
-                  onChange={(e) => setUserPersonaDraft(e.target.value)}
-                  onBlur={() =>
-                    callTool('story_app_update_config', { userPersona: userPersonaDraft })
-                  }
-                />
               </div>
 
               <label className="card-box proxy-setting">

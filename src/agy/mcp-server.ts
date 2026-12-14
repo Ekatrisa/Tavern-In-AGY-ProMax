@@ -18,6 +18,7 @@ import {
 import { isDirectMain } from './is-direct-main.js';
 import { publishRuntimeDataDirPointer, TavernStorage } from '../core/storage.js';
 import { addCardMediaOrigins, extractOriginsFromText, parseCharacterCardJson, parseCharacterCardPng } from '../core/card-parser.js';
+import { changeUserPersona, personaRevision, readUserPersonas } from '../core/user-personas.js';
 import { parsePresetJson } from '../core/preset-parser.js';
 import { isRegexSection, parseRegexImportJson } from '../core/regex-parser.js';
 import {
@@ -386,7 +387,8 @@ function regexRevision(scripts: RegexScript[]): string {
 }
 
 function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?: boolean }) {
-  const config = storage.getConfig();
+  // Inactive personas are private to the dedicated app action, not every bootstrap.
+  const { userPersonas: _omitPersonas, ...config } = storage.getConfig();
   const cards = storage.listCards();
   const presets = storage.listPresets();
   const globalScripts = storage.getGlobalRegexScripts();
@@ -848,6 +850,7 @@ server.registerTool(
     const text = storyTurnText(mvuRes.cleanedText, mvuRes.displayText);
     const turn = storyLog.appendTurn(storyKey, {
       userMessage: resolvedUserMessage,
+      userName: config.userName || 'User',
       ...text,
       ...(mvuCommands.length ? { mvuCommands } : {}),
       thought: args.thought ?? undefined,
@@ -2897,6 +2900,34 @@ registerAppAction(
 );
 
 registerAppAction(
+  'story_app_user_personas',
+  {
+    title: 'Manage Player Personas',
+    inputSchema: {
+      revision: z.string().optional(),
+      change: z.discriminatedUnion('type', [
+        z.object({ type: z.literal('create'), name: z.string(), description: z.string() }),
+        z.object({ type: z.literal('edit'), id: z.string(), name: z.string(), description: z.string() }),
+        z.object({ type: z.literal('activate'), id: z.string() }),
+        z.object({ type: z.literal('delete'), id: z.string() }),
+      ]).optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ change, revision }) => {
+    const current = storage.getConfig();
+    const next = change ? storage.saveConfig(changeUserPersona(current, change, revision)) : current;
+    const library = readUserPersonas(next);
+    return {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: {
+        ...library, revision: personaRevision(library), legacyUserName: next.legacyUserName,
+      },
+    };
+  },
+);
+
+registerAppAction(
   'story_app_select_greeting',
   {
     title: 'Select Opening Greeting (Alternate Greetings)',
@@ -3052,7 +3083,9 @@ registerAppAction(
       storyKey = created.storyKey;
     }
 
-    storyLog.replaceTurns(storyKey, parsed.turns);
+    storyLog.replaceTurns(storyKey, parsed.turns.map(turn => ({
+      ...turn, userName: parsed.userName || config.userName || 'User',
+    })));
 
     const nextPatch: Partial<TavernConfig> = {
       activeCardId: targetCardId,
@@ -3434,6 +3467,7 @@ registerAppAction(
     const text = storyTurnText(narrative);
     const turn = storyLog.appendTurn(storyKey, {
       narrative: text.narrative,
+      userName: config.userName || 'User',
       ...(text.displayNarrative !== undefined ? { displayNarrative: text.displayNarrative } : {}),
       ...(text.memorySummary ? { memorySummary: text.memorySummary } : {}),
       ...(userMessage?.trim() ? { userMessage: userMessage.trim() } : {}),

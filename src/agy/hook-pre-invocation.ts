@@ -1,4 +1,5 @@
 import { isDirectMain } from './is-direct-main.js';
+import { activePersonaSignature } from '../core/user-personas.js';
 import { publishRuntimeDataDirPointer, TavernStorage } from '../core/storage.js';
 import {
   assemblePreInvocation,
@@ -375,11 +376,13 @@ export function handlePreInvocation(
 
   // Fallback: if SessionStart was missed (e.g. user selected card/preset after opening the window,
   // or switched cards mid-session), inject the full SessionStart bundle right before L2/L3!
+  const personaSignature = activePersonaSignature(config);
   const currentPresetId = preset?.id ?? '';
   let sessionStartPrefix = '';
   if (
     session.sessionStartCardId !== card.id ||
-    session.sessionStartPresetId !== currentPresetId
+    session.sessionStartPresetId !== currentPresetId ||
+    session.sessionStartPersonaSignature !== personaSignature
   ) {
     let resumedStoryBlock = '';
     const storyLog = new StoryLogStore(storage.rootDir);
@@ -397,7 +400,7 @@ export function handlePreInvocation(
       resumedStoryBlock = storyLog.formatForForkResume(
         pendingFork.turns,
         card.name,
-        config.userName || 'User',
+        config.legacyUserName || config.userName || 'User',
         { maxContextTokens: 150_000, memoryPlugin: config.memoryPlugin },
         activeRegexScripts,
       );
@@ -408,7 +411,7 @@ export function handlePreInvocation(
         resumedStoryBlock = storyLog.formatForForkResume(
           existingTurns,
           card.name,
-          config.userName || 'User',
+          config.legacyUserName || config.userName || 'User',
           { maxContextTokens: 150_000, memoryPlugin: config.memoryPlugin },
           activeRegexScripts,
         );
@@ -430,6 +433,7 @@ export function handlePreInvocation(
     session.statData = startBundle.statData;
     session.sessionStartCardId = card.id;
     session.sessionStartPresetId = currentPresetId;
+    session.sessionStartPersonaSignature = personaSignature;
     if (config.enablePostHistoryInjection) {
       session.lastPostHistoryTurn = session.turnCount + 1;
     }

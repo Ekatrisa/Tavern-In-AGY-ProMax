@@ -1,0 +1,157 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { routeAppToolCalls } from './helpers/mcp-client.js';
+import { TavernStorage } from '../src/core/storage.js';
+import { StoryLogStore } from '../src/core/story-log.js';
+import { handlePreInvocation } from '../src/agy/hook-pre-invocation.js';
+import { handleSessionStart } from '../src/agy/hook-session-start.js';
+import { buildChatRows } from '../src/ui/chat-rows.js';
+
+describe('player personas through the side-pane MCP bridge', () => {
+  let client: Client;
+  let serverModule: typeof import('../src/agy/mcp-server.js');
+  let dataDir: string;
+  let storage: TavernStorage;
+  const action = 'story_app_user_personas';
+  const create = { type: 'create', name: ' 林溪 ', description: '人设乙：灯塔管理员' };
+
+  beforeEach(async () => {
+    dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-personas-'));
+    vi.resetModules();
+    vi.stubEnv('TAVERN_DATA_DIR', dataDir);
+    vi.stubEnv('TAVERN_APP_HTML', fileURLToPath(new URL('../src/ui/index.html', import.meta.url)));
+    storage = new TavernStorage(dataDir);
+    storage.saveCard({
+      id: 'hero', name: '书店', description: '{{user}}：{{persona}}', personality: '', scenario: '',
+      firstMessage: '欢迎 {{user}}', messageExample: '', systemPrompt: '', postHistoryInstructions: '',
+      creatorNotes: '', tags: [], importedAt: new Date().toISOString(),
+    });
+    storage.saveConfig({
+      userName: '沈砚', userPersona: '人设甲：画家\n喜欢看海', activeCardId: 'hero', directorMode: false, enabled: true,
+    });
+    serverModule = await import('../src/agy/mcp-server.js');
+    client = new Client({ name: 'personas-test', version: '1' });
+    const [host, app] = InMemoryTransport.createLinkedPair();
+    await serverModule.server.connect(host);
+    await client.connect(app);
+    routeAppToolCalls(client);
+  });
+  afterEach(async () => {
+    await client?.close();
+    await serverModule?.server.close();
+    vi.unstubAllEnvs();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  async function call(name: string, args: Record<string, unknown> = {}) {
+    const result = await client.callTool({ name, arguments: args });
+    expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
+    return result.structuredContent as Record<string, any>;
+  }
+
+  it('reads old settings without a write and persists selection, edits and deletion across reloads', async () => {
+    const original = await call(action);
+    expect(storage.getConfig().userPersonas).toBeUndefined();
+    expect(original.profiles).toEqual([{ id: original.activeId, name: '沈砚', description: '人设甲：画家\n喜欢看海' }]);
+    const added = await call(action, { revision: original.revision, change: create });
+    expect(added.profiles).toHaveLength(2);
+    const fresh = new TavernStorage(dataDir).getConfig();
+    expect(fresh).toMatchObject({
+      userName: '林溪', userPersona: create.description, legacyUserName: '沈砚',
+      userPersonas: { activeId: added.activeId }, activeCardId: 'hero',
+    });
+    expect(JSON.stringify(await call('story_app_bootstrap'))).not.toContain('人设甲');
+    const edited = await call(action, {
+      revision: added.revision, change: { type: 'edit', id: original.activeId, name: '沈文', description: '作家' },
+    });
+    expect(storage.getConfig().userName).toBe('林溪');
+    const switched = await call(action, { revision: edited.revision, change: { type: 'activate', id: original.activeId } });
+    expect(storage.getConfig()).toMatchObject({ userName: '沈文', userPersona: '作家' });
+    await call(action, { revision: switched.revision, change: { type: 'delete', id: added.activeId } });
+    storage.saveConfig({ userPersona: '旧版修改' });
+    expect((await call(action)).profiles).toEqual([{ id: original.activeId, name: '沈文', description: '旧版修改' }]);
+  });
+
+  it('switches personas without invalidating the global helper list, and keeps inactive profiles out of bootstrap', async () => {
+    const imported = await call('story_app_import_helper_script', {
+      filename: 'helper.json',
+      jsonText: JSON.stringify([{ id: 'helper-demo', type: 'script', name: 'Helper', enabled: true, content: 'void 0;' }]),
+    });
+    const { revision } = await call(action);
+    await call(action, { revision, change: create });
+    const boot = await call('story_app_bootstrap');
+    expect(boot.config).toMatchObject({ userName: '林溪', userPersona: create.description });
+    expect(boot.config).not.toHaveProperty('userPersonas');
+    expect(boot.globalHelperScripts).toEqual(imported.globalHelperScripts);
+    expect(boot.globalHelperScripts[0]).toMatchObject({ id: 'helper-demo', enabled: true });
+    expect((await call('story_app_get_card_frontend', { cardId: 'hero' })).helperScripts[0])
+      .toMatchObject({ id: 'helper-demo', source: 'global' });
+    const disabled = await call('story_app_toggle_global_helper', { id: 'helper-demo', enabled: false });
+    expect(disabled.config.userName).toBe('林溪');
+    expect((await call(action)).profiles).toHaveLength(2);
+  });
+
+  it('rejects stale tabs, blank names and attempts to delete the current player without clobbering newer data', async () => {
+    const original = await call(action);
+    const added = await call(action, { revision: original.revision, change: create });
+    for (const args of [
+      { revision: original.revision, change: create },
+      { revision: added.revision, change: { ...create, name: '  ' } },
+      { revision: added.revision, change: { type: 'delete', id: added.activeId } },
+      { revision: added.revision, change: { type: 'activate', id: 'missing' } },
+    ]) {
+      const result = await client.callTool({ name: action, arguments: args });
+      expect(result.isError).toBe(true);
+    }
+    expect(await call(action)).toEqual(added);
+  });
+
+  it('refreshes the active persona for an existing RP conversation and a fresh director writer', async () => {
+    const conversationId = 'role';
+    handlePreInvocation({ conversationId, lastUserInput: '/rp', invocationNum: 1 }, storage);
+    const start = handleSessionStart({ conversationId }, storage);
+    expect(JSON.stringify(start)).toContain('人设甲');
+    const original = await call(action);
+    await call(action, { revision: original.revision, change: create });
+    const next = handlePreInvocation({ conversationId, lastUserInput: '推门进来', invocationNum: 1 }, storage);
+    expect(JSON.stringify(next)).toContain('林溪：人设乙');
+    expect(JSON.stringify(next)).not.toContain('人设甲');
+    storage.saveConfig({ directorMode: true });
+    const shared = storage.getSession('default');
+    shared.pendingDirectorInput = '推开窗';
+    shared.pendingDirectorInputAt = Date.now();
+    storage.saveSession(shared);
+    const writer = handleSessionStart({ conversationId: 'writer' }, storage);
+    expect(JSON.stringify(writer)).toContain('林溪：人设乙');
+    expect(JSON.stringify(writer)).not.toContain('人设甲');
+  });
+
+  it('preserves speaker names in legacy, script and model turns, even after switching back and deleting a profile', async () => {
+    const log = new StoryLogStore(dataDir);
+    log.appendTurn('hero', { narrative: '旧文', userMessage: '旧楼' });
+    const original = await call(action);
+    const added = await call(action, { revision: original.revision, change: create });
+    await call('story_app_append_turn', { narrative: '脚本', userMessage: '玩家输入' });
+    await call('story_commit_turn', { narrative: '正文', userMessage: '下一句' });
+    const back = await call(action, { revision: added.revision, change: { type: 'activate', id: original.activeId } });
+    await call(action, { revision: back.revision, change: { type: 'delete', id: added.activeId } });
+    const turns = log.readTurns('hero');
+    const fallback = storage.getConfig().legacyUserName!;
+    expect(turns.map(turn => turn.userName)).toEqual([undefined, '林溪', '林溪']);
+    for (const enabled of [false, true]) {
+      const context = log.formatForForkResume(turns, '书店', fallback, { memoryPlugin: { enabled, recentFullFloors: 10 } });
+      expect(context).toContain('(沈砚)');
+      expect(context.match(/\(林溪\)/g)).toHaveLength(2);
+    }
+    const { rows } = buildChatRows({
+      characterName: '书店', userName: fallback, activeGreetingIndex: 0, greetings: [], turns,
+      savedSnapshots: new Map(), recentSnapshots: new Map(),
+    });
+    expect(rows.filter(row => row.is_user).map(row => row.name)).toEqual(['沈砚', '林溪', '林溪']);
+  });
+});
