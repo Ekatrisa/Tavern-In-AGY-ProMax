@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type { UserPersona, UserPersonaChange, UserPersonaLibrary } from '../core/types';
 
 export interface PersonaSnapshot extends UserPersonaLibrary {
@@ -11,48 +11,63 @@ interface Props {
   pending: boolean;
   refresh: number;
   request: (change?: UserPersonaChange, revision?: string) => Promise<PersonaSnapshot>;
+  onSnapshot: (snapshot: PersonaSnapshot) => void;
 }
 
-export function UserPersonas({ open, pending, refresh, request }: Props) {
+export function UserPersonas({ open, pending, refresh, request, onSnapshot }: Props) {
   const [shelf, setShelf] = useState<PersonaSnapshot>();
   const [draft, setDraft] = useState<UserPersona | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [reload, setReload] = useState(0);
+  const requestSequence = useRef(0);
+  const saving = useRef(false);
+  const editing = Boolean(draft);
 
-  // Preserve an unfinished draft across tab switches. Never replace its revision
-  // with a newer one until it is saved or discarded.
+  // Keep the rendered list while revalidating; never change an editor's base
+  // revision, the list, or the rest of the panel from an outdated response.
   useEffect(() => {
-    if (!open || draft || busy) return;
-    let cancelled = false;
-    setShelf(undefined);
+    if (!open || editing || busy) return;
+    const sequence = ++requestSequence.current;
     request().then(next => {
-      if (!cancelled) { setShelf(next); setError(''); }
+      if (sequence !== requestSequence.current) return;
+      setShelf(next);
+      onSnapshot(next);
+      setError('');
     }).catch(err => {
-      if (!cancelled) setError(err.message);
+      if (sequence === requestSequence.current) setError(err instanceof Error ? err.message : String(err));
     });
-    return () => { cancelled = true; };
-  }, [open, reload, refresh, request]);
+    return () => {
+      if (sequence === requestSequence.current) ++requestSequence.current;
+    };
+  }, [open, editing, busy, reload, refresh, request, onSnapshot]);
 
   if (!open) return null;
   function edit(persona: UserPersona | null) {
+    if (saving.current) return;
+    ++requestSequence.current;
     setDraft(persona);
     setConfirmDelete(false);
     setError('');
     if (!persona) setReload(n => n + 1);
   }
   async function submit(change: UserPersonaChange) {
-    if (!shelf || busy || pending) return;
+    if (!shelf || saving.current || pending) return;
+    saving.current = true;
+    ++requestSequence.current;
     setBusy(true);
     setError('');
     try {
-      setShelf(await request(change, shelf.revision));
+      const next = await request(change, shelf.revision);
+      setShelf(next);
+      onSnapshot(next);
       setDraft(null);
       setConfirmDelete(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      saving.current = false;
       setBusy(false);
     }
   }

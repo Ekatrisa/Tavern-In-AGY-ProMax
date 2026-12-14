@@ -301,13 +301,16 @@ export function AppView() {
     const res = await callAppTool(app, 'story_app_user_personas', change ? { change, revision } : {});
     if (res.isError) throw new Error(res.content.find(c => c.type === 'text')?.text || '读取人设失败');
     const snapshot = res.structuredContent as unknown as PersonaSnapshot;
+    if (!snapshot.profiles.some(p => p.id === snapshot.activeId)) throw new Error('未找到当前玩家');
+    return snapshot;
+  }, []);
+  const onPersonaSnapshot = useCallback((snapshot: PersonaSnapshot) => {
     const active = snapshot.profiles.find(p => p.id === snapshot.activeId);
-    if (!active) throw new Error('未找到当前玩家');
+    if (!active) return;
     setData(prev => prev && ({
       ...prev,
       config: { ...prev.config, userName: active.name, userPersona: active.description, legacyUserName: snapshot.legacyUserName },
     }));
-    return snapshot;
   }, []);
   const [statusMsg, setStatusMsg] = useState<string>('正在连接 TavernInAGY 本地引擎...');
   const [helperNotice, setHelperNotice] = useState('');
@@ -828,10 +831,18 @@ export function AppView() {
     const currentTurns = data?.storyTurns ?? [];
     pendingBaseLastTurnIdRef.current = currentTurns[currentTurns.length - 1]?.turnId ?? null;
     pendingUserTextRef.current = text;
-    const submissionId = useDirector ? window.crypto.randomUUID() : null;
-    submissionIdRef.current = submissionId;
+    let submissionId: string | null = null;
     setPendingSend(text);
     try {
+      if (useDirector) {
+        // getRandomValues also works in restricted/non-secure iframe contexts where randomUUID is absent.
+        const bytes = window.crypto.getRandomValues(new Uint8Array(16));
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        const id = Array.from(bytes, value => value.toString(16).padStart(2, '0')).join('');
+        submissionId = `${id.slice(0, 8)}-${id.slice(8, 12)}-${id.slice(12, 16)}-${id.slice(16, 20)}-${id.slice(20)}`;
+      }
+      submissionIdRef.current = submissionId;
       let injectedPrompts: ScriptInjectedPrompt[] = [];
       if (frontend && frontend.helperScripts.length > 0 && runtimeReady && runtimeRef.current) {
         setStatusMsg('正在运行卡片战前脚本与副模型解析...');
@@ -900,7 +911,14 @@ export function AppView() {
   async function restorePendingInput() {
     const app = appRef.current;
     const submissionId = submissionIdRef.current;
-    if (!app || !submissionId || !pendingSend || sendingRef.current) return;
+    if (!pendingSend || sendingRef.current) return;
+    if (!submissionId) {
+      // Ordinary host chat doesn't provide a submission handle. This clears UI waiting only.
+      setPendingSend(null);
+      setStatusMsg('已结束侧栏等待，未取消左侧生成；如果要重发，请先在左侧停止原回复。');
+      return;
+    }
+    if (!app) return;
     sendingRef.current = true;
     try {
       const result = await callAppTool(app, 'story_app_cancel_submission', { submissionId });
@@ -2653,9 +2671,9 @@ export function AppView() {
                 </div>
                 <div className="story-paper">
                   <div className="muted">🕯️ {activeCard?.name ?? '角色'} 正在落笔构思中……（若主界面已回复完，可点右上角「刷新」）</div>
-                  {submissionIdRef.current && <button className="btn btn-xs" type="button" onClick={() => void restorePendingInput()}>
-                    取消等待并恢复输入
-                  </button>}
+                  <button className="btn btn-xs" type="button" onClick={() => void restorePendingInput()}>
+                    {submissionIdRef.current ? '取消等待并恢复输入' : '结束侧栏等待'}
+                  </button>
                 </div>
               </>
             )}
@@ -2669,8 +2687,12 @@ export function AppView() {
                 if (!script.enabled || script.button?.enabled === false || !script.id) return [];
                 const id = script.id;
                 return (buttonOverrides.get(id) ?? script.button?.buttons ?? []).filter(button => button.visible).map((button, index) => (
-                  <button key={JSON.stringify([id, button.name, index])} className="btn btn-xs" title={script.name} disabled={!runtimeReady}
-                    onClick={() => runtimeRef.current?.clickButton(id, button.name)}>
+                  <button key={JSON.stringify([id, button.name, index])} className="btn btn-xs" title={script.name}
+                    disabled={!runtimeReady || Boolean(pendingSend) || sendingRef.current}
+                    onClick={() => {
+                      if (!runtimeReady || pendingSend || sendingRef.current) return;
+                      runtimeRef.current?.clickButton(id, button.name);
+                    }}>
                     {button.name}
                   </button>
                 ));
@@ -2809,7 +2831,8 @@ export function AppView() {
         </>
       )}
 
-      <UserPersonas open={tab === 'personas'} request={requestPersonas} refresh={personaRefresh} pending={Boolean(pendingSend)} />
+      <UserPersonas open={tab === 'personas'} request={requestPersonas} onSnapshot={onPersonaSnapshot}
+        refresh={personaRefresh} pending={Boolean(pendingSend)} />
 
       {tab !== 'chat' && tab !== 'personas' && (
         <div className="main-scroll">
