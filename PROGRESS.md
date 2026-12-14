@@ -2,8 +2,15 @@
 
 ## 1. 当前状态与里程碑
 - **项目基底**：`TavernInAGY` — 基于 Antigravity 原生插件体系（MCP Apps + Local MCP Server + Lifecycle Hooks + Skill + Custom Agents `story-director`/`story-writer`）打造的本地互动小说与角色扮演创作引擎（Apache-2.0，零反代、零凭据抽取）。
-- **当前阶段**：**v0.8.9 (main/dev) · PR #15 合入（TavernHelper 预设/正则/全局助手 MCP 动作 + 分片上传保护）、全局助手面板接线、玩家人设（User Personas）管理页、侧栏只读缓存优化、RP 回合写入与多周目状态隔离**。全量 **35 套件 / 304 用例全绿**。
+- **当前阶段**：**v0.8.9 (dev) · 新增敏感词台湾注音符号前置过滤与前置校准语料随机/固定注入功能及侧栏设置预览面板；PR #15 合入、玩家人设管理、只读缓存优化、RP 回合写入与多周目状态隔离**。全量 **37 套件 / 317 用例全绿**。
 - **最近完成**：
+  - **前置校准语料随机注入（`prompt-padding-corpus.ts` / `prompt-padding.ts` / `prompt-assembler.ts` / `mcp-server.ts` / `PromptPaddingSettings.tsx`）**：
+    - 导入 `台账内容/*.txt` 共 8 篇内置语料池（零路径耦合、前端单文件零膨胀），支持「每轮随机」与「固定指定篇目（利于跨轮 KV-Cache 前缀缓存）」双模式、`---` 分隔自定义语料与多选 `.txt` 导入，每次组装完整提示词时用 `<layout_calibration_noise ignore="true">` + 强忽略指令包裹后置于 `systemMessage` 最前端；
+    - 新增内部网关动作 `story_app_preview_prompt_padding`（顶层仍严守 7 工具）与侧栏预览卡片，新增 `tests/prompt-padding.test.ts`（4 用例）。
+  - **敏感词台湾注音符号前置过滤（`bopomofo-filter.ts` / `prompt-assembler.ts` / `mcp-server.ts` / `SensitiveFilterSettings.tsx`）**：
+    - 基于 `pinyin-pro`（词组级多音字准确标注）+ 完整台湾国语注音符号第一式（`U+3105–U+3129` + 声调 `ˊˇˋ˙`，轻声前置，多字词空格防串音）转换器，内置 37 个极简重度 NSFW 词库（16 个双字 + 21 个单字，零重复覆盖），支持自定义词表、`.txt` 导入/导出、`原词=自定义注音` 手动覆写、排除白名单与最长匹配优先；
+    - 接入 `assembleSessionStart` 与 `assemblePreInvocation`，在世界书按原文扫描并完成全量提示词组装后，对除 `[Story Panel Delivery]` 系统协议、`<update>` MVU 指令与 HTML/XML 标签外的全部提示词统一过滤，不修改本地 JSONL 存档与侧栏阅读原文；
+    - 新增内部网关动作 `story_app_preview_sensitive_filter`（顶层仍严守 7 个 MCP 工具）与侧栏设置组件 `SensitiveFilterSettings.tsx`（含实时注音预览，前端单文件包零词典膨胀）；新增 `tests/bopomofo-filter.test.ts`（6 用例）。
   - **v0.8.9 发布（PR #15 + 玩家人设 + 性能优化 + 回合/周目隔离）**：
     - 合并社区 PR #15（`tavern-helper-mcp-compat`）：补齐 TavernHelper 预设/正则/全局助手脚本 MCP App 动作、分片上传配额保护与集成测试，并用 `GlobalHelperManager.tsx` 接入侧边栏面板（默认导入关闭 + 失败上传释放）；
     - 新增玩家人设管理（`user-personas.ts` / `UserPersonas.tsx`）：独立侧边栏 Tab 管理/切换 `{{user}}`/`{{persona}}`，并冻结在途与导入楼层的说话人名；
@@ -74,7 +81,7 @@
     - **其余**：`macro-engine.ts` `{{date}}`/`{{isodate}}` 改本地日历日（原 UTC 跨日差一天）；`mvu-engine.ts` JSON Patch 数组 `add` 拒绝负索引；`text-ranges.ts` `mergeSpans` 先过滤再短路并给 `blankSpans` 加长度防御；`story-log.ts` `listSlots` 只列真实存在的存档、`mcp-server.ts` 拒绝未知 slotId 且 bootstrap 的 `activeChatSlot` 加存在性回退；
     - 新增 `tests/regression-v083.test.ts`（16 用例，全部锁上述行为）。
   - **v0.8.0–v0.8.3 历史里程碑**：1x `self` 子智能体默认路由（保留 Legacy `story-writer`）、ST 官方精确队尾排序复刻、YAML `[initvar]` + 65 图床白名单、ST V2/V3 世界书递归防护、导演无回显防重路由、`/rp` 单窗口零污染隔离与记忆插件基础版。
-- **验证状态**：`npm run typecheck` & UI 严格 `tsc` 通过；`npm test` **35 套件 / 304 用例全绿（0 skipped）**；`npm run build`（`dist/ui/index.html` 1,573.29 kB / gzip 430.48 kB）& `npm run install:plugin` 通过。
+- **验证状态**：`npm run typecheck` 通过；`npm test` **37 套件 / 317 用例全绿（0 skipped）**；`npm run build`（`dist/ui/index.html` 1,590.21 kB / gzip 435.34 kB）& `npm run install:plugin` 通过。
 
 ## 2. 架构约束与关键契约
 - **目录与分层红线**：
@@ -91,6 +98,7 @@
 
 ## 4. 核心文件索引
 - `DEVELOPMENT.md` & `README.md`：全量开发维护手册与公开安装说明
+- `src/core/bopomofo-filter.ts` / `src/core/prompt-padding.ts` & `src/ui/SensitiveFilterSettings.tsx` / `PromptPaddingSettings.tsx`：敏感词台湾注音过滤引擎、随机前置校准语料池与侧栏配置预览面板
 - `src/core/memory-engine.ts` / `mvu-engine.ts` / `card-parser.ts` / `preset-parser.ts` / `prompt-assembler.ts` / `story-log.ts`：核心记忆滑动窗口/MVU/EJS/多开场白/15 万预算引擎
 - `src/agy/mcp-server.ts` & `src/agy/hook-*.ts`：MCP Server（动态 CSP、分片上传、脚本/开场白/记忆摘要工具）与 20 KB 分块钩子
 - `src/ui/App.tsx` / `png-unpack.ts` / `FloorRenderer.tsx` / `sandbox-shim.ts` / `MvuZodRuntimeHost.tsx`：暖墨直聊阅读器、记忆管理页与 MVU Zod 沙箱宿主

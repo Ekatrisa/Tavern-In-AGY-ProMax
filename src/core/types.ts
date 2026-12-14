@@ -188,6 +188,34 @@ export interface MemoryPluginConfig {
   summaryDisplayMode?: 'fold' | 'hide';
 }
 
+export interface SensitiveWordFilterConfig {
+  /** Master toggle for pre-prompt sensitive-word to Taiwan Bopomofo (注音符号) filtering */
+  enabled: boolean;
+  /** Whether to include the built-in common single-char & two-char sensitive word list (default true) */
+  useBuiltInWords: boolean;
+  /** User custom rules, one per line: `词` (auto Bopomofo) or `词=自定义注音` (`#` lines are comments) */
+  customWordsText: string;
+  /** Whitelist of words exempted from replacement, one per line */
+  excludeWordsText: string;
+  /** Whether to inject a brief system hint so the model naturally understands Bopomofo terms (default true) */
+  injectHint: boolean;
+}
+
+export interface PromptPaddingConfig {
+  /** Master toggle for prepending a calibration corpus entry to assembled prompts */
+  enabled: boolean;
+  /** Selection mode: 'random' picks a random entry each turn; 'fixed' pins one entry for KV-Cache prefix stability */
+  mode?: 'random' | 'fixed';
+  /** Entry ID pinned when mode === 'fixed' (e.g. 'builtin-1' or 'custom-1') */
+  fixedEntryId?: string;
+  /** Whether to include the built-in corpus pool (default true) */
+  useBuiltInPool: boolean;
+  /** Optional user custom corpus entries separated by a standalone `---` line */
+  customCorpusText: string;
+  /** Optional custom ignore directive placed at the top of the isolation tag (blank = built-in directive) */
+  customIgnoreInstruction?: string;
+}
+
 export interface PendingForkContext {
   cardId: string;
   turns: StoryTurn[];
@@ -540,6 +568,10 @@ export interface TavernConfig {
   visibleFloorLimit?: number;
   /** Memory & sliding-window summary plugin configuration */
   memoryPlugin?: MemoryPluginConfig;
+  /** Pre-prompt sensitive-word to Taiwan Bopomofo (注音符号) filter configuration */
+  sensitiveWordFilter?: SensitiveWordFilterConfig;
+  /** Optional random prefix calibration corpus injection configuration */
+  promptPadding?: PromptPaddingConfig;
   /** External IM two-way bridge configuration (non-secret settings; secrets live in im-secrets.json) */
   imBridge?: ImBridgeConfig;
 }

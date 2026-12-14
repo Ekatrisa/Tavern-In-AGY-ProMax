@@ -52,6 +52,15 @@ import {
 import { closeDanglingCotTags, resolveRegexScripts } from '../core/regex-engine.js';
 import { countStoryFloors, resolveMemoryPluginConfig, splitTurnsByRecentFloors } from '../core/memory-engine.js';
 import {
+  BUILTIN_SENSITIVE_WORDS,
+  filterSensitiveWordsToBopomofo,
+  resolveSensitiveWordFilterConfig,
+} from '../core/bopomofo-filter.js';
+import {
+  buildPromptPaddingBlock,
+  resolvePromptPaddingConfig,
+} from '../core/prompt-padding.js';
+import {
   createDefaultState,
   resolveImBridgeConfig,
   type CharacterCard,
@@ -2889,6 +2898,25 @@ registerAppAction(
           summaryDisplayMode: z.enum(['fold', 'hide']).optional(),
         })
         .optional(),
+      sensitiveWordFilter: z
+        .object({
+          enabled: z.boolean().optional(),
+          useBuiltInWords: z.boolean().optional(),
+          customWordsText: z.string().max(200_000).optional(),
+          excludeWordsText: z.string().max(100_000).optional(),
+          injectHint: z.boolean().optional(),
+        })
+        .optional(),
+      promptPadding: z
+        .object({
+          enabled: z.boolean().optional(),
+          mode: z.enum(['random', 'fixed']).optional(),
+          fixedEntryId: z.string().max(120).optional(),
+          useBuiltInPool: z.boolean().optional(),
+          customCorpusText: z.string().max(500_000).optional(),
+          customIgnoreInstruction: z.string().max(2_000).optional(),
+        })
+        .optional(),
     },
     _meta: APP_ONLY_META,
   },
@@ -2899,6 +2927,18 @@ registerAppAction(
       mergedPatch.memoryPlugin = resolveMemoryPluginConfig({
         ...prev.memoryPlugin,
         ...patch.memoryPlugin,
+      });
+    }
+    if (patch.sensitiveWordFilter) {
+      mergedPatch.sensitiveWordFilter = resolveSensitiveWordFilterConfig({
+        ...prev.sensitiveWordFilter,
+        ...patch.sensitiveWordFilter,
+      });
+    }
+    if (patch.promptPadding) {
+      mergedPatch.promptPadding = resolvePromptPaddingConfig({
+        ...prev.promptPadding,
+        ...patch.promptPadding,
       });
     }
     const next = storage.saveConfig(mergedPatch);
@@ -2925,6 +2965,84 @@ registerAppAction(
     return {
       content: [{ type: 'text', text: 'config updated' }],
       structuredContent: buildBootstrapPayload(),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_preview_sensitive_filter',
+  {
+    title: 'Preview Sensitive Word Bopomofo Filter',
+    description: 'Preview how text is converted to Taiwan Bopomofo using the current or draft filter config.',
+    inputSchema: {
+      text: z.string().max(20_000),
+      config: z
+        .object({
+          enabled: z.boolean().optional(),
+          useBuiltInWords: z.boolean().optional(),
+          customWordsText: z.string().max(200_000).optional(),
+          excludeWordsText: z.string().max(100_000).optional(),
+          injectHint: z.boolean().optional(),
+        })
+        .optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ text, config: draftConfig }) => {
+    const current = resolveSensitiveWordFilterConfig(storage.getConfig().sensitiveWordFilter);
+    const effective = resolveSensitiveWordFilterConfig({
+      ...current,
+      ...draftConfig,
+    });
+    const result = filterSensitiveWordsToBopomofo(text, effective, { forceEnable: true });
+    return {
+      content: [{ type: 'text', text: result.text }],
+      structuredContent: {
+        filteredText: result.text,
+        hitCount: result.hitCount,
+        matchedWords: result.matchedWords,
+        activeWordCount: result.activeWordCount,
+        builtInCount: BUILTIN_SENSITIVE_WORDS.length,
+      },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_preview_prompt_padding',
+  {
+    title: 'Preview Random Prompt Prefix Padding',
+    description: 'Randomly draws one entry from the active calibration corpus pool and returns the wrapped block.',
+    inputSchema: {
+      config: z
+        .object({
+          enabled: z.boolean().optional(),
+          mode: z.enum(['random', 'fixed']).optional(),
+          fixedEntryId: z.string().max(120).optional(),
+          useBuiltInPool: z.boolean().optional(),
+          customCorpusText: z.string().max(500_000).optional(),
+          customIgnoreInstruction: z.string().max(2_000).optional(),
+        })
+        .optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ config: draftConfig }) => {
+    const current = resolvePromptPaddingConfig(storage.getConfig().promptPadding);
+    const effective = resolvePromptPaddingConfig({
+      ...current,
+      ...draftConfig,
+    });
+    const res = buildPromptPaddingBlock(effective, { forceEnable: true });
+    return {
+      content: [{ type: 'text', text: res.block }],
+      structuredContent: {
+        block: res.block,
+        title: res.entry?.title ?? '',
+        charLength: res.entry?.content.length ?? 0,
+        poolSize: res.poolSize,
+        builtInCount: res.builtInCount,
+      },
     };
   },
 );

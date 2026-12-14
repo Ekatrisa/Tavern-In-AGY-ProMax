@@ -8,7 +8,9 @@ import type {
   ImQueuedInboundMessage,
   ImTargetRef,
   MemoryPluginConfig,
+  PromptPaddingConfig,
   RegexScript,
+  SensitiveWordFilterConfig,
   ScriptInjectedPrompt,
   TavernHelperScript,
   TavernHelperScriptButton,
@@ -16,6 +18,14 @@ import type {
 } from '../core/types';
 import { UserPersonas, type PersonaSnapshot } from './UserPersonas';
 import { ImBridgeSettings, type ImBridgeStatusSummary } from './ImBridgeSettings';
+import {
+  SensitiveFilterSettings,
+  type SensitiveFilterPreviewResult,
+} from './SensitiveFilterSettings';
+import {
+  PromptPaddingSettings,
+  type PromptPaddingPreviewResult,
+} from './PromptPaddingSettings';
 import { createChatApiFetch, type SandboxApiProxy, type SandboxProxyResult } from './sandbox-api-proxy';
 import { installWindowExportBridge, type SandboxExportHandler } from './export-bridge';
 import { createWorldInfoFetch, readWorldbook, type NativeWorldInfo, type WorldbookTarget } from './world-info';
@@ -205,6 +215,8 @@ interface TavernConfig {
   authorsNoteEnabled?: boolean;
   visibleFloorLimit?: number;
   memoryPlugin?: MemoryPluginConfig;
+  sensitiveWordFilter?: SensitiveWordFilterConfig;
+  promptPadding?: PromptPaddingConfig;
   imBridge?: ImBridgeConfig;
 }
 
@@ -3759,6 +3771,49 @@ export function AppView() {
                   }} />
                 允许卡片脚本转发自定义外部模型 API（仅使用你在卡片中自填的第三方接口，不消耗 AGY 额度）
               </label>
+
+              <SensitiveFilterSettings
+                config={data.config.sensitiveWordFilter}
+                onSave={async (patch, toast) => {
+                  const ok = await callTool('story_app_update_config', {
+                    sensitiveWordFilter: patch,
+                  });
+                  if (ok && toast) {
+                    setStatusMsg(toast);
+                  }
+                }}
+                onPreview={async (text, draftConfig) => {
+                  const app = appRef.current;
+                  if (!app) return null;
+                  const res = await callAppTool(app, 'story_app_preview_sensitive_filter', {
+                    text,
+                    config: draftConfig,
+                  });
+                  const sc = res?.structuredContent as SensitiveFilterPreviewResult | undefined;
+                  return sc ?? null;
+                }}
+              />
+
+              <PromptPaddingSettings
+                config={data.config.promptPadding}
+                onSave={async (patch, toast) => {
+                  const ok = await callTool('story_app_update_config', {
+                    promptPadding: patch,
+                  });
+                  if (ok && toast) {
+                    setStatusMsg(toast);
+                  }
+                }}
+                onPreview={async (draftConfig) => {
+                  const app = appRef.current;
+                  if (!app) return null;
+                  const res = await callAppTool(app, 'story_app_preview_prompt_padding', {
+                    config: draftConfig,
+                  });
+                  const sc = res?.structuredContent as PromptPaddingPreviewResult | undefined;
+                  return sc ?? null;
+                }}
+              />
 
               <ImBridgeSettings
                 config={data.config.imBridge}
