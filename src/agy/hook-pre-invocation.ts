@@ -1,5 +1,5 @@
 import { isDirectMain } from './is-direct-main.js';
-import { activePersonaSignature } from '../core/user-personas.js';
+import { activePersonaSignature, captureTurnPersona } from '../core/user-personas.js';
 import { publishRuntimeDataDirPointer, TavernStorage } from '../core/storage.js';
 import {
   assemblePreInvocation,
@@ -59,8 +59,10 @@ export function handlePreInvocation(
       session.rpModeActive = false;
       storage.saveSession(session);
       const sharedOnUnbind = convId === 'default' ? session : storage.getSession('default');
-      if (sharedOnUnbind.activeRpConversationId === convId) {
-        sharedOnUnbind.activeRpConversationId = undefined;
+      if (sharedOnUnbind.activeRpConversationId === convId || convId === 'default') {
+        if (sharedOnUnbind.activeRpConversationId === convId) sharedOnUnbind.activeRpConversationId = undefined;
+        sharedOnUnbind.lastUserInputForCommit = undefined;
+        sharedOnUnbind.lastTurnPersona = undefined;
         storage.saveSession(sharedOnUnbind);
       }
     } else {
@@ -281,6 +283,7 @@ export function handlePreInvocation(
     if (convId !== 'default') {
       shared.activeRpConversationId = convId;
     }
+    shared.lastTurnPersona = captureTurnPersona(config, resolveStoryKey(card.id, config.activeChatSlots?.[card.id]));
     shared.directorTurnState = 'dispatched';
     shared.directorCommittedAt = undefined;
     session.lastUserInputHash = inputHash;
@@ -479,6 +482,7 @@ export function handlePreInvocation(
   storage.saveSession(session);
   const sharedForCommit = storage.getSession('default');
   sharedForCommit.lastUserInputForCommit = lastUserInput;
+  sharedForCommit.lastTurnPersona = captureTurnPersona(config, resolveStoryKey(card.id, config.activeChatSlots?.[card.id]));
   if (sharedForCommit.stagedScriptPrompts || sharedForCommit.stagedScriptPromptsAt) {
     sharedForCommit.stagedScriptPrompts = undefined;
     sharedForCommit.stagedScriptPromptsAt = undefined;

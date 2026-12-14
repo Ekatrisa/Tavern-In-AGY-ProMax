@@ -12,6 +12,7 @@ export type ChatRowTarget =
   | { kind: 'user'; turnId: string; index: number };
 
 export interface ChatRowSourceTurn {
+  userOnly?: true;
   turnId: string;
   index: number;
   userMessage?: string;
@@ -62,6 +63,7 @@ export function buildChatRows(input: ChatRowBuildInput): ChatRowView {
       rows.push({ ...row(turn.userName || user, turn.userMessage, true), variables: [{}] });
       targets.push({ kind: 'user', turnId: turn.turnId, index: turn.index });
     }
+    if (turn.userOnly) return;
     rows.push({
       ...row(character, turn.narrative, false), tavernTurnIndex: turn.index, swipe_id: 0,
       get variables() {

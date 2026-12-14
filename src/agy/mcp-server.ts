@@ -18,7 +18,7 @@ import {
 import { isDirectMain } from './is-direct-main.js';
 import { publishRuntimeDataDirPointer, TavernStorage } from '../core/storage.js';
 import { addCardMediaOrigins, extractOriginsFromText, parseCharacterCardJson, parseCharacterCardPng } from '../core/card-parser.js';
-import { changeUserPersona, personaRevision, readUserPersonas } from '../core/user-personas.js';
+import { changeUserPersona, personaRevision, readTurnPersona, readUserPersonas } from '../core/user-personas.js';
 import { parsePresetJson } from '../core/preset-parser.js';
 import { isRegexSection, parseRegexImportJson } from '../core/regex-parser.js';
 import {
@@ -341,6 +341,17 @@ function syncSessionToStoryKey(config: TavernConfig, storyKey: string): void {
     session.state = createDefaultState();
   }
   session.latestOptions = lastTurn?.options ?? [];
+  if (session.lastTurnPersona && session.lastTurnPersona.storyKey !== storyKey) {
+    // An old in-flight turn must not regain its identity or text when switching back.
+    session.lastTurnPersona = undefined;
+    session.lastUserInputForCommit = undefined;
+    session.pendingDirectorInput = undefined;
+    session.pendingDirectorInputAt = undefined;
+    session.pendingDirectorScriptPrompts = undefined;
+    session.lastTurnSource = undefined;
+    session.lastTurnImTarget = undefined;
+    session.directorTurnState = 'idle';
+  }
   storage.saveSession(session);
 }
 
@@ -764,6 +775,9 @@ server.registerTool(
     // Always use the shared canonical session store ('default') so UI, hooks, and subagents never split-brain
     const session = storage.getSession(DEFAULT_SESSION_ID);
     const st = session.state;
+    const storyKey = getActiveStoryKey(config);
+    const turnPersona = readTurnPersona(session, storyKey);
+    const userName = turnPersona?.userName ?? (config.userName || 'User');
 
     const toNum = (v: number | string | null | undefined): number | undefined => {
       if (v === null || v === undefined || v === '') return undefined;
@@ -799,7 +813,7 @@ server.registerTool(
     const activeCardForMvu = config.activeCardId ? storage.getCard(config.activeCardId) : null;
     const mvuCommands: MvuCommand[] = [];
     const mvuRes = applyMvuUpdates(session.statData ?? {}, healedNarrativeInput, {
-      userName: config.userName || 'User',
+      userName,
       charName: activeCardForMvu?.name,
       onCommand: command => mvuCommands.push(command),
     });
@@ -823,34 +837,14 @@ server.registerTool(
       .filter((o) => o.text.length > 0);
     const resolvedUserMessage =
       (args.userMessage && args.userMessage.trim()) ||
-      (session.lastUserInputForCommit && session.lastUserInputForCommit.trim()) ||
+      ((!session.lastTurnPersona || turnPersona) && session.lastUserInputForCommit?.trim()) ||
       undefined;
     const turnSource = session.lastTurnSource ?? 'chat';
     const turnImTarget = session.lastTurnImTarget;
-    session.lastUserInputForCommit = undefined;
-    session.lastTurnSource = undefined;
-    session.lastTurnImTarget = undefined;
-    session.latestOptions = normalizedOptions;
-    session.directorTurnState = 'committed';
-    session.directorCommittedAt = Date.now();
-    storage.saveSession(session);
-    if (session.conversationId !== DEFAULT_SESSION_ID) {
-      const shared = storage.getSession(DEFAULT_SESSION_ID);
-      shared.directorTurnState = 'committed';
-      shared.directorCommittedAt = session.directorCommittedAt;
-      shared.lastUserInputForCommit = undefined;
-      shared.lastTurnSource = undefined;
-      shared.lastTurnImTarget = undefined;
-      shared.statData = session.statData;
-      shared.lastCommittedMvuSignature = session.lastCommittedMvuSignature;
-      storage.saveSession(shared);
-    }
-
-    const storyKey = getActiveStoryKey(config);
     const text = storyTurnText(mvuRes.cleanedText, mvuRes.displayText);
     const turn = storyLog.appendTurn(storyKey, {
       userMessage: resolvedUserMessage,
-      userName: config.userName || 'User',
+      userName,
       ...text,
       ...(mvuCommands.length ? { mvuCommands } : {}),
       thought: args.thought ?? undefined,
@@ -865,6 +859,28 @@ server.registerTool(
       statData: session.statData,
       options: normalizedOptions.length > 0 ? normalizedOptions : undefined,
     });
+
+    // Consume the pending input and its persona only once the floor is on disk.
+    session.lastUserInputForCommit = undefined;
+    session.lastTurnPersona = undefined;
+    session.lastTurnSource = undefined;
+    session.lastTurnImTarget = undefined;
+    session.latestOptions = normalizedOptions;
+    session.directorTurnState = 'committed';
+    session.directorCommittedAt = Date.now();
+    storage.saveSession(session);
+    if (session.conversationId !== DEFAULT_SESSION_ID) {
+      const shared = storage.getSession(DEFAULT_SESSION_ID);
+      shared.directorTurnState = 'committed';
+      shared.directorCommittedAt = session.directorCommittedAt;
+      shared.lastUserInputForCommit = undefined;
+      shared.lastTurnPersona = undefined;
+      shared.lastTurnSource = undefined;
+      shared.lastTurnImTarget = undefined;
+      shared.statData = session.statData;
+      shared.lastCommittedMvuSignature = session.lastCommittedMvuSignature;
+      storage.saveSession(shared);
+    }
 
     // Non-blocking outbound IM delivery (never delays turn commit or side-pane refresh)
     void dispatchImTurnOutput(storage, {
@@ -3069,7 +3085,7 @@ registerAppAction(
     }
 
     const greetings = [card.firstMessage, ...(card.alternateGreetings ?? [])];
-    const parsed = parseSillyTavernChatJsonl(rawText, { greetings });
+    const parsed = parseSillyTavernChatJsonl(rawText, { greetings, fallbackUserName: config.userName || 'User' });
 
     const currentSlotId = config.activeChatSlots?.[targetCardId] || 'default';
     const currentStoryKey = resolveStoryKey(targetCardId, currentSlotId);
@@ -3084,7 +3100,7 @@ registerAppAction(
     }
 
     storyLog.replaceTurns(storyKey, parsed.turns.map(turn => ({
-      ...turn, userName: parsed.userName || config.userName || 'User',
+      ...turn, userName: turn.userName || parsed.userName || config.userName || 'User',
     })));
 
     const nextPatch: Partial<TavernConfig> = {
@@ -3522,6 +3538,8 @@ registerAppAction(
     syncSessionToStoryKey(config, storyKey);
     const shared = storage.getSession(DEFAULT_SESSION_ID);
     shared.directorTurnState = 'idle';
+    shared.lastUserInputForCommit = undefined;
+    shared.lastTurnPersona = undefined;
     shared.stagedSidePaneInput = undefined;
     shared.stagedSidePaneInputAt = undefined;
     shared.pendingDirectorInput = undefined;

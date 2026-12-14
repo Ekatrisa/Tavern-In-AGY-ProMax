@@ -344,7 +344,8 @@ export class StoryLogStore {
 
       for (let i = split.fullEntries.length - 1; i >= 0; i--) {
         const { turn: t, includeUserFull } = split.fullEntries[i];
-        const aiDepth = msgDepth++;
+        const aiDepth = msgDepth;
+        if (!t.userOnly) msgDepth++;
         const userDepth = t.userMessage && includeUserFull ? msgDepth++ : aiDepth + 1;
         const parts: string[] = [];
         if (t.userMessage && includeUserFull) {
@@ -359,17 +360,19 @@ export class StoryLogStore {
               : t.userMessage;
           parts.push(`\n### Turn ${t.index} (${t.userName || userName})\n${userText}`);
         }
-        const strippedNarrative = stripMemorySummaryTags(t.narrative);
-        const aiText =
-          regexScripts.length > 0
-            ? applyRegexScripts(strippedNarrative, regexScripts, {
-                placement: 2,
-                target: 'prompt',
-                depth: aiDepth,
-                macroCtx: resumeMacroCtx(t),
-              })
-            : strippedNarrative;
-        parts.push(`\n### Turn ${t.index} (${charName})\n${aiText}`);
+        if (!t.userOnly) {
+          const strippedNarrative = stripMemorySummaryTags(t.narrative);
+          const aiText =
+            regexScripts.length > 0
+              ? applyRegexScripts(strippedNarrative, regexScripts, {
+                  placement: 2,
+                  target: 'prompt',
+                  depth: aiDepth,
+                  macroCtx: resumeMacroCtx(t),
+                })
+              : strippedNarrative;
+          parts.push(`\n### Turn ${t.index} (${charName})\n${aiText}`);
+        }
 
         const block = parts.join('\n');
         const blockTokens = estimateContextTokens(block);
@@ -411,7 +414,7 @@ export class StoryLogStore {
           (t.memorySummary && t.memorySummary.trim()) ||
           extractMemorySummary(t.narrative).summary ||
           buildFallbackSummary(t, Math.max(160, memCfg.summaryLengthHint));
-        const line = `- [Turn #${t.index}] ${text}`;
+        const line = `- [Turn #${t.index}${t.userOnly ? ` · ${t.userName || userName}` : ''}] ${text}`;
         const lineTokens = estimateContextTokens(line);
         const lineBytes = Buffer.byteLength(line, 'utf8');
         if (usedTokens + lineTokens > maxContextTokens || usedBytes + lineBytes > maxContextBytes) {
@@ -452,7 +455,8 @@ export class StoryLogStore {
 
     for (let i = candidateTurns.length - 1; i >= 0; i--) {
       const t = candidateTurns[i];
-      const aiDepth = msgDepth++;
+      const aiDepth = msgDepth;
+      if (!t.userOnly) msgDepth++;
       const userDepth = t.userMessage ? msgDepth++ : aiDepth + 1;
       const parts: string[] = [];
       if (t.userMessage) {
@@ -467,16 +471,18 @@ export class StoryLogStore {
             : t.userMessage;
         parts.push(`\n### Turn ${t.index} (${t.userName || userName})\n${userText}`);
       }
-      const aiText =
-        regexScripts.length > 0
-          ? applyRegexScripts(t.narrative, regexScripts, {
-              placement: 2,
-              target: 'prompt',
-              depth: aiDepth,
-              macroCtx: resumeMacroCtx(t),
-            })
-          : t.narrative;
-      parts.push(`\n### Turn ${t.index} (${charName})\n${aiText}`);
+      if (!t.userOnly) {
+        const aiText =
+          regexScripts.length > 0
+            ? applyRegexScripts(t.narrative, regexScripts, {
+                placement: 2,
+                target: 'prompt',
+                depth: aiDepth,
+                macroCtx: resumeMacroCtx(t),
+              })
+            : t.narrative;
+        parts.push(`\n### Turn ${t.index} (${charName})\n${aiText}`);
+      }
 
       const block = parts.join('\n');
       const blockTokens = estimateContextTokens(block);

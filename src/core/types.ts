@@ -143,6 +143,8 @@ export interface LiveCharacterState {
 }
 
 export interface StoryTurn {
+  /** Imported player input not followed by an assistant message. */
+  userOnly?: true;
   turnId: string;
   index: number;
   userMessage?: string;
@@ -257,6 +259,13 @@ export interface SessionRuntime {
   pendingDirectorScriptPrompts?: ScriptInjectedPrompt[];
   /** Fallback user message captured by PreInvocation in case story_commit_turn omits userMessage */
   lastUserInputForCommit?: string;
+  /** Persona that was active when lastUserInputForCommit entered the RP hooks. */
+  lastTurnPersona?: {
+    storyKey: string;
+    userName: string;
+    userPersona: string;
+    startedAt: number;
+  };
   /** Tracks whether [Memory Summary Contract] has already been injected in this session */
   memoryContractInjected?: boolean;
   /**

@@ -11,6 +11,8 @@ import { StoryLogStore } from '../src/core/story-log.js';
 import { handlePreInvocation } from '../src/agy/hook-pre-invocation.js';
 import { handleSessionStart } from '../src/agy/hook-session-start.js';
 import { buildChatRows } from '../src/ui/chat-rows.js';
+import { stageImInboundTurn } from '../src/agy/im-dispatcher.js';
+import { countStoryFloors } from '../src/core/memory-engine.js';
 
 describe('player personas through the side-pane MCP bridge', () => {
   let client: Client;
@@ -154,4 +156,120 @@ describe('player personas through the side-pane MCP bridge', () => {
     });
     expect(rows.filter(row => row.is_user).map(row => row.name)).toEqual(['沈砚', '林溪', '林溪']);
   });
+
+  it('keeps the author for a host message already started before a persona switch', async () => {
+    const conversationId = 'role';
+    handlePreInvocation({ conversationId, lastUserInput: '/rp', invocationNum: 1 }, storage);
+    handleSessionStart({ conversationId }, storage);
+    handlePreInvocation({ conversationId, lastUserInput: '推门进来', invocationNum: 1 }, storage);
+    expect(storage.getSession('default').lastUserInputForCommit).toBe('推门进来');
+    const original = await call(action);
+    await call(action, { revision: original.revision, change: create });
+    await call('story_commit_turn', { narrative: '店主回头' });
+    const turn = new StoryLogStore(dataDir).readTurns('hero').at(-1);
+    expect(turn?.userMessage).toBe('推门进来');
+    expect(turn?.userName).toBe('沈砚');
+    handlePreInvocation({ conversationId, lastUserInput: '推门进来', invocationNum: 1 }, storage);
+    await call('story_commit_turn', { narrative: '店主再次回头', userMessage: '推门进来' });
+    expect(new StoryLogStore(dataDir).readTurns('hero').map(t => t.userName)).toEqual(['沈砚', '林溪']);
+  });
+
+  it.each(['host', 'im'])('hands the frozen persona to a director writer from %s and commits it exactly once', async source => {
+    const conversationId = 'director';
+    storage.saveConfig({ directorMode: true });
+    handlePreInvocation({ conversationId, lastUserInput: '/rp', invocationNum: 1 }, storage);
+    const lastUserInput = source === 'host' ? '走近柜台' : stageImInboundTurn(storage, {
+      id: 'local-fixture', provider: 'telegram', chatId: 'fixture-chat', messageId: '1',
+      text: '走近柜台', receivedAt: Date.now(),
+    }, 1);
+    handlePreInvocation({ conversationId, lastUserInput, invocationNum: 1 }, storage);
+    const original = await call(action);
+    const added = await call(action, { revision: original.revision, change: create });
+    const writer = handleSessionStart({ conversationId: 'writer' }, storage);
+    const context = JSON.stringify(writer);
+    expect(context).toContain('沈砚：人设甲');
+    expect(context).not.toContain('人设乙');
+    expect(context).toContain('走近柜台');
+    await call('story_commit_turn', { narrative: '顺手把柜台擦干净' });
+    const log = new StoryLogStore(dataDir);
+    expect(log.readTurns('hero')[0]).toMatchObject({ userName: '沈砚', userMessage: '走近柜台' });
+    expect(storage.getSession('default').lastTurnPersona).toBeUndefined();
+    expect((await call(action)).activeId).toBe(added.activeId);
+    await call('story_commit_turn', { narrative: '收好桌布' });
+    expect(log.readTurns('hero')[1]).toMatchObject({ userName: '林溪' });
+    expect(log.readTurns('hero')[1].userMessage).toBeUndefined();
+  });
+
+  it('keeps a pending author on write failure, but will not reuse an expired or cross-slot snapshot', async () => {
+    const conversationId = 'role';
+    handlePreInvocation({ conversationId, lastUserInput: '/rp', invocationNum: 1 }, storage);
+    handlePreInvocation({ conversationId, lastUserInput: '推门进来', invocationNum: 1 }, storage);
+    const original = await call(action);
+    await call(action, { revision: original.revision, change: create });
+    const mock = vi.spyOn(fs, 'appendFileSync').mockImplementationOnce(() => { throw new Error('fixture write failure'); });
+    try {
+      const failure = await client.callTool({ name: 'story_commit_turn', arguments: { narrative: '重试之前' } });
+      expect(failure.isError).toBe(true);
+    } finally { mock.mockRestore(); }
+    const log = new StoryLogStore(dataDir);
+    expect(log.readTurns('hero')).toHaveLength(0);
+    expect(storage.getSession('default').lastTurnPersona?.userName).toBe('沈砚');
+    await call('story_commit_turn', { narrative: '重试成功' });
+    expect(log.readTurns('hero')[0]).toMatchObject({ userName: '沈砚', userMessage: '推门进来' });
+    for (const stale of ['ttl', 'other-slot']) {
+      handlePreInvocation({ conversationId, lastUserInput: '不该被继承', invocationNum: 1 }, storage);
+      const session = storage.getSession('default');
+      session.lastTurnPersona!.userName = '旧的';
+      if (stale === 'ttl') session.lastTurnPersona!.startedAt -= 31 * 60_000;
+      else session.lastTurnPersona!.storyKey = 'hero__slot_other';
+      storage.saveSession(session);
+      await call('story_commit_turn', { narrative: '来自新的一轮' });
+      expect(log.readTurns('hero').at(-1)?.userName).toBe('林溪');
+      expect(log.readTurns('hero').at(-1)?.userMessage).toBeUndefined();
+    }
+  });
+
+  it('preserves per-message names when importing a chat with different player personas', async () => {
+    const jsonText = [
+      { user_name: '旧署名', character_name: '书店', chat_metadata: {} },
+      { name: '沈砚', is_user: true, mes: '先问好' },
+      { name: ' 沈砚 ', is_user: true, mes: '再点头' },
+      { name: '林溪', is_user: true, mes: '打开窗子' },
+      { name: '书店', is_user: false, mes: '窗开了' },
+      { is_user: true, mes: '没签名' },
+      { name: '   ', is_user: true, mes: '空白署名' },
+    ].map(row => JSON.stringify(row)).join('\n');
+    const result = await call('story_app_import_chat_history', { filename: 'story.jsonl', cardId: 'hero', jsonText });
+    const turns = result.storyTurns;
+    expect(turns).toMatchObject([
+      { userName: '沈砚', userMessage: '先问好\n\n再点头', narrative: '', userOnly: true },
+      { userName: '林溪', userMessage: '打开窗子', narrative: '窗开了' },
+      { userName: '旧署名', userMessage: '没签名\n\n空白署名', narrative: '', userOnly: true },
+    ]);
+    const log = new StoryLogStore(dataDir);
+    expect(countStoryFloors(turns)).toBe(4);
+    for (const enabled of [false, true]) {
+      const history = log.formatForForkResume(turns, '书店', '未署名', { memoryPlugin: { enabled, recentFullFloors: 4 } });
+      expect(history.match(/\(书店\)/g)).toHaveLength(1);
+      expect(history).toContain('(沈砚)');
+      expect(history).toContain('(旧署名)');
+    }
+    const { rows } = buildChatRows({
+      characterName: '书店', userName: '未署名', activeGreetingIndex: 0, greetings: [], turns,
+      savedSnapshots: new Map(), recentSnapshots: new Map(),
+    });
+    expect(rows.map(row => row.name)).toEqual(['沈砚', '林溪', '书店', '旧署名']);
+  });
+
+  it('falls back to the active persona when an imported message and its header have no usable name', async () => {
+    const jsonText = [
+      { user_name: 'unused', character_name: '书店', chat_metadata: {} },
+      { is_user: true, mes: '开门了' },
+      { name: '沈砚', is_user: true, mes: '我进来' },
+      { name: '书店', is_user: false, mes: '你好' },
+    ].map(row => JSON.stringify(row)).join('\n');
+    const result = await call('story_app_import_chat_history', { filename: 'story.jsonl', cardId: 'hero', jsonText });
+    expect(result.storyTurns).toMatchObject([{ userName: '沈砚', userMessage: '开门了\n\n我进来', narrative: '你好' }]);
+  });
+
 });

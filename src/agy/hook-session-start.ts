@@ -1,5 +1,5 @@
 import { isDirectMain } from './is-direct-main.js';
-import { activePersonaSignature } from '../core/user-personas.js';
+import { activePersonaSignature, readTurnPersona } from '../core/user-personas.js';
 import { TavernStorage } from '../core/storage.js';
 import { assembleSessionStart, splitIntoInjectChunks } from '../core/prompt-assembler.js';
 import { hasEjsInAssets, initEjsSandbox } from '../core/ejs-engine.js';
@@ -29,7 +29,7 @@ export function handleSessionStart(
   payload: SessionStartInput,
   storage = new TavernStorage(),
 ): HookOutput {
-  const config = storage.getConfig();
+  let config = storage.getConfig();
 
   if (!config.enabled || !config.activeCardId) {
     return {};
@@ -68,6 +68,10 @@ export function handleSessionStart(
   if (config.directorMode) {
     if (!hasFreshDirectorInput) {
       if (shared.pendingDirectorInput || shared.pendingDirectorScriptPrompts) {
+        if (shared.pendingDirectorInput && shared.pendingDirectorInput === shared.lastUserInputForCommit) {
+          shared.lastUserInputForCommit = undefined;
+          shared.lastTurnPersona = undefined;
+        }
         shared.pendingDirectorInput = undefined;
         shared.pendingDirectorInputAt = undefined;
         shared.pendingDirectorScriptPrompts = undefined;
@@ -82,6 +86,11 @@ export function handleSessionStart(
       return {};
     }
     pendingDirectorInput = shared.pendingDirectorInput!;
+    const dispatchedPersona = pendingDirectorInput === shared.lastUserInputForCommit
+      ? readTurnPersona(shared, resolveStoryKey(card.id, config.activeChatSlots?.[card.id])) : undefined;
+    if (dispatchedPersona) {
+      config = { ...config, userName: dispatchedPersona.userName, userPersona: dispatchedPersona.userPersona };
+    }
     scriptInjectedPrompts = shared.pendingDirectorScriptPrompts;
     shared.pendingDirectorInput = undefined;
     shared.pendingDirectorInputAt = undefined;
@@ -229,7 +238,7 @@ export function handleSessionStart(
 }
 
 async function warmupEjsIfNeeded(storage: TavernStorage): Promise<void> {
-  const config = storage.getConfig();
+  let config = storage.getConfig();
   if (!config.enabled || !config.activeCardId) return;
   const card = storage.getCard(config.activeCardId);
   if (!card) return;

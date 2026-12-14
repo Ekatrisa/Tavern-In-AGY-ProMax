@@ -149,6 +149,7 @@ interface WaveOption {
 }
 
 interface StoryTurnItem {
+  userOnly?: true;
   turnId: string;
   index: number;
   userMessage?: string;
@@ -2478,7 +2479,7 @@ export function AppView() {
                       {t.userMessage}
                     </div>
                   )}
-                  <div className="story-paper">
+                  {!t.userOnly && <div className="story-paper">
                     <div className="row">
                       <span className="muted">
                         #{t.index} · {activeCard?.name ?? '角色'}
@@ -2596,7 +2597,7 @@ export function AppView() {
                         onMutateMessages={handleMutateMessages}
                       />
                     )}
-                  </div>
+                  </div>}
                 </React.Fragment>
               );
             })}

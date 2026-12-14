@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type { TavernConfig, UserPersonaLibrary, UserPersonaChange } from './types.js';
+import type { SessionRuntime, TavernConfig, UserPersonaLibrary, UserPersonaChange } from './types.js';
 
 // The old scalar fields remain the public projection, including for older plugin builds.
 // Legacy libraries are materialized only on a write, never by opening the panel.
@@ -59,4 +59,16 @@ export function changeUserPersona(config: TavernConfig, change: UserPersonaChang
     // Do not rewrite old story files just because the player switched personas.
     legacyUserName: config.legacyUserName || config.userName || 'User',
   };
+}
+
+// Only the existing one-turn shared handoff carries an outstanding persona.
+export function captureTurnPersona(config: TavernConfig, storyKey: string): NonNullable<SessionRuntime['lastTurnPersona']> {
+  return { storyKey, userName: config.userName || 'User', userPersona: config.userPersona ?? '', startedAt: Date.now() };
+}
+
+export function readTurnPersona(session: SessionRuntime, storyKey: string) {
+  const persona = session.lastTurnPersona;
+  // Bound abandoned turns without expiring an ordinary long generation or disk-write retry.
+  return session.lastUserInputForCommit && persona?.storyKey === storyKey && Date.now() - persona.startedAt <= 30 * 60_000
+    ? persona : undefined;
 }
