@@ -1835,6 +1835,9 @@ registerAppAction(
     const nextSessionBytes = (resetSession ? 0 : existing.totalBytes - removedBytes) + incomingBytes;
     const nextGlobalBytes = currentGlobalBytes - removedBytes + incomingBytes;
     if (nextSessionBytes > MAX_UPLOAD_TOTAL_BYTES || nextGlobalBytes > MAX_UPLOAD_TOTAL_BYTES) {
+      // The sidebar retries with a fresh ID. Free just this failed partial
+      // upload, not other imports or a completed payload awaiting consumption.
+      if (existing?.chunks.includes(undefined)) pendingUploads.delete(uploadId);
       throw new Error(`Upload payload exceeds total byte limit of ${MAX_UPLOAD_TOTAL_BYTES} bytes`);
     }
 

@@ -26,6 +26,7 @@ import { MvuTreeView } from './MvuTreeView';
 import { TavernFrontendHost, type CardFrontendPayload } from './TavernFrontendHost';
 import { MvuZodRuntimeHost, type MvuZodRuntimeHandle } from './MvuZodRuntimeHost';
 import { FloorRenderer } from './FloorRenderer';
+import { GlobalHelperManager, prepareGlobalHelperImport } from './GlobalHelperManager';
 import { RegexManager, type RegexImportMode, type RegexMutation, type RegexSummary } from './RegexManager';
 import { ExternalWorldbookEditor } from './ExternalWorldbookEditor';
 import { EmbeddedWorldbookEntryEditor } from './WorldbookEntryEditor';
@@ -220,6 +221,7 @@ interface BootstrapData {
   activeChatSlot?: string;
   globalRegexScripts?: RegexSummary[];
   globalRegexRevision?: string;
+  globalHelperScripts?: Array<HelperScriptSummary & { id: string; contentHash: string }>;
   activeDisplayRegexScripts?: RegexScript[];
   imBridgeStatus?: ImBridgeStatusSummary;
   dataDir: string;
@@ -309,7 +311,8 @@ export function AppView() {
   const [pendingSend, setPendingSend] = useState<string | null>(null);
   const sendingRef = useRef<boolean>(false);
   const pendingBaseLastTurnIdRef = useRef<string | null>(null);
-  const [cardFrontend, setCardFrontend] = useState<CardFrontendPayload | null>(null);
+  const [cardFrontend, setCardFrontend] = useState<{ signature: string; payload: CardFrontendPayload } | null>(null);
+  const [frontendRetry, setFrontendRetry] = useState(0);
   const runtimeRef = useRef<MvuZodRuntimeHandle>(null);
   const [runtimeRevision, setRuntimeRevision] = useState(0);
   const [runtimeReady, setRuntimeReady] = useState(false);
@@ -956,6 +959,25 @@ export function AppView() {
     }
   }
 
+  async function importGlobalHelpers(file: File) {
+    let saved = false;
+    await runScriptMutation(async () => {
+      try {
+        const text = prepareGlobalHelperImport(await file.text(), file.name);
+        const staged = await stageUploadText(text, '全局助手');
+        if (!staged) return;
+        const result = await callTool('story_app_import_helper_script', { filename: file.name, mode: 'append', ...staged });
+        if (result?.config) {
+          saved = true;
+          setStatusMsg('全局助手已导入，请手动启用可信脚本。');
+        }
+      } catch (err) {
+        setStatusMsg(`导入助手脚本失败: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    });
+    return saved;
+  }
+
   function stageRegexImport(target: RegexTarget, fileName: string, jsonText: string, raw: unknown) {
     const count = parseRegexImportJson(raw).length;
     setPendingRegexImport({ ...target, fileName, jsonText, count });
@@ -977,7 +999,7 @@ export function AppView() {
     }
   }
 
-  async function runRegexMutation(operation: () => Promise<void>) {
+  async function runScriptMutation(operation: () => Promise<void>) {
     if (regexBusyRef.current) return;
     regexBusyRef.current = true;
     setRegexBusy(true);
@@ -1027,7 +1049,7 @@ export function AppView() {
         loadRule={(index, loadedRevision) => loadRegexRule(target, index, loadedRevision)}
         saveRule={async (index, loadedRevision, patch) => {
           if (regexBusyRef.current) throw new Error('另一项正则操作正在执行，请稍后重试');
-          await runRegexMutation(async () => {
+          await runScriptMutation(async () => {
             const staged = await stageUploadText(JSON.stringify(patch), '正则修改');
             if (!staged) throw new Error('正则修改上传未完成');
             const result = await callTool('story_app_edit_regex', {
@@ -1041,7 +1063,7 @@ export function AppView() {
         onCancelImport={() => setPendingRegexImport(null)}
         onImport={(mode: RegexImportMode) => {
           if (!pending || !revision) return;
-          void runRegexMutation(async () => {
+          void runScriptMutation(async () => {
             const staged = await stageUploadText(pending.jsonText, `正则 ${pending.fileName}`);
             if (!staged) return;
             setStatusMsg(`正在导入正则 ${pending.fileName}...`);
@@ -1053,7 +1075,7 @@ export function AppView() {
         }}
         onManage={(mutation: RegexMutation) => {
           if (!revision) return;
-          void runRegexMutation(async () => {
+          void runScriptMutation(async () => {
             const ok = await callTool('story_app_manage_regex', { ...target, revision, ...mutation });
             if (!ok) return;
             const action = mutation.action === 'clear' ? '清空'
@@ -1142,10 +1164,20 @@ export function AppView() {
   }, [data]);
   completionSettingsRef.current = activePreset?.samplingMeta ?? {};
 
-  const loadedFrontend = cardFrontend?.cardId === (activeCard?.id ?? '') &&
-    (!('presetId' in cardFrontend) || (cardFrontend.presetId ?? null) === (activePreset?.id ?? null))
-    ? cardFrontend : null;
-  const frontend = loadedFrontend;
+  // Include backend content hashes so equal-length edits invalidate the stage.
+  // Disabled global imports should not restart existing card or preset scripts.
+  const enabledHelperSig = useMemo(() => JSON.stringify([
+    activeCard?.id, activePreset?.id, activeCard?.helperScripts, activePreset?.helperScripts,
+    data?.globalHelperScripts?.filter(script => script.enabled),
+  ]), [activeCard, activePreset, data?.globalHelperScripts]);
+  const needsFrontend = !data?.panelPreview && Boolean(
+    activeCard?.hasHelperScripts || activeCard?.hasFrontendHtml ||
+    activePreset?.helperScripts?.some(s => s.enabled) || data?.globalHelperScripts?.some(s => s.enabled)
+  );
+  const frontend = needsFrontend && cardFrontend?.signature === enabledHelperSig &&
+    cardFrontend.payload.cardId === (activeCard?.id ?? '') &&
+    (!('presetId' in cardFrontend.payload) || (cardFrontend.payload.presetId ?? null) === (activePreset?.id ?? null))
+    ? cardFrontend.payload : null;
   const cardKey = data?.config.activeCardId ?? '';
   const slotKey = data?.activeChatSlot ?? 'default';
   const savedSnapshots = useMemo(() => new Map<string, Record<string, unknown> | null>(), [cardKey, slotKey]);
@@ -1400,9 +1432,6 @@ export function AppView() {
     };
   }, [handleApiProxy, handleExportFile]);
 
-  const enabledHelperSig = useMemo(() => {
-    return JSON.stringify([activeCard?.id, activePreset?.id, activeCard?.helperScripts, activePreset?.helperScripts]);
-  }, [activeCard, activePreset]);
   const cardRegexRevision = activeCard?.regexRevision;
 
   useEffect(() => {
@@ -1428,36 +1457,36 @@ export function AppView() {
     );
   }, [frontend]);
 
-  // Auto-load card/preset helper scripts in the background so MVU Zod schemas register automatically.
-  // `hasFrontendHtml` is included because cards with only a status-bar regex still render inline
-  // widgets that need `customExtensions` (`getExtension()`) — not just cards with helper scripts.
+  // Auto-load global, preset and character helpers into the same background sandbox.
   useEffect(() => {
-    const needsFrontend =
-      Boolean(activeCard?.hasHelperScripts) ||
-      Boolean(activeCard?.hasFrontendHtml) ||
-      Boolean(activePreset?.helperScripts?.some((s) => s.enabled));
-    if (!needsFrontend || data?.panelPreview) {
-      if (!needsFrontend) setCardFrontend(current => current?.htmlTemplates.length ? null : current);
+    if (!needsFrontend) {
+      setCardFrontend(null);
       setMvuSchemaCount(0);
       return;
     }
     let cancelled = false;
     const app = appRef.current;
     if (!app) return;
-    callAppTool(app, 'story_app_get_card_frontend', { cardId: activeCard?.id })
+    // Some transports turn an undefined field into null; omit cardId entirely
+    // when loading global/preset helpers without an active character.
+    callAppTool(app, 'story_app_get_card_frontend', activeCard ? { cardId: activeCard.id } : {})
       .then((res) => {
-        if (cancelled || res?.isError) return;
+        if (cancelled) return;
         const sc = res?.structuredContent as CardFrontendPayload | undefined;
-        if (sc) setCardFrontend(sc);
+        if (res?.isError || !sc || sc.cardId !== (activeCard?.id ?? '')) {
+          setStatusMsg('前端资源加载失败，请在「状态与设置」重新加载。');
+          return;
+        }
+        setCardFrontend({ signature: enabledHelperSig, payload: sc });
       })
       .catch(() => {
-        // ignore transient errors
+        if (!cancelled) setStatusMsg('前端资源加载失败，请在「状态与设置」重新加载。');
       });
     return () => {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enabledHelperSig, cardRegexRevision, activeCard?.hasFrontendHtml, data?.panelPreview]);
+  }, [enabledHelperSig, cardRegexRevision, activeCard?.hasFrontendHtml, needsFrontend, frontendRetry]);
 
   const statWriteQueue = useRef(Promise.resolve());
   const statWriteVersion = useRef(0);
@@ -2879,6 +2908,22 @@ export function AppView() {
 
               {renderRegexManager('全局正则脚本', { scope: 'global' }, data.globalRegexRevision, data.globalRegexScripts)}
 
+              {data.globalHelperScripts && (
+                <GlobalHelperManager
+                  scripts={data.globalHelperScripts}
+                  busy={regexBusy || !!data.panelPreview}
+                  onImport={importGlobalHelpers}
+                  onToggle={({ id, index }, enabled) => void runScriptMutation(async () => {
+                    if (await callTool('story_app_toggle_global_helper', { id, index, enabled })) {
+                      setStatusMsg(enabled ? '已启用全局助手。' : '已停用全局助手。');
+                    }
+                  })}
+                  onDelete={({ id, index }) => void runScriptMutation(async () => {
+                    if (await callTool('story_app_delete_global_helper', { id, index })) setStatusMsg('已移除全局助手。');
+                  })}
+                />
+              )}
+
               {activePreset && (
                 <>
                   <div className="muted">采样参数由 AGY 宿主托管。点击提示词名称可编辑正文。</div>
@@ -3519,10 +3564,7 @@ export function AppView() {
 
           {tab === 'state' && (
             <>
-              {activeCard &&
-                (activeCard.hasFrontendHtml ||
-                  activeCard.hasHelperScripts ||
-                  Boolean(activePreset?.helperScripts?.some((s) => s.enabled))) && (
+              {needsFrontend && (
                 frontend ? (
                   <TavernFrontendHost
                     onApiProxy={handleApiProxy}
@@ -3551,35 +3593,11 @@ export function AppView() {
                   <div className="card-box">
                     <div className="row">
                       <div>
-                        <strong>✨ 检测到角色卡自带前端美化 / 助手脚本</strong>
-                        <div className="muted">
-                          可在侧边栏通过 卡片脚本垫片加载，完全不碰 AGY 主窗口。
-                        </div>
+                        <strong>正在加载前端资源与助手脚本</strong>
+                        <div className="muted">如果长时间没有响应，可重新加载。</div>
                       </div>
-                      <button
-                        className="btn btn-primary"
-                        onClick={async () => {
-                          const app = appRef.current;
-                          if (!app) return;
-                          const requestedCardId = activeCard.id;
-                          setStatusMsg('正在加载角色卡前端资源...');
-                          try {
-                            const res = await callAppTool(app, 'story_app_get_card_frontend', { cardId: requestedCardId });
-                            if (res?.isError) {
-                              setStatusMsg('加载角色卡前端资源失败');
-                              return;
-                            }
-                            const sc = res?.structuredContent as CardFrontendPayload | undefined;
-                            if (sc && sc.cardId === requestedCardId) {
-                              setCardFrontend(sc);
-                              setStatusMsg('角色卡前端资源已就绪');
-                            }
-                          } catch (err) {
-                            setStatusMsg(`加载前端资源失败: ${String(err)}`);
-                          }
-                        }}
-                      >
-                        加载美化舞台
+                      <button className="btn btn-primary" onClick={() => setFrontendRetry(n => n + 1)}>
+                        重新加载
                       </button>
                     </div>
                   </div>

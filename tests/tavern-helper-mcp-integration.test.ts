@@ -9,6 +9,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { routeAppToolCalls } from './helpers/mcp-client.js';
 import { applyRegexScripts } from '../src/core/regex-engine.js';
 import { TavernStorage } from '../src/core/storage.js';
+import { prepareGlobalHelperImport } from '../src/ui/GlobalHelperManager.js';
 
 describe('TavernHelper MCP actions end-to-end integration', () => {
   const uri = 'ui://story-studio/app.html';
@@ -179,6 +180,28 @@ describe('TavernHelper MCP actions end-to-end integration', () => {
 
     const synthDeleted = await call('story_app_delete_global_helper', { id: uiSyntheticId, index: 0 });
     expect(synthDeleted.globalHelperScripts).toHaveLength(0);
+  });
+
+  it('keeps sidebar global imports inactive until enabled, including same-id updates with no card or preset', async () => {
+    const prepare = (value: string) => prepareGlobalHelperImport(JSON.stringify({
+      type: 'folder', children: [{ type: 'script', id: 'global-only', name: 'Example', enabled: true, content: value }],
+    }), 'helpers.json');
+    expect(() => prepareGlobalHelperImport('{"prompts":[]}', 'preset.json')).toThrow();
+    const imported = await call('story_app_import_helper_script', { filename: 'helpers.json', jsonText: prepare('let a=1;') });
+    expect(imported.globalHelperScripts).toMatchObject([{ id: 'global-only', enabled: false }]);
+    expect((await call('story_app_get_card_frontend')).helperScripts).toEqual([]);
+    const target = { id: 'global-only', index: 0 };
+    await call('story_app_toggle_global_helper', { ...target, enabled: true });
+    expect((await call('story_app_get_card_frontend')).helperScripts).toMatchObject([{ source: 'global', content: 'let a=1;' }]);
+    const updated = await call('story_app_import_helper_script', { filename: 'helpers.json', jsonText: prepare('let a=2;') });
+    expect(updated.globalHelperScripts).toMatchObject([{ id: 'global-only', enabled: false }]);
+    expect(updated.globalHelperScripts[0].contentHash).not.toBe(imported.globalHelperScripts[0].contentHash);
+    await call('story_app_toggle_global_helper', { ...target, enabled: true });
+    expect((await call('story_app_get_card_frontend')).helperScripts).toMatchObject([{ content: 'let a=2;' }]);
+    await call('story_app_toggle_global_helper', { ...target, enabled: false });
+    expect((await call('story_app_get_card_frontend')).helperScripts).toEqual([]);
+    await call('story_app_delete_global_helper', target);
+    expect((await call('story_app_bootstrap')).globalHelperScripts).toEqual([]);
   });
 
   it('handles preset full lifecycle, Blocker-1 (CE-1A/CE-1B), Blocker-2 (CE-3), Major-2 (CE-4B), uploadId, receiptOnly:false, active delete, rename errors, and toggle guards', async () => {
@@ -706,6 +729,11 @@ describe('TavernHelper MCP actions end-to-end integration', () => {
     expect(
       (await callRaw('story_app_upload_chunk', { uploadId: 'big-session', chunkIndex: 40, totalChunks: 41, data: halfMiB })).isError,
     ).toBe(true);
+
+    // Failed UI uploads are retried under a new ID. The abandoned partial
+    // upload must not block even a two-byte retry for the next five minutes.
+    await call('story_app_upload_chunk', { uploadId: 'retry', chunkIndex: 0, totalChunks: 1, data: '[]' });
+    await call('story_app_replace_regexes', { scope: 'global', uploadId: 'retry' });
 
     // 4. Cross-session global 20 MiB cap: Session A = 15 MiB (30 x 512 KiB) + Session B = 5 MiB (10 x 512 KiB) ok, +0.5 MiB fails
     for (let i = 0; i < 30; i++) {
