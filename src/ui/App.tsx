@@ -28,6 +28,7 @@ import { MvuTreeView } from './MvuTreeView';
 import { TavernFrontendHost, type CardFrontendPayload } from './TavernFrontendHost';
 import { MvuZodRuntimeHost, type MvuZodRuntimeHandle } from './MvuZodRuntimeHost';
 import { FloorRenderer } from './FloorRenderer';
+import { loadFrontendWithScriptCache, type HelperScriptCache } from './helper-script-cache';
 import { GlobalHelperManager, prepareGlobalHelperImport } from './GlobalHelperManager';
 import { RegexManager, type RegexImportMode, type RegexMutation, type RegexSummary } from './RegexManager';
 import { ExternalWorldbookEditor } from './ExternalWorldbookEditor';
@@ -224,6 +225,7 @@ interface BootstrapData {
   storyTurns: StoryTurnItem[];
   chatSlots?: ChatSlotSummary[];
   activeChatSlot?: string;
+  storyRevision?: string;
   globalRegexScripts?: RegexSummary[];
   globalRegexRevision?: string;
   globalHelperScripts?: Array<HelperScriptSummary & { id: string; contentHash: string }>;
@@ -332,6 +334,7 @@ export function AppView() {
   const sendingRef = useRef<boolean>(false);
   const pendingBaseLastTurnIdRef = useRef<string | null>(null);
   const [cardFrontend, setCardFrontend] = useState<{ signature: string; payload: CardFrontendPayload } | null>(null);
+  const helperScriptCache = useRef<HelperScriptCache>(new Map());
   const [frontendRetry, setFrontendRetry] = useState(0);
   const runtimeRef = useRef<MvuZodRuntimeHandle>(null);
   const [runtimeRevision, setRuntimeRevision] = useState(0);
@@ -601,6 +604,7 @@ export function AppView() {
     const startedAt = Date.now();
     const MAX_POLL_MS = 20 * 60 * 1000;
     let timer = 0;
+    let knownStoryRevision = data?.storyRevision;
 
     const pollOnce = async () => {
       if (cancelled) return;
@@ -612,9 +616,10 @@ export function AppView() {
       const app = appRef.current;
       if (app) {
         try {
-          const res = await callAppTool(app, 'story_app_bootstrap', {});
+          const res = await callAppTool(app, 'story_app_bootstrap', knownStoryRevision ? { knownStoryRevision } : {});
           const sc = res?.structuredContent as BootstrapData | undefined;
           if (!cancelled && sc && sc.config) {
+            knownStoryRevision = sc.storyRevision;
             const turns = sc.storyTurns ?? [];
             const latestTurn = turns[turns.length - 1];
             const latestId = latestTurn?.turnId ?? null;
@@ -641,6 +646,8 @@ export function AppView() {
       cancelled = true;
       window.clearTimeout(timer);
     };
+    // Keep this wait's initial revision; a render or manual refresh must not reset its timeout.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingSend]);
 
   // Sidebar Relay loop: refreshes relay heartbeat and receives queued external IM inbound messages
@@ -1483,15 +1490,24 @@ export function AppView() {
     if (!app) return;
     // Some transports turn an undefined field into null; omit cardId entirely
     // when loading global/preset helpers without an active character.
-    callAppTool(app, 'story_app_get_card_frontend', activeCard ? { cardId: activeCard.id } : {})
-      .then((res) => {
+    const targetCardId = activeCard?.id;
+    const targetPresetId = activePreset?.id ?? null;
+    void loadFrontendWithScriptCache(async skipScriptHashes => {
+      const res = await callAppTool(app, 'story_app_get_card_frontend', {
+        ...(targetCardId === undefined ? {} : { cardId: targetCardId }),
+        ...(skipScriptHashes ? { skipScriptHashes } : {}),
+      });
+      const sc = res?.structuredContent as CardFrontendPayload | undefined;
+      if (res.isError || !sc || sc.cardId !== (targetCardId ?? '') ||
+          ('presetId' in sc && (sc.presetId ?? null) !== targetPresetId)) {
+        throw new Error('前端目标已切换或资源未能读取');
+      }
+      return sc;
+    }, helperScriptCache.current)
+      .then(({ payload, cache }) => {
         if (cancelled) return;
-        const sc = res?.structuredContent as CardFrontendPayload | undefined;
-        if (res?.isError || !sc || sc.cardId !== (activeCard?.id ?? '')) {
-          setStatusMsg('前端资源加载失败，请在「状态与设置」重新加载。');
-          return;
-        }
-        setCardFrontend({ signature: enabledHelperSig, payload: sc });
+        helperScriptCache.current = cache;
+        setCardFrontend({ signature: enabledHelperSig, payload });
       })
       .catch(() => {
         if (!cancelled) setStatusMsg('前端资源加载失败，请在「状态与设置」重新加载。');

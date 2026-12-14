@@ -21,7 +21,7 @@ export interface FrontendHtmlTemplate {
   html: string;
 }
 
-export type HelperScriptItem = TavernHelperScript;
+export type HelperScriptItem = TavernHelperScript & { contentHash?: string; omittedContent?: boolean };
 
 export interface CardFrontendPayload {
   cardId: string;

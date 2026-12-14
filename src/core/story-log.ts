@@ -64,8 +64,17 @@ export interface ResumeBudgetOptions {
   memoryPlugin?: Partial<MemoryPluginConfig>;
 }
 
+// Keep at most one recently-read archive's snapshots; large archives use the uncached path.
+const SNAPSHOT_CACHE_MAX_FILE_BYTES = 32 * 1024 * 1024;
+const SNAPSHOT_CACHE_TTL_MS = 10_000;
+
 export class StoryLogStore {
   private readonly storiesDir: string;
+  private snapshotCache?: {
+    revision: string;
+    snapshots: Map<string, StoryTurn['statData']>;
+    timer: ReturnType<typeof setTimeout>;
+  };
 
   constructor(dataDir: string) {
     this.storiesDir = path.join(dataDir, 'stories');
@@ -76,6 +85,20 @@ export class StoryLogStore {
 
   private filePath(storyKey: string): string {
     return path.join(this.storiesDir, `${safeKey(storyKey)}.jsonl`);
+  }
+
+  getFileRevision(storyKey: string): { revision: string; exists: boolean; size: number } | null {
+    try {
+      const stat = fs.statSync(this.filePath(storyKey), { bigint: true });
+      return {
+        revision: JSON.stringify([storyKey, ...[stat.dev, stat.ino, stat.size, stat.ctimeNs, stat.mtimeNs].map(String)]),
+        exists: true,
+        size: Number(stat.size),
+      };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return null;
+      return { revision: JSON.stringify([storyKey, 'missing']), exists: false, size: 0 };
+    }
   }
 
   /**
@@ -164,6 +187,32 @@ export class StoryLogStore {
       }
     }
     return turns;
+  }
+
+  readSnapshots(storyKey: string, turnIds: string[]): Map<string, StoryTurn['statData']> {
+    const stamp = this.getFileRevision(storyKey);
+    if (this.snapshotCache && this.snapshotCache.revision !== stamp?.revision) {
+      clearTimeout(this.snapshotCache.timer);
+      this.snapshotCache = undefined;
+    }
+    if (!this.snapshotCache) {
+      const wanted = new Set(turnIds);
+      const snapshots = new Map<string, StoryTurn['statData']>();
+      const cacheable = stamp?.exists && stamp.size <= SNAPSHOT_CACHE_MAX_FILE_BYTES;
+      for (const turn of this.readTurns(storyKey)) {
+        if (cacheable || wanted.has(turn.turnId)) snapshots.set(turn.turnId, turn.statData);
+      }
+      // Do not publish a cache for a file that changed during the synchronous read.
+      if (cacheable && this.getFileRevision(storyKey)?.revision === stamp.revision) {
+        const timer = setTimeout(() => { this.snapshotCache = undefined; }, SNAPSHOT_CACHE_TTL_MS);
+        timer.unref();
+        this.snapshotCache = { revision: stamp.revision, snapshots, timer };
+      } else {
+        return new Map(turnIds.map(id => [id, snapshots.get(id)]));
+      }
+    }
+    const snapshots = this.snapshotCache.snapshots;
+    return new Map(turnIds.map(id => [id, snapshots.get(id)]));
   }
 
   appendTurn(

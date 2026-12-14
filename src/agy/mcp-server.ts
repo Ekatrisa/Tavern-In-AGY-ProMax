@@ -397,9 +397,24 @@ function regexRevision(scripts: RegexScript[]): string {
   return createHash('sha256').update(JSON.stringify(scripts)).digest('hex');
 }
 
+// Match bootstrap's fallback for an empty or externally removed playthrough.
+function getActiveStoryRevision(config: TavernConfig) {
+  const cardId = config.activeCardId || 'default';
+  const slot = config.activeCardId ? (config.activeChatSlots?.[cardId] || 'default') : 'default';
+  let key = resolveStoryKey(cardId, slot);
+  let stamp = storyLog.getFileRevision(key);
+  if (stamp?.exists === false && slot !== 'default') {
+    key = resolveStoryKey(cardId);
+    stamp = storyLog.getFileRevision(key);
+  }
+  return { key, revision: stamp?.revision };
+}
+
 function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?: boolean }) {
   // Inactive personas are private to the dedicated app action, not every bootstrap.
   const { userPersonas: _omitPersonas, ...config } = storage.getConfig();
+  // Stamp before reading so a concurrent append cannot give old text a new revision.
+  const observedStory = opts?.slimForPanelOpen ? undefined : getActiveStoryRevision(config);
   const cards = storage.listCards();
   const presets = storage.listPresets();
   const globalScripts = storage.getGlobalRegexScripts();
@@ -555,6 +570,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
       mvuCommands && slimTurn.turnId === storyTurns.at(-1)?.turnId ? { ...slimTurn, mvuCommands } : slimTurn),
     chatSlots,
     activeChatSlot,
+    storyRevision: observedStory?.key === storyKey ? observedStory.revision : undefined,
     chatVariables: opts?.slimForPanelOpen
       ? undefined
       : (session.scopedVariables?.chatByStoryKey?.[storyKey] ?? {}),
@@ -1142,14 +1158,19 @@ registerAppAction(
   'story_app_bootstrap',
   {
     title: 'Bootstrap App Data',
-    description: 'Fetch all cards, presets, lorebooks, config, MVU stat_data, story turns, and session state for the side-pane UI.',
-    inputSchema: {},
+    description: 'Fetch all side-pane UI data, or check a known story revision when waiting for a new turn.',
+    inputSchema: { knownStoryRevision: z.string().optional() },
     _meta: APP_ONLY_META,
   },
-  async () => ({
-    content: [{ type: 'text', text: 'ok' }],
-    structuredContent: buildBootstrapPayload(),
-  }),
+  async ({ knownStoryRevision }) => {
+    if (knownStoryRevision && knownStoryRevision === getActiveStoryRevision(storage.getConfig()).revision) {
+      return { content: [], structuredContent: { storyUnchanged: true } };
+    }
+    return {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: buildBootstrapPayload(),
+    };
+  },
 );
 
 function serializeWorldbookEntryForSandbox(e: Lorebook['entries'][number]) {
@@ -3343,14 +3364,14 @@ registerAppAction(
     const config = storage.getConfig();
     const activeId = config.activeCardId || 'default';
     const slot = config.activeChatSlots?.[activeId] || 'default';
-    const turns = cardId === activeId && chatSlot === slot ? storyLog.readTurns(getActiveStoryKey(config)) : [];
+    const byId = cardId === activeId && chatSlot === slot
+      ? storyLog.readSnapshots(getActiveStoryKey(config), turnIds ?? [turnId!])
+      : undefined;
     if (turnIds) {
-      const wanted = new Set(turnIds);
-      const byId = new Map(turns.filter(turn => wanted.has(turn.turnId)).map(turn => [turn.turnId, turn.statData]));
       const snapshots: Record<string, Record<string, unknown> | null> = Object.create(null);
       let bytes = 0;
       for (const id of turnIds) {
-        const raw = byId.get(id);
+        const raw = byId?.get(id);
         const snapshot = raw == null ? null : readableMvuData(raw);
         const size = Buffer.byteLength(JSON.stringify(snapshot), 'utf8');
         // Always return one snapshot, even if it exceeds the usual batch size.
@@ -3360,7 +3381,7 @@ registerAppAction(
       }
       return { content: [], structuredContent: { snapshots } };
     }
-    const statData = turns.find(turn => turn.turnId === turnId)?.statData;
+    const statData = byId?.get(turnId!);
     return {
       content: [],
       structuredContent: statData === undefined ? { found: false } : { found: true, statData: readableMvuData(statData) },
