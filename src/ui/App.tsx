@@ -341,6 +341,7 @@ export function AppView() {
   const [runtimeReady, setRuntimeReady] = useState(false);
   const [rollingBack, setRollingBack] = useState(false);
   const pendingUserTextRef = useRef<string | null>(null);
+  const submissionIdRef = useRef<string | null>(null);
   const [buttonOverrides, setButtonOverrides] = useState(() => new Map<string, TavernHelperScriptButton[]>());
   const [newOrigins, setNewOrigins] = useState<string[]>([]);
   const [pendingProxySetting, setPendingProxySetting] = useState<boolean | null>(null);
@@ -827,6 +828,8 @@ export function AppView() {
     const currentTurns = data?.storyTurns ?? [];
     pendingBaseLastTurnIdRef.current = currentTurns[currentTurns.length - 1]?.turnId ?? null;
     pendingUserTextRef.current = text;
+    const submissionId = useDirector ? window.crypto.randomUUID() : null;
+    submissionIdRef.current = submissionId;
     setPendingSend(text);
     try {
       let injectedPrompts: ScriptInjectedPrompt[] = [];
@@ -846,30 +849,25 @@ export function AppView() {
             : '已发送，等待角色落笔回应（完成后将自动同步）...',
       );
       let outboundText = text;
-      if (useDirector) {
-        try {
-          const stageRes = await callAppTool(app, 'story_app_stage_director_input', {
-            text,
-            source: origin?.source ?? 'ui',
-            ...(origin?.imTarget ? { imTarget: origin.imTarget } : {}),
-            injectedPrompts,
-          });
-          if (!stageRes?.isError) {
-            const nextFloor = currentTurns.length + 1;
-            outboundText = `第 #${nextFloor} 楼 · 开始演绎`;
-          }
-        } catch {
-          // Fallback to sending raw text if staging fails
-        }
+      if (submissionId) {
+        const stageRes = await callAppTool(app, 'story_app_stage_director_input', {
+          text,
+          submissionId,
+          source: origin?.source ?? 'ui',
+          ...(origin?.imTarget ? { imTarget: origin.imTarget } : {}),
+          injectedPrompts,
+        });
+        if (stageRes?.isError || !stageRes?.structuredContent) throw new Error('未能准备这轮输入');
+        outboundText = `第 #${currentTurns.length + 1} 楼 · 开始演绎 [${submissionId}]`;
       } else if (injectedPrompts.length > 0 || origin?.source === 'im') {
         try {
           await callAppTool(app, 'story_app_stage_director_input', {
             promptsOnly: origin?.source !== 'im',
-            ...(origin?.source === 'im' ? { text, source: 'im', imTarget: origin.imTarget } : {}),
+            ...(origin?.source === 'im' ? { text, source:'im', imTarget: origin.imTarget } : {}),
             injectedPrompts,
           });
         } catch {
-          // Ignore non-fatal prompt staging failure
+          // Preserve the native non-director path even if helper prompt staging fails.
         }
       }
       const payload = useStateless
@@ -885,6 +883,8 @@ export function AppView() {
       const delivery = await app.sendMessage(payload);
       if (delivery.isError) throw new Error('宿主未接收消息，原指令已放回输入框');
     } catch (err) {
+      if (submissionId) await callAppTool(app, 'story_app_cancel_submission', { submissionId }).catch(() => {});
+      if (submissionIdRef.current === submissionId) submissionIdRef.current = null;
       setPendingSend(null);
       composerTextRef.current = text;
       setComposerText(text);
@@ -896,6 +896,30 @@ export function AppView() {
     }
   }
   sendTextToChatRef.current = sendTextToChat;
+
+  async function restorePendingInput() {
+    const app = appRef.current;
+    const submissionId = submissionIdRef.current;
+    if (!app || !submissionId || !pendingSend || sendingRef.current) return;
+    sendingRef.current = true;
+    try {
+      const result = await callAppTool(app, 'story_app_cancel_submission', { submissionId });
+      if (result?.isError || !result?.structuredContent) throw new Error('取消未确认');
+      if (submissionIdRef.current !== submissionId) return;
+      submissionIdRef.current = null;
+      setPendingSend(null);
+      if (result.structuredContent.canceled && !composerTextRef.current.trim()) {
+        composerTextRef.current = pendingSend;
+        setComposerText(pendingSend);
+      }
+      setStatusMsg(result.structuredContent.canceled ? '已撤销本轮落盘资格，可编辑后重发。' : '这轮已结束或不再有效。');
+      emitHostEvent(ST_EVENT_TYPES.GENERATION_STOPPED, []);
+    } catch {
+      setStatusMsg('暂时无法取消这轮，请稍后重试。');
+    } finally {
+      sendingRef.current = false;
+    }
+  }
 
   async function prepareReplay(turn: StoryTurnItem | undefined) {
     if (!turn || !canMessage || rollingBack || pendingSend || sendingRef.current) return;
@@ -2629,6 +2653,9 @@ export function AppView() {
                 </div>
                 <div className="story-paper">
                   <div className="muted">🕯️ {activeCard?.name ?? '角色'} 正在落笔构思中……（若主界面已回复完，可点右上角「刷新」）</div>
+                  {submissionIdRef.current && <button className="btn btn-xs" type="button" onClick={() => void restorePendingInput()}>
+                    取消等待并恢复输入
+                  </button>}
                 </div>
               </>
             )}

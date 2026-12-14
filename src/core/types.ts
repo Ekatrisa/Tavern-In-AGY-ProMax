@@ -251,6 +251,8 @@ export interface SessionRuntime {
   /** Real user input staged by the side-pane reader so the main chat only receives a minimal floor-trigger signal */
   stagedSidePaneInput?: string;
   stagedSidePaneInputAt?: number;
+  stagedSubmissionId?: string;
+  activeSubmissionId?: string;
   /** Prompt blocks injected by helper scripts (e.g. `injectPrompts`) during side-pane pre-generation hooks */
   stagedScriptPrompts?: ScriptInjectedPrompt[];
   stagedScriptPromptsAt?: number;
@@ -260,6 +262,10 @@ export interface SessionRuntime {
   lastUserInputForCommit?: string;
   /** Last issued handoff ID, retained after consumption so untagged/delayed writes cannot bypass it. */
   lastIssuedCommitId?: string;
+  /** Assigned by the RP origin hook, not provided by the writer. */
+  directorOriginConversationId?: string;
+  /** An immutable, per-child binding after seeing the parent's dispatch marker in host metadata. */
+  writerTurnBinding?: { turnId: string; rootConversationId: string };
   /** Persona that was active when lastUserInputForCommit entered the RP hooks. */
   lastTurnPersona?: {
     storyKey: string;

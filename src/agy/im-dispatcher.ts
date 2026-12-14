@@ -157,6 +157,7 @@ export function stageImInboundTurn(
   const now = Date.now();
   shared.stagedSidePaneInput = msg.text.trim();
   shared.stagedSidePaneInputAt = now;
+  shared.stagedSubmissionId = undefined;
   shared.lastTurnSource = 'im';
   shared.lastTurnImTarget = {
     provider: msg.provider,

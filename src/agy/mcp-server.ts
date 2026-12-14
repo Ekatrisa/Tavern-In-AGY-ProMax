@@ -782,7 +782,9 @@ server.registerTool(
     ) {
       return {
         isError: true,
-        content: [{ type: 'text', text: 'Stale or missing story turn ID. The active turn or save has changed; do not retry this reply.' }],
+        content: [{ type: 'text', text: !args.turnId && turnPersona && config.enabled
+          ? 'Missing story turn ID. Submit only with the fixed ID originally bound to this reply; never read or reuse a newer ID.'
+          : 'Stale story turn ID. The active turn or save has changed; do not retry this reply.' }],
       };
     }
     const userName = turnPersona?.userName ?? (config.userName || 'User');
@@ -3631,6 +3633,7 @@ registerAppAction(
       'Stages the real user turn text and any pre-generation helper-script prompt injections locally so the side-pane reader can send only a minimal floor-trigger signal to the main director chat.',
     inputSchema: {
       text: z.string().optional(),
+      submissionId: z.string().uuid().optional(),
       promptsOnly: z.boolean().optional(),
       source: z.enum(['ui', 'im']).optional(),
       imTarget: z.object({
@@ -3650,7 +3653,7 @@ registerAppAction(
     },
     _meta: APP_ONLY_META,
   },
-  async ({ text, promptsOnly, source, imTarget, injectedPrompts }) => {
+  async ({ text, submissionId, promptsOnly, source, imTarget, injectedPrompts }) => {
     const trimmed = (text ?? '').trim();
     const now = Date.now();
     const session = storage.getSession(DEFAULT_SESSION_ID);
@@ -3659,6 +3662,7 @@ registerAppAction(
     if (!promptsOnly) {
       session.stagedSidePaneInput = trimmed || undefined;
       session.stagedSidePaneInputAt = trimmed ? now : undefined;
+      session.stagedSubmissionId = trimmed ? submissionId : undefined;
       session.lastTurnSource = source ?? 'ui';
       session.lastTurnImTarget = source === 'im' ? imTarget : undefined;
     }
@@ -3669,6 +3673,31 @@ registerAppAction(
     return {
       content: [{ type: 'text', text: 'staged' }],
       structuredContent: { ok: true, promptCount: cleanedPrompts.length },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_cancel_submission',
+  {
+    title: 'Cancel precisely one sidebar submission',
+    inputSchema: { submissionId: z.string().uuid() },
+    _meta: APP_ONLY_META,
+  },
+  async ({ submissionId }) => {
+    const session = storage.getSession(DEFAULT_SESSION_ID);
+    const activeMatches = submissionId === session.activeSubmissionId;
+    const stagedMatches = submissionId === session.stagedSubmissionId;
+    // An old pane or a delayed click must not invalidate a newer/other turn.
+    const canceled = (activeMatches && (!session.stagedSubmissionId || stagedMatches)) ||
+      (stagedMatches && (!session.activeSubmissionId || activeMatches));
+    if (canceled) {
+      clearTurnHandoff(session);
+      storage.saveSession(session);
+    }
+    return {
+      content: [{ type: 'text', text: canceled ? 'submission canceled' : 'submission no longer active' }],
+      structuredContent: { canceled },
     };
   },
 );

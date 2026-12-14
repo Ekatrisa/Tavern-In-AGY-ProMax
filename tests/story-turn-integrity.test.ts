@@ -8,6 +8,8 @@ import { TavernStorage } from '../src/core/storage.js';
 import { StoryLogStore } from '../src/core/story-log.js';
 import { handlePreInvocation } from '../src/agy/hook-pre-invocation.js';
 import { handleSessionStart } from '../src/agy/hook-session-start.js';
+import { handlePreToolUse } from '../src/agy/hook-pre-tool-use.js';
+import { formatWriterDispatch } from '../src/core/story-turn-handoff.js';
 import { enqueueInboundImMessage, isDirectorBusy, popNextReadyInboundMessage } from '../src/agy/im-dispatcher.js';
 
 describe('turn and save integrity across the host hooks', () => {
@@ -107,6 +109,64 @@ describe('turn and save integrity across the host hooks', () => {
     expect(back).toContain('仅A存档记得薰衣草');
     expect(back).not.toContain('仅B存档记得玫瑰');
     expect(storage.getSession(conversationId).statData).not.toHaveProperty('oldScope');
+  });
+
+  it.each(['self', 'story-writer'] as const)('automatically routes a confirmed %s writer without trusting the latest global handoff', async (writerType) => {
+    storage.saveConfig({directorMode:true,directorSubagentType:writerType});
+    const dispatch = pre('现代宿主一轮');
+    const turnId = storage.getSession('default').lastIssuedCommitId!;
+    const lastUserInput = formatWriterDispatch(turnId);
+    expect(JSON.stringify(dispatch)).toContain(turnId);
+    expect(JSON.stringify(dispatch)).toContain(writerType);
+    expect(handleSessionStart({conversationId:'coding',rootConversationId:'coding'},storage)).toEqual({});
+    const binding = {conversationId:'known-child',rootConversationId:conversationId};
+    expect(JSON.stringify(handleSessionStart({...binding,lastUserInput},storage))).toContain('现代宿主一轮');
+    const argumentsForTool = {narrative:'自动绑定写入',mood:'轻松'};
+    const lazy = {name:'call_mcp_tool',args:{
+      ServerName:'tavern-in-agy_tavern-in-agy',ToolName:'story_commit_turn',Arguments:argumentsForTool,
+    }};
+    expect(handlePreToolUse({conversationId:'unknown-child',rootConversationId:conversationId,toolCall:lazy},storage)).toEqual({});
+    expect(handlePreToolUse({...binding,toolCall:{...lazy,args:{...lazy.args,ToolName:'story_get_state'}}},storage)).toEqual({});
+    const eager = {name:'mcp_tavern-in-agy_tavern-in-agy_story_commit_turn',args:argumentsForTool};
+    expect(handlePreToolUse({...binding,toolCall:eager},storage)).toEqual({overwrite:{turnId}});
+    const result = handlePreToolUse({...binding,toolCall:lazy},storage);
+    expect(result.overwrite).toEqual({Arguments:{...argumentsForTool,turnId}});
+    await call('story_commit_turn',result.overwrite!.Arguments as Record<string,unknown>);
+    pre('下一轮，不应被旧稿占用');
+    expect(handlePreToolUse({...binding,toolCall:lazy},storage).decision).toBe('deny');
+    expect((await tool('story_commit_turn',{turnId,narrative:'迟来的旧稿'})).isError).toBe(true);
+    expect(log.readTurns('hero')).toHaveLength(1);
+    expect(log.readTurns('hero')[0].narrative).toBe('自动绑定写入');
+  });
+
+  it('cancels only its own sidebar submission and prevents late wakeups or commits from taking the retry', async () => {
+    storage.saveConfig({directorMode:true});
+    const first = 'aa9d8b03-f83a-49fa-9690-57c013c1686f';
+    const next = 'bd8765bd-0101-4d5f-9dff-74066ef004cd';
+    const signal = (submissionId: string) => `第 #1 楼 · 开始演绎 [${submissionId}]`;
+    await call('story_app_stage_director_input',{submissionId:first,text:'重复文本'});
+    pre(signal(first));
+    const staleTurnId = storage.getSession('default').lastIssuedCommitId!;
+    const oldChild = {conversationId:'old-writer',rootConversationId:conversationId};
+    handleSessionStart({...oldChild,lastUserInput:formatWriterDispatch(staleTurnId)},storage);
+    expect((await call('story_app_cancel_submission',{submissionId:first})).canceled).toBe(true);
+    expect((await tool('story_commit_turn',{turnId:staleTurnId,narrative:'已取消旧稿'})).isError).toBe(true);
+    await call('story_app_stage_director_input',{submissionId:next,text:'重复文本'});
+    expect(pre(signal(first))).toEqual({});
+    expect((await call('story_app_cancel_submission',{submissionId:first})).canceled).toBe(false);
+    pre(signal(next));
+    const newTurnId = storage.getSession('default').lastIssuedCommitId!;
+    expect(newTurnId).not.toBe(staleTurnId);
+    expect(handleSessionStart({
+      conversationId:'delayed-old-child',rootConversationId:conversationId,lastUserInput:formatWriterDispatch(staleTurnId),
+    },storage)).toEqual({});
+    const child = {conversationId:'new-writer',rootConversationId:conversationId};
+    handleSessionStart({...child,lastUserInput:formatWriterDispatch(newTurnId)},storage);
+    const toolCall = {name:'mcp_tavern-in-agy_tavern-in-agy_story_commit_turn',args:{narrative:'重发成功'}};
+    expect(handlePreToolUse({...oldChild,toolCall},storage).decision).toBe('deny');
+    const result = handlePreToolUse({...child,toolCall},storage);
+    await call('story_commit_turn',{...toolCall.args,...result.overwrite});
+    expect(log.readTurns('hero').map(turn=>turn.narrative)).toEqual(['重发成功']);
   });
 
   it('leaves the second IM message queued while the director writer owns its first turn', async () => {

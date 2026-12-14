@@ -15,15 +15,23 @@ export function formatTurnHandoff(turnId: string): string {
 export function clearTurnHandoff(session: SessionRuntime): void {
   session.lastUserInputForCommit = undefined;
   session.lastTurnPersona = undefined;
+  session.directorOriginConversationId = undefined;
   session.pendingDirectorInput = undefined;
   session.pendingDirectorInputAt = undefined;
   session.pendingDirectorScriptPrompts = undefined;
   session.stagedSidePaneInput = undefined;
   session.stagedSidePaneInputAt = undefined;
+  session.stagedSubmissionId = undefined;
+  session.activeSubmissionId = undefined;
   session.stagedScriptPrompts = undefined;
   session.stagedScriptPromptsAt = undefined;
   session.lastTurnSource = undefined;
   session.lastTurnImTarget = undefined;
   session.directorTurnState = 'idle';
   session.directorCommittedAt = undefined;
+}
+
+// This identifies the parent's invocation, not a secret or a user credential.
+export function formatWriterDispatch(turnId: string): string {
+  return `[Tavern RP dispatch: ${turnId}] 开始，本轮所有输出内容均通过 story_commit_turn 提交至侧边栏。`;
 }

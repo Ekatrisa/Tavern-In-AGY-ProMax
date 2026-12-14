@@ -1,6 +1,6 @@
 import { isDirectMain } from './is-direct-main.js';
 import { activePersonaSignature } from '../core/user-personas.js';
-import { beginTurnHandoff, clearTurnHandoff, formatTurnHandoff } from '../core/story-turn-handoff.js';
+import { beginTurnHandoff, clearTurnHandoff, formatTurnHandoff, formatWriterDispatch } from '../core/story-turn-handoff.js';
 import { publishRuntimeDataDirPointer, TavernStorage } from '../core/storage.js';
 import {
   assemblePreInvocation,
@@ -31,7 +31,7 @@ async function readStdin(): Promise<string> {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-const SIDE_PANE_PLACEHOLDER_RE = /^第\s*#\d+\s*楼\s*·\s*开始演绎$/;
+const SIDE_PANE_PLACEHOLDER_RE = /^第\s*#\d+\s*楼\s*·\s*开始演绎(?: \[([0-9a-f-]{36})\])?$/;
 
 function isSidePanePlaceholder(text: string): boolean {
   return SIDE_PANE_PLACEHOLDER_RE.test(text.trim());
@@ -84,6 +84,7 @@ export function handlePreInvocation(
       ) {
         sharedOnBind.stagedSidePaneInput = undefined;
         sharedOnBind.stagedSidePaneInputAt = undefined;
+        sharedOnBind.stagedSubmissionId = undefined;
         sharedOnBind.stagedScriptPrompts = undefined;
         sharedOnBind.stagedScriptPromptsAt = undefined;
         dirtyShared = true;
@@ -147,6 +148,7 @@ export function handlePreInvocation(
     ) {
       shared.stagedSidePaneInput = undefined;
       shared.stagedSidePaneInputAt = undefined;
+      shared.stagedSubmissionId = undefined;
       shared.stagedScriptPrompts = undefined;
       shared.stagedScriptPromptsAt = undefined;
       storage.saveSession(shared);
@@ -156,6 +158,12 @@ export function handlePreInvocation(
 
   // Deduplicate multiple model invocations ONLY within the SAME user turn (explicit invocationNum > 1),
   // so sending the same short message (e.g. "继续") across consecutive turns never drops pendingDirectorInput.
+  const placeholder = SIDE_PANE_PLACEHOLDER_RE.exec(lastUserInput);
+  const submissionId = placeholder?.[1];
+  const hasFreshStagedInput = Boolean(placeholder && shared.stagedSidePaneInput &&
+    shared.stagedSubmissionId === submissionId && Date.now() - (shared.stagedSidePaneInputAt ?? 0) <= 300_000);
+  // A late or canceled sidebar wakeup must never pick up a newer staged message.
+  if (submissionId && (!config.directorMode || !hasFreshStagedInput)) return {};
   const inputHash = hashText(lastUserInput);
   if (
     session.lastUserInputHash === inputHash &&
@@ -170,11 +178,7 @@ export function handlePreInvocation(
   // with a 5-min TTL so the spawned story-writer subagent's SessionStart unlocks and injects full context.
   if (config.directorMode) {
     const currentUserStepStamp = readLastUserInputStamp(payload.transcriptPath);
-    const isFromSidePanePlaceholder = isSidePanePlaceholder(lastUserInput);
-    const hasFreshStagedInput =
-      isFromSidePanePlaceholder &&
-      Boolean(shared.stagedSidePaneInput) &&
-      Date.now() - (shared.stagedSidePaneInputAt ?? 0) <= 300_000;
+    const isFromSidePanePlaceholder = Boolean(placeholder);
 
     // 1. Exact same-turn deduplication via transcript USER_INPUT step stamp:
     // suppresses ALL follow-up PreInvocation calls within the same user turn
@@ -264,6 +268,7 @@ export function handlePreInvocation(
       if (shared.stagedSidePaneInput || shared.stagedSidePaneInputAt || shared.stagedScriptPrompts || shared.stagedScriptPromptsAt) {
         shared.stagedSidePaneInput = undefined;
         shared.stagedSidePaneInputAt = undefined;
+        shared.stagedSubmissionId = undefined;
         shared.stagedScriptPrompts = undefined;
         shared.stagedScriptPromptsAt = undefined;
       }
@@ -277,7 +282,9 @@ export function handlePreInvocation(
     if (convId !== 'default') {
       shared.activeRpConversationId = convId;
     }
-    beginTurnHandoff(shared, config, resolveStoryKey(card.id, config.activeChatSlots?.[card.id]), shared.pendingDirectorInput);
+    const turnId = beginTurnHandoff(shared, config, resolveStoryKey(card.id, config.activeChatSlots?.[card.id]), shared.pendingDirectorInput);
+    shared.directorOriginConversationId = convId;
+    shared.activeSubmissionId = hasFreshStagedInput ? submissionId : undefined;
     shared.directorTurnState = 'dispatched';
     shared.directorCommittedAt = undefined;
     session.lastUserInputHash = inputHash;
@@ -293,7 +300,7 @@ export function handlePreInvocation(
         {
           systemMessage: {
             systemMessage:
-              `[Story Director · Turn Router] Delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer", Prompt="开始，本轮所有输出内容均通过调用 story_commit_turn 完整包裹并提交至侧边栏。"), wait for completion, clean up the subagent, and reply with only the 1-line floor index.`,
+              `[Story Director · Turn Router] Delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer", Prompt=${JSON.stringify(formatWriterDispatch(turnId))}), wait for completion, clean up the subagent, and reply with only the 1-line floor index.`,
           },
         },
       ],
@@ -489,6 +496,7 @@ export function handlePreInvocation(
   storage.saveSession(session);
   const sharedForCommit = storage.getSession('default');
   const turnId = beginTurnHandoff(sharedForCommit, config, storyKey, lastUserInput);
+  sharedForCommit.activeSubmissionId = undefined;
   if (sharedForCommit.stagedScriptPrompts || sharedForCommit.stagedScriptPromptsAt) {
     sharedForCommit.stagedScriptPrompts = undefined;
     sharedForCommit.stagedScriptPromptsAt = undefined;
