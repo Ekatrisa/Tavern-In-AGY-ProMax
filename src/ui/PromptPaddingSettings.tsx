@@ -71,13 +71,6 @@ export function PromptPaddingSettings({
       rawConfig?.customIgnoreInstruction ?? DEFAULT_CFG.customIgnoreInstruction,
   };
 
-  const selectableEntries = [
-    ...(cfg.useBuiltInPool ? BUILTIN_CORPUS_TITLES : []),
-    ...parseCustomTitles(customCorpusDraft),
-  ];
-  const effectiveFixedId =
-    selectableEntries.find((e) => e.id === cfg.fixedEntryId)?.id ?? selectableEntries[0]?.id ?? '';
-
   const [expanded, setExpanded] = useState(cfg.enabled);
   const [busy, setBusy] = useState(false);
   const [customCorpusDraft, setCustomCorpusDraft] = useState(cfg.customCorpusText);
@@ -85,6 +78,13 @@ export function PromptPaddingSettings({
   const [previewRes, setPreviewRes] = useState<PromptPaddingPreviewResult | null>(null);
   const [previewing, setPreviewing] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const selectableEntries = [
+    ...(cfg.useBuiltInPool ? BUILTIN_CORPUS_TITLES : []),
+    ...parseCustomTitles(customCorpusDraft),
+  ];
+  const effectiveFixedId =
+    selectableEntries.find((e) => e.id === cfg.fixedEntryId)?.id ?? selectableEntries[0]?.id ?? '';
 
   useEffect(() => {
     setCustomCorpusDraft(cfg.customCorpusText);
