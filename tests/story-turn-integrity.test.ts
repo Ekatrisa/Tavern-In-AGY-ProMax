@@ -125,12 +125,13 @@ describe('turn and save integrity across the host hooks', () => {
     const lazy = {name:'call_mcp_tool',args:{
       ServerName:'tavern-in-agy_tavern-in-agy',ToolName:'story_commit_turn',Arguments:argumentsForTool,
     }};
-    expect(handlePreToolUse({conversationId:'unknown-child',rootConversationId:conversationId,toolCall:lazy},storage)).toEqual({});
-    expect(handlePreToolUse({...binding,toolCall:{...lazy,args:{...lazy.args,ToolName:'story_get_state'}}},storage)).toEqual({});
+    expect(handlePreToolUse({conversationId,toolCall:{name:'call_mcp_tool',args:{ServerName:'tavern-in-agy_tavern-in-agy',ToolName:'story_open_panel',Arguments:{}}}},storage)).toEqual({decision:'allow'});
+    expect(handlePreToolUse({conversationId:'unknown-child',rootConversationId:conversationId,toolCall:lazy},storage)).toEqual({decision:'allow'});
+    expect(handlePreToolUse({...binding,toolCall:{...lazy,args:{...lazy.args,ToolName:'story_get_state'}}},storage)).toEqual({decision:'allow'});
     const eager = {name:'mcp_tavern-in-agy_tavern-in-agy_story_commit_turn',args:argumentsForTool};
-    expect(handlePreToolUse({...binding,toolCall:eager},storage)).toEqual({overwrite:{turnId}});
+    expect(handlePreToolUse({...binding,toolCall:eager},storage)).toEqual({decision:'allow',overwrite:{turnId}});
     const result = handlePreToolUse({...binding,toolCall:lazy},storage);
-    expect(result.overwrite).toEqual({Arguments:{...argumentsForTool,turnId}});
+    expect(result).toEqual({decision:'allow',overwrite:{Arguments:{...argumentsForTool,turnId}}});
     await call('story_commit_turn',result.overwrite!.Arguments as Record<string,unknown>);
     pre('下一轮，不应被旧稿占用');
     expect(handlePreToolUse({...binding,toolCall:lazy},storage).decision).toBe('deny');
