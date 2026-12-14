@@ -288,6 +288,7 @@ export interface SessionRuntime {
 export type ImProvider = 'telegram' | 'feishu' | 'discord' | 'matrix';
 export type ImInboundMode = 'auto' | 'sidecar' | 'relay' | 'outbound_only';
 export type ImOutputContentMode = 'clean' | 'raw' | 'summary';
+export type ImStatsDetailLevel = 'mvu' | 'basic';
 
 export interface ImOutputFormatConfig {
   /** 'clean' = stripped prose, 'raw' = full original output with all tags/thinking, 'summary' = memorySummary only */
@@ -296,8 +297,10 @@ export interface ImOutputFormatConfig {
   includeThinking: boolean;
   /** Prepend header line (e.g. "✦ 角色名 · 第 #N 楼") */
   includeHeader: boolean;
-  /** Append live state snapshot (location / time / mood / affection / outfit) */
+  /** Append live state snapshot / MVU status bar */
   includeStats: boolean;
+  /** 'mvu' = render structured MVU statData status bar when present (default); 'basic' = 5-field live state summary only */
+  statsDetail?: ImStatsDetailLevel;
   /** Append structured turn options if present */
   includeOptions: boolean;
   /** Append memorySummary footer when available (outside summary-only mode) */
@@ -513,6 +516,7 @@ export function createDefaultImOutputFormat(): ImOutputFormatConfig {
     includeThinking: false,
     includeHeader: true,
     includeStats: false,
+    statsDetail: 'mvu',
     includeOptions: true,
     includeSummary: false,
     stripHtmlWidgets: true,
@@ -613,6 +617,7 @@ export function resolveImBridgeConfig(partial?: Partial<ImBridgeConfig>): ImBrid
       includeThinking: Boolean(partial.outputFormat?.includeThinking),
       includeHeader: partial.outputFormat?.includeHeader ?? def.outputFormat.includeHeader,
       includeStats: Boolean(partial.outputFormat?.includeStats),
+      statsDetail: partial.outputFormat?.statsDetail === 'basic' ? 'basic' : 'mvu',
       includeOptions: partial.outputFormat?.includeOptions ?? def.outputFormat.includeOptions,
       includeSummary: Boolean(partial.outputFormat?.includeSummary),
       stripHtmlWidgets: partial.outputFormat?.stripHtmlWidgets ?? def.outputFormat.stripHtmlWidgets,

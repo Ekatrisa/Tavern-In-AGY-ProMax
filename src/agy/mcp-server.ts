@@ -815,6 +815,7 @@ server.registerTool(
     void dispatchImTurnOutput(storage, {
       turn,
       charName: activeCardForMvu?.name,
+      userName: config.userName,
       avatarDataUrl: activeCardForMvu?.avatarDataUrl,
       turnSource,
       turnImTarget,
@@ -2999,6 +3000,7 @@ registerAppAction(
           includeThinking: z.boolean().optional(),
           includeHeader: z.boolean().optional(),
           includeStats: z.boolean().optional(),
+          statsDetail: z.enum(['mvu', 'basic']).optional(),
           includeOptions: z.boolean().optional(),
           includeSummary: z.boolean().optional(),
           stripHtmlWidgets: z.boolean().optional(),
