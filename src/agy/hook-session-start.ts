@@ -4,12 +4,21 @@ import { assembleSessionStart, splitIntoInjectChunks } from '../core/prompt-asse
 import { hasEjsInAssets, initEjsSandbox } from '../core/ejs-engine.js';
 import { resolveRegexScripts } from '../core/regex-engine.js';
 import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
-import type { Lorebook, ScriptInjectedPrompt } from '../core/types.js';
+import { mergeChatAnalysisLorebooks } from '../core/analyzer-engine.js';
+import {
+  getFreshAnalyzerQueueInfo,
+  isAnalyzerSubagentPromptText,
+  popAndBuildNextSubagentJob,
+} from './analyzer-runner.js';
+import { readRecentTranscriptTexts } from './transcript-reader.js';
+import { resolvePeriodicAnalyzerConfig, type Lorebook, type ScriptInjectedPrompt } from '../core/types.js';
 
 export interface SessionStartInput {
   conversationId?: string;
   workspacePaths?: string[];
   transcriptPath?: string;
+  lastUserInput?: string;
+  modelName?: string;
 }
 
 export interface HookOutput {
@@ -63,6 +72,43 @@ export function handleSessionStart(
     Date.now() - (shared.pendingDirectorInputAt ?? 0) <= 300_000;
   const pendingForkPeek = storage.peekPendingFork();
   const hasMatchingPendingFork = Boolean(pendingForkPeek && pendingForkPeek.cardId === card.id);
+
+  // Detect story-analyzer subagent boot BEFORE story-writer routing so stale pendingDirectorInput
+  // from earlier OOC chat messages can never hijack a booting story-analyzer subagent.
+  // When periodicAnalyzer is disabled, skip ALL analyzer queue checks & dynamic lorebook reads cleanly.
+  const analyzerEnabled = resolvePeriodicAnalyzerConfig(config.periodicAnalyzer).enabled;
+  if (analyzerEnabled && !session.rpModeActive && !hasMatchingPendingFork) {
+    const analyzerQueueInfo = getFreshAnalyzerQueueInfo(storage);
+    if (analyzerQueueInfo.count > 0) {
+      const recentBootTexts = payload.transcriptPath
+        ? readRecentTranscriptTexts(payload.transcriptPath, 6)
+        : [];
+      const explicitAnalyzerBoot =
+        isAnalyzerSubagentPromptText(payload.lastUserInput) ||
+        recentBootTexts.some((t) => isAnalyzerSubagentPromptText(t));
+      const analyzerQueueIsNewerOrSole =
+        !hasFreshDirectorInput ||
+        explicitAnalyzerBoot ||
+        analyzerQueueInfo.newestCreatedAt >= (shared.pendingDirectorInputAt ?? 0);
+
+      if (analyzerQueueIsNewerOrSole) {
+        const analyzerJob = popAndBuildNextSubagentJob(storage);
+        if (analyzerJob) {
+          session.isAnalyzerSubagent = true;
+          session.isWriterSubagent = true;
+          storage.saveSession(session);
+          const analyzerChunks = splitIntoInjectChunks(analyzerJob.systemMessage, 20480);
+          if (analyzerChunks.length > 0) {
+            return {
+              injectSteps: analyzerChunks.map((chunk) => ({
+                systemMessage: { systemMessage: chunk },
+              })),
+            };
+          }
+        }
+      }
+    }
+  }
 
   if (config.directorMode) {
     if (!hasFreshDirectorInput) {
@@ -173,11 +219,24 @@ export function handleSessionStart(
     recentTurnTexts.push(pendingDirectorInput);
   }
 
+  const activeSlotForAnalysis = config.activeChatSlots?.[card.id] || 'default';
+  const storyKeyForAnalysis = resolveStoryKey(card.id, activeSlotForAnalysis);
+  const chatAnalysisLorebook = analyzerEnabled
+    ? storage.getChatAnalysisLorebook(storyKeyForAnalysis)
+    : null;
+  const mergedBooks = chatAnalysisLorebook
+    ? mergeChatAnalysisLorebooks(card.embeddedLorebook, lorebooks, chatAnalysisLorebook)
+    : { embeddedLorebook: card.embeddedLorebook, lorebooks };
+  const effectiveCard =
+    mergedBooks.embeddedLorebook !== card.embeddedLorebook
+      ? { ...card, embeddedLorebook: mergedBooks.embeddedLorebook }
+      : card;
+
   const bundle = assembleSessionStart({
     config,
-    card,
+    card: effectiveCard,
     preset,
-    lorebooks,
+    lorebooks: mergedBooks.lorebooks,
     session,
     resumedStoryBlock,
     recentTurnTexts,

@@ -14,6 +14,10 @@ import type {
   TavernHelperScriptButton,
 } from '../core/types';
 import { ImBridgeSettings, type ImBridgeStatusSummary } from './ImBridgeSettings';
+import {
+  PeriodicAnalyzerSettings,
+  type AnalyzerStatusSummary,
+} from './PeriodicAnalyzerSettings';
 import { createChatApiFetch, type SandboxApiProxy, type SandboxProxyResult } from './sandbox-api-proxy';
 import { installWindowExportBridge, type SandboxExportHandler } from './export-bridge';
 import { createWorldInfoFetch, readWorldbook, type NativeWorldInfo, type WorldbookTarget } from './world-info';
@@ -222,6 +226,7 @@ interface BootstrapData {
   globalRegexRevision?: string;
   activeDisplayRegexScripts?: RegexScript[];
   imBridgeStatus?: ImBridgeStatusSummary;
+  analyzerStatus?: AnalyzerStatusSummary;
   dataDir: string;
 }
 
@@ -3666,6 +3671,119 @@ export function AppView() {
                   }} />
                 允许卡片脚本转发自定义外部模型 API（仅使用你在卡片中自填的第三方接口，不消耗 AGY 额度）
               </label>
+
+              <PeriodicAnalyzerSettings
+                status={data.analyzerStatus}
+                onSaveConfig={async (payload) => {
+                  const app = appRef.current;
+                  if (!app) return;
+                  const res = await callAppTool(app, 'story_app_update_analyzer_config', payload);
+                  const sc = res?.structuredContent as
+                    | { analyzerStatus?: AnalyzerStatusSummary }
+                    | undefined;
+                  if (sc?.analyzerStatus) {
+                    setData((prev) => (prev ? { ...prev, analyzerStatus: sc.analyzerStatus } : prev));
+                  }
+                  setStatusMsg(res?.isError ? '周期分析配置保存失败' : '周期分析配置已保存');
+                }}
+                onRunTasks={async (params) => {
+                  const app = appRef.current;
+                  if (!app) return;
+                  const res = await callAppTool(
+                    app,
+                    'story_app_run_analyzer',
+                    params as Record<string, unknown>,
+                    { timeout: 185_000 },
+                  );
+                  const sc = res?.structuredContent as
+                    | {
+                        result?: {
+                          ok?: boolean;
+                          mode?: string;
+                          summary?: string;
+                          triggerPlaceholder?: string;
+                        };
+                        analyzerStatus?: AnalyzerStatusSummary;
+                      }
+                    | undefined;
+                  if (sc?.analyzerStatus) {
+                    setData((prev) => (prev ? { ...prev, analyzerStatus: sc.analyzerStatus } : prev));
+                  }
+                  if (sc?.result?.ok && sc.result.mode === 'subagent' && sc.result.triggerPlaceholder) {
+                    try {
+                      await app.sendMessage({
+                        role: 'user',
+                        content: [{ type: 'text', text: sc.result.triggerPlaceholder }],
+                      });
+                      setStatusMsg(sc.result.summary || '已触发子智能体后台档案分析');
+                    } catch {
+                      setStatusMsg(
+                        `${sc.result.summary || '已排队子智能体任务'}（请在主对话发送：${sc.result.triggerPlaceholder}）`,
+                      );
+                    }
+                  } else {
+                    setStatusMsg(sc?.result?.summary || (res?.isError ? '分析执行失败' : '分析执行完成'));
+                  }
+                }}
+                onRollback={async () => {
+                  const app = appRef.current;
+                  if (!app) return;
+                  const res = await callAppTool(app, 'story_app_rollback_analyzer', {});
+                  const sc = res?.structuredContent as
+                    | { analyzerStatus?: AnalyzerStatusSummary }
+                    | undefined;
+                  if (sc?.analyzerStatus) {
+                    setData((prev) => (prev ? { ...prev, analyzerStatus: sc.analyzerStatus } : prev));
+                  }
+                  setStatusMsg(res?.isError ? '回滚失败：无可用快照' : '已回滚上一版动态档案快照');
+                }}
+                onFetchModels={async (params) => {
+                  const app = appRef.current;
+                  if (!app) return [];
+                  const res = await callAppTool(
+                    app,
+                    'story_app_fetch_analyzer_models',
+                    params as Record<string, unknown>,
+                    { timeout: 35_000 },
+                  );
+                  const sc = res?.structuredContent as
+                    | { ok?: boolean; models?: string[]; error?: string }
+                    | undefined;
+                  setStatusMsg(
+                    sc?.ok
+                      ? `已拉取 ${sc.models?.length ?? 0} 个可用模型`
+                      : `拉取模型失败：${sc?.error || '请检查地址与密钥'}`,
+                  );
+                  return sc?.models ?? [];
+                }}
+                onUpdateEntry={async (params) => {
+                  const app = appRef.current;
+                  if (!app) return;
+                  const res = await callAppTool(
+                    app,
+                    'story_app_update_analyzer_entry',
+                    params as Record<string, unknown>,
+                  );
+                  const sc = res?.structuredContent as
+                    | { analyzerStatus?: AnalyzerStatusSummary }
+                    | undefined;
+                  if (sc?.analyzerStatus) {
+                    setData((prev) => (prev ? { ...prev, analyzerStatus: sc.analyzerStatus } : prev));
+                  }
+                  setStatusMsg(params.deleteEntry ? '已删除动态档案条目' : '动态档案条目已更新');
+                }}
+                onRefresh={async () => {
+                  const app = appRef.current;
+                  if (!app) return;
+                  const res = await callAppTool(app, 'story_app_get_analyzer_status', {});
+                  const sc = res?.structuredContent as
+                    | { analyzerStatus?: AnalyzerStatusSummary }
+                    | undefined;
+                  if (sc?.analyzerStatus) {
+                    setData((prev) => (prev ? { ...prev, analyzerStatus: sc.analyzerStatus } : prev));
+                  }
+                }}
+              />
 
               <ImBridgeSettings
                 config={data.config.imBridge}

@@ -7,6 +7,18 @@ import { isDeepStrictEqual } from 'node:util';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+import {
+  buildAnalyzerStatusSnapshot,
+  clearPendingAnalyzerQueue,
+  commitSubagentAnalysisResult,
+  evaluateAnalyzerAfterTurnCommit,
+  fetchAnalyzerExternalModels,
+  popAndBuildNextSubagentJob,
+  rollbackAnalyzerOutput,
+  runManualAnalyzerTasks,
+  syncAnalyzerOnHistoryMutation,
+} from './analyzer-runner.js';
+import { createEmptyChatAnalysisLorebook } from '../core/analyzer-engine.js';
 import { proxyChatApi } from './external-api-proxy.js';
 import {
   buildSanitizedImBridgeStatus,
@@ -45,6 +57,7 @@ import { countStoryFloors, resolveMemoryPluginConfig, splitTurnsByRecentFloors }
 import {
   createDefaultState,
   resolveImBridgeConfig,
+  resolvePeriodicAnalyzerConfig,
   type CharacterCard,
   type ImBridgeConfig,
   type Lorebook,
@@ -495,6 +508,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
       ? undefined
       : (session.scopedVariables?.chatByStoryKey?.[storyKey] ?? {}),
     imBridgeStatus: buildSanitizedImBridgeStatus(storage),
+    analyzerStatus: buildAnalyzerStatusSnapshot(storage),
     dataDir: storage.rootDir,
   };
 }
@@ -823,6 +837,19 @@ server.registerTool(
       console.error('[TavernIM] Outbound dispatch error:', err);
     });
 
+    // Periodic background character/archive analyzer hook (supports both external_api and flash subagent)
+    const analyzerEval = evaluateAnalyzerAfterTurnCommit(storage, {
+      card: activeCardForMvu,
+      storyKey,
+      turns: storyLog.readTurns(storyKey),
+    });
+    const analyzerNotice =
+      analyzerEval.mode === 'subagent' && analyzerEval.queuedCount > 0
+        ? ` [PENDING_ANALYSIS:${analyzerEval.queuedCount} model=${analyzerEval.subagentModel ?? 'flash'}]`
+        : analyzerEval.mode === 'external_api' && analyzerEval.queuedCount > 0
+          ? ` (后台档案分析已启动: ${analyzerEval.queuedCount} 项)`
+          : '';
+
     // Return a slim delta payload (~1 KB instead of full bootstrap) to keep conversation trajectory lean;
     // omit per-turn statData snapshot from wire payload (already persisted to JSONL for rollback and returned once at top-level).
     const { statData: _omitTurnStat, ...slimCommittedTurn } = turn;
@@ -830,7 +857,7 @@ server.registerTool(
       content: [
         {
           type: 'text',
-          text: `Committed turn #${turn.index} (${turn.turnId}). MVU patches applied: ${mvuRes.appliedCount}.`,
+          text: `Committed turn #${turn.index} (${turn.turnId}). MVU patches applied: ${mvuRes.appliedCount}.${analyzerNotice}`,
         },
       ],
       structuredContent: {
@@ -839,6 +866,7 @@ server.registerTool(
         sessionState: session.state,
         statData: readableMvuData(session.statData ?? {}),
         latestOptions: session.latestOptions,
+        ...(analyzerEval.queuedCount > 0 ? { pendingAnalysis: analyzerEval } : {}),
       },
     };
   },
@@ -849,12 +877,33 @@ server.registerTool(
   {
     title: 'Get Live RP State & MVU stat_data',
     description:
-      'Read the active character card summary, current live RP state, MVU `stat_data`, and active preset name.',
+      'Read the active character card summary, current live RP state, MVU `stat_data`, and active preset name. Pass `pullAnalyzerJob: true` inside `story-analyzer` if the queued background analysis task was not pre-injected via SessionStart.',
     inputSchema: {
       conversationId: z.string().optional(),
+      pullAnalyzerJob: z.boolean().optional(),
     },
   },
-  async () => {
+  async (args) => {
+    if (args.pullAnalyzerJob) {
+      const popped = popAndBuildNextSubagentJob(storage);
+      if (!popped) {
+        return {
+          content: [{ type: 'text', text: 'No pending background archive analysis job in queue. [REMAINING:0]' }],
+          structuredContent: { analyzerJob: null, remainingAfterPop: 0 },
+        };
+      }
+      return {
+        content: [{ type: 'text', text: popped.systemMessage }],
+        structuredContent: {
+          analyzerJob: {
+            jobId: popped.job.jobId,
+            taskKey: popped.job.taskKey,
+            displayName: popped.job.displayName,
+            remainingAfterPop: popped.remainingAfterPop,
+          },
+        },
+      };
+    }
     const config = storage.getConfig();
     const card = config.activeCardId ? storage.getCard(config.activeCardId) : null;
     const preset = config.activePresetId ? storage.getPreset(config.activePresetId) : null;
@@ -892,9 +941,31 @@ server.registerTool(
       activeGoals: z.array(z.string()).optional(),
       summary: z.string().optional(),
       customFields: z.record(z.string()).optional(),
+      analysisCommit: z
+        .object({
+          jobId: z.string(),
+          content: z.string(),
+        })
+        .optional(),
     },
   },
   async (args) => {
+    if (args.analysisCommit) {
+      const committed = commitSubagentAnalysisResult(storage, args.analysisCommit);
+      return {
+        content: [
+          {
+            type: 'text',
+            text: committed.ok
+              ? `Archive analysis saved: ${committed.displayName ?? committed.outputKey ?? 'done'} [REMAINING:${committed.remainingCount}]`
+              : `Archive analysis failed: ${committed.reason ?? 'unknown error'} [REMAINING:${committed.remainingCount}]`,
+          },
+        ],
+        structuredContent: { analysisCommit: committed },
+        ...(committed.ok ? {} : { isError: true }),
+      };
+    }
+
     // Always write to canonical shared 'default' session so UI and hooks stay consistent
     const session = storage.getSession(DEFAULT_SESSION_ID);
     const st = session.state;
@@ -935,6 +1006,10 @@ server.registerTool(
     const books: Lorebook[] = config.activeLorebookIds
       .map((id) => storage.getLorebook(id))
       .filter((b): b is Lorebook => b !== null);
+    if (card && resolvePeriodicAnalyzerConfig(config.periodicAnalyzer).enabled) {
+      const chatAnalysisBook = storage.getChatAnalysisLorebook(getActiveStoryKey(config));
+      if (chatAnalysisBook) books.push(chatAnalysisBook);
+    }
     if (card?.embeddedLorebook) books.unshift(card.embeddedLorebook);
 
     const res = scanLorebooks(books, {
@@ -2479,6 +2554,8 @@ registerAppAction(
     }
     const storyKey = resolveStoryKey(config.activeCardId, slotId);
     storyLog.deleteSlot(storyKey);
+    storage.deleteChatAnalysisLorebook(storyKey);
+    storage.deleteStoryAnalyzerState(storyKey);
     const sessionForCleanup = storage.getSession(DEFAULT_SESSION_ID);
     if (sessionForCleanup.scopedVariables) {
       let cleaned = false;
@@ -2813,6 +2890,8 @@ registerAppAction(
     const config = storage.getConfig();
     const storyKey = getActiveStoryKey(config);
     storyLog.rollbackToTurn(storyKey, turnId, inclusive);
+    const activeCardForRollback = config.activeCardId ? storage.getCard(config.activeCardId) : null;
+    syncAnalyzerOnHistoryMutation(storage, activeCardForRollback, storyKey, storyLog.readTurns(storyKey));
 
     // Restore MVU stat_data (including alternate greeting index), live state, and latestOptions atomically
     syncSessionToStoryKey(config, storyKey);
@@ -2825,6 +2904,8 @@ registerAppAction(
     shared.stagedScriptPrompts = undefined;
     shared.stagedScriptPromptsAt = undefined;
     shared.pendingDirectorScriptPrompts = undefined;
+    shared.pendingAnalyzerQueue = undefined;
+    shared.activeAnalyzerJob = undefined;
     storage.saveSession(shared);
 
     return {
@@ -3154,6 +3235,221 @@ registerAppAction(
         message,
         imBridgeStatus: buildSanitizedImBridgeStatus(storage),
       },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_get_analyzer_status',
+  {
+    title: 'Get Periodic Analyzer Status',
+    description: 'Return current card periodic-analyzer config, bookmarks, dynamic archive entries, and logs.',
+    inputSchema: {},
+    _meta: APP_ONLY_META,
+  },
+  async () => {
+    const analyzerStatus = buildAnalyzerStatusSnapshot(storage);
+    return {
+      content: [{ type: 'text', text: analyzerStatus.hasCardConfig ? 'ready' : 'none' }],
+      structuredContent: { analyzerStatus },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_update_analyzer_config',
+  {
+    title: 'Update Periodic Analyzer Configuration',
+    description: 'Persist periodic-analyzer executor, model tier, external API settings, and isolated API key.',
+    inputSchema: {
+      enabled: z.boolean().optional(),
+      executor: z.enum(['subagent', 'external_api']).optional(),
+      subagentModel: z.enum(['flash', 'flash_lite', 'pro', 'inherit']).optional(),
+      enableSanitizer: z.boolean().optional(),
+      respectCardFraming: z.boolean().optional(),
+      useMemorySummary: z.boolean().optional(),
+      unlimitedInputChars: z.boolean().optional(),
+      activePresetId: z.string().optional(),
+      externalApi: z
+        .object({
+          url: z.string().optional(),
+          model: z.string().optional(),
+          thinkingEnabled: z.boolean().optional(),
+          temperature: z.number().nullable().optional(),
+          topP: z.number().nullable().optional(),
+          maxTokens: z.number().nullable().optional(),
+          reasoningEffort: z.enum(['low', 'medium', 'high', '']).optional(),
+        })
+        .optional(),
+      externalApiKey: z.string().optional(),
+      clearExternalApiKey: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const cfg = storage.getConfig();
+    const current = resolvePeriodicAnalyzerConfig(cfg.periodicAnalyzer);
+    const nextPresets = { ...(current.activePresetByCard ?? {}) };
+    if (args.activePresetId !== undefined && cfg.activeCardId) {
+      nextPresets[cfg.activeCardId] = args.activePresetId.trim();
+    }
+
+    const nextExt = { ...current.externalApi };
+    if (args.externalApi) {
+      if (args.externalApi.url !== undefined) nextExt.url = args.externalApi.url.trim().replace(/\/+$/, '');
+      if (args.externalApi.model !== undefined) nextExt.model = args.externalApi.model.trim();
+      if (args.externalApi.thinkingEnabled !== undefined) nextExt.thinkingEnabled = args.externalApi.thinkingEnabled;
+      if (args.externalApi.reasoningEffort !== undefined) nextExt.reasoningEffort = args.externalApi.reasoningEffort;
+      if ('temperature' in args.externalApi) {
+        nextExt.temperature = args.externalApi.temperature ?? undefined;
+      }
+      if ('topP' in args.externalApi) {
+        nextExt.topP = args.externalApi.topP ?? undefined;
+      }
+      if ('maxTokens' in args.externalApi) {
+        nextExt.maxTokens = args.externalApi.maxTokens ?? undefined;
+      }
+    }
+
+    const nextAnalyzer = resolvePeriodicAnalyzerConfig({
+      ...current,
+      ...(args.enabled !== undefined ? { enabled: args.enabled } : {}),
+      ...(args.executor !== undefined ? { executor: args.executor } : {}),
+      ...(args.subagentModel !== undefined ? { subagentModel: args.subagentModel } : {}),
+      ...(args.enableSanitizer !== undefined ? { enableSanitizer: args.enableSanitizer } : {}),
+      ...(args.respectCardFraming !== undefined ? { respectCardFraming: args.respectCardFraming } : {}),
+      ...(args.useMemorySummary !== undefined ? { useMemorySummary: args.useMemorySummary } : {}),
+      ...(args.unlimitedInputChars !== undefined ? { unlimitedInputChars: args.unlimitedInputChars } : {}),
+      externalApi: nextExt,
+      activePresetByCard: nextPresets,
+    });
+
+    storage.saveConfig({ periodicAnalyzer: nextAnalyzer });
+    if (!nextAnalyzer.enabled) {
+      clearPendingAnalyzerQueue(storage);
+    }
+    if (args.clearExternalApiKey) {
+      storage.saveAnalyzerSecrets({ externalApiKey: '' });
+    } else if (args.externalApiKey !== undefined && args.externalApiKey.trim()) {
+      storage.saveAnalyzerSecrets({ externalApiKey: args.externalApiKey.trim() });
+    }
+
+    return {
+      content: [{ type: 'text', text: 'analyzer config updated' }],
+      structuredContent: { analyzerStatus: buildAnalyzerStatusSnapshot(storage) },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_run_analyzer',
+  {
+    title: 'Run Periodic Analyzer Task(s)',
+    description: 'Manually trigger one or all periodic analyzer tasks via external API or stage subagent jobs.',
+    inputSchema: {
+      taskSpec: z.string().optional(),
+      runAll: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ taskSpec, runAll }, { signal }) => {
+    const result = await runManualAnalyzerTasks(storage, { taskSpec, runAll, signal });
+    return {
+      content: [{ type: 'text', text: result.summary }],
+      structuredContent: {
+        result,
+        analyzerStatus: buildAnalyzerStatusSnapshot(storage),
+      },
+      ...(result.ok ? {} : { isError: true }),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_rollback_analyzer',
+  {
+    title: 'Rollback Last Analyzer Output Snapshot',
+    description: 'Restore the single-slot pre-overwrite snapshot of the most recently updated dynamic archive entry.',
+    inputSchema: {},
+    _meta: APP_ONLY_META,
+  },
+  async () => {
+    const res = rollbackAnalyzerOutput(storage);
+    return {
+      content: [{ type: 'text', text: res.ok ? `已回滚档案条目：${res.outputKey}` : (res.reason ?? '回滚失败') }],
+      structuredContent: {
+        result: res,
+        analyzerStatus: buildAnalyzerStatusSnapshot(storage),
+      },
+      ...(res.ok ? {} : { isError: true }),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_fetch_analyzer_models',
+  {
+    title: 'Fetch External Analyzer API Models',
+    description: 'Probe configured OpenAI-compatible external auxiliary API endpoint and list available models.',
+    inputSchema: {
+      url: z.string().optional(),
+      apiKey: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ url, apiKey }, { signal }) => {
+    const res = await fetchAnalyzerExternalModels(storage, { url, apiKey, signal });
+    return {
+      content: [{ type: 'text', text: res.ok ? `找到 ${res.models.length} 个模型` : (res.error ?? '拉取失败') }],
+      structuredContent: res,
+      ...(res.ok ? {} : { isError: true }),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_update_analyzer_entry',
+  {
+    title: 'Edit, Toggle, or Delete Dynamic Analysis Lorebook Entry',
+    description: 'Modify content, enabled state, or remove an entry in the current playthrough dynamic archive lorebook.',
+    inputSchema: {
+      uid: z.string(),
+      content: z.string().optional(),
+      enabled: z.boolean().optional(),
+      deleteEntry: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ uid, content, enabled, deleteEntry }) => {
+    const config = storage.getConfig();
+    const card = config.activeCardId ? storage.getCard(config.activeCardId) : null;
+    if (!card) {
+      return {
+        content: [{ type: 'text', text: '未激活角色卡' }],
+        structuredContent: { analyzerStatus: buildAnalyzerStatusSnapshot(storage) },
+        isError: true,
+      };
+    }
+    const storyKey = getActiveStoryKey(config);
+    const book =
+      storage.getChatAnalysisLorebook(storyKey) ??
+      createEmptyChatAnalysisLorebook(storyKey, card.name);
+    const idx = book.entries.findIndex((e) => e.uid === uid);
+    if (idx >= 0) {
+      if (deleteEntry) {
+        book.entries.splice(idx, 1);
+      } else {
+        book.entries[idx] = {
+          ...book.entries[idx],
+          ...(content !== undefined ? { content } : {}),
+          ...(enabled !== undefined ? { enabled } : {}),
+        };
+      }
+      storage.saveChatAnalysisLorebook(storyKey, book);
+    }
+    return {
+      content: [{ type: 'text', text: deleteEntry ? 'entry deleted' : 'entry updated' }],
+      structuredContent: { analyzerStatus: buildAnalyzerStatusSnapshot(storage) },
     };
   },
 );

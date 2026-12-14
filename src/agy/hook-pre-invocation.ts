@@ -10,8 +10,20 @@ import { hasEjsInAssets, initEjsSandbox } from '../core/ejs-engine.js';
 import { applyMvuUpdates, computeMvuBlockSignature } from '../core/mvu-engine.js';
 import { resolveRegexScripts } from '../core/regex-engine.js';
 import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
+import { mergeChatAnalysisLorebooks } from '../core/analyzer-engine.js';
+import { resolvePeriodicAnalyzerConfig, type Lorebook } from '../core/types.js';
+import {
+  ANALYZER_PROMPT_MARKER,
+  clearPendingAnalyzerQueue,
+  getFreshAnalyzerQueueInfo,
+  hasActiveAnalyzerJobInFlight,
+  isAnalyzerResumeCommand,
+  isAnalyzerStopCommand,
+  isAnalyzerSubagentPromptText,
+  isAnalyzerTriggerPlaceholder,
+  popAndBuildNextSubagentJob,
+} from './analyzer-runner.js';
 import { extractWaveOptions, readLastUserInputStamp, readRecentTranscriptTexts } from './transcript-reader.js';
-import type { Lorebook } from '../core/types.js';
 import type { HookOutput } from './hook-session-start.js';
 
 export interface PreInvocationInput {
@@ -123,8 +135,32 @@ export function handlePreInvocation(
     }
   }
 
-  // In Director Mode, story-writer subagent sessions are unlocked by SessionStart and marked `isWriterSubagent`.
-  // Never inject [Story Director] prompts into the writer itself or overwrite shared dispatch fields.
+  const analyzerCfg = resolvePeriodicAnalyzerConfig(config.periodicAnalyzer);
+  const analyzerEnabled = analyzerCfg.enabled;
+
+  // In Director Mode, story-writer / story-analyzer subagent sessions are unlocked by SessionStart.
+  // Never inject [Story Director] prompts into the subagent itself or overwrite shared dispatch fields.
+  if (session.isAnalyzerSubagent) {
+    return {};
+  }
+  // Self-rescue for story-analyzer subagent: only active when periodicAnalyzer is enabled.
+  if (analyzerEnabled && !session.rpModeActive && isAnalyzerSubagentPromptText(lastUserInput)) {
+    const rescued = popAndBuildNextSubagentJob(storage);
+    session.isAnalyzerSubagent = true;
+    session.isWriterSubagent = true;
+    storage.saveSession(session);
+    if (rescued) {
+      const chunks = splitIntoInjectChunks(rescued.systemMessage, 20480);
+      if (chunks.length > 0) {
+        return {
+          injectSteps: chunks.map((chunk) => ({
+            systemMessage: { systemMessage: chunk },
+          })),
+        };
+      }
+    }
+    return {};
+  }
   if (config.directorMode && session.isWriterSubagent) {
     return {};
   }
@@ -224,6 +260,62 @@ export function handlePreInvocation(
       }
     }
 
+    if (analyzerEnabled) {
+      // OOC stop/cancel analysis command: clear queued jobs without treating it as RP input
+      if (isAnalyzerStopCommand(lastUserInput)) {
+        const cleared = clearPendingAnalyzerQueue(storage);
+        session.lastUserInputHash = inputHash;
+        session.lastDispatchedUserStep = currentUserStepStamp ?? undefined;
+        storage.saveSession(session);
+        return {
+          injectSteps: [
+            {
+              systemMessage: {
+                systemMessage:
+                  `[Story Director · OOC] The user asked to stop background archive analysis. Cleared ${cleared} pending analyzer job(s). Do NOT dispatch story-writer or story-analyzer; reply concisely confirming the analysis queue has been cleared.`,
+              },
+            },
+          ],
+        };
+      }
+
+      // Direct manual trigger or OOC resume command for background periodic-analyzer subagent
+      const queueInfo = getFreshAnalyzerQueueInfo(storage);
+      if (
+        isAnalyzerTriggerPlaceholder(lastUserInput) ||
+        (queueInfo.count > 0 && isAnalyzerResumeCommand(lastUserInput))
+      ) {
+        // Guard: if a story-analyzer subagent is ALREADY actively running this turn (e.g. PreInvocation
+        // fired on invocationNum=1 right after invoke_subagent returned), do NOT inject a second router
+        // prompt that could trick the director into killing the in-flight subagent!
+        if (hasActiveAnalyzerJobInFlight(storage)) {
+          return {};
+        }
+        if (queueInfo.count <= 0) {
+          return {};
+        }
+        // Clear any stale writer input so story-analyzer is never hijacked
+        shared.pendingDirectorInput = undefined;
+        shared.pendingDirectorInputAt = undefined;
+        storage.saveSession(shared);
+
+        const analyzerModel = analyzerCfg.subagentModel;
+        session.lastUserInputHash = inputHash;
+        session.lastDispatchedUserStep = currentUserStepStamp ?? undefined;
+        storage.saveSession(session);
+        return {
+          injectSteps: [
+            {
+              systemMessage: {
+                systemMessage:
+                  `[Story Director · Analysis Router] There are ${queueInfo.count} queued background archive analysis task(s). Do NOT dispatch story-writer. Dispatch \`story-analyzer\` via invoke_subagent(TypeName="story-analyzer", Role="Story Background Analyzer", Model="${analyzerModel}", Prompt="${ANALYZER_PROMPT_MARKER} 执行当前待处理的后台档案分析任务，并通过 story_update_state 提交结果。"), wait for completion, kill the subagent, repeat while [REMAINING:N] > 0 (max 6 tasks), then reply with a concise 1-line summary.`,
+              },
+            },
+          ],
+        };
+      }
+    }
+
     // OOC panel-open request inside an active RP window -> open reader directly without dispatching a writer
     if (
       /^(?:帮我|请)?(?:打开|呼出|显示|重开|开启).*(?:侧边栏|面板|阅读器)|^open\s+(?:the\s+)?(?:side[- ]?pane|panel|reader)\b/i.test(
@@ -313,6 +405,19 @@ export function handlePreInvocation(
   const lorebooks: Lorebook[] = config.activeLorebookIds
     .map((id) => storage.getLorebook(id))
     .filter((b): b is Lorebook => b !== null);
+
+  const activeSlotForPre = config.activeChatSlots?.[card.id] || 'default';
+  const storyKeyForPre = resolveStoryKey(card.id, activeSlotForPre);
+  const chatAnalysisLorebook = analyzerEnabled
+    ? storage.getChatAnalysisLorebook(storyKeyForPre)
+    : null;
+  const mergedBooks = chatAnalysisLorebook
+    ? mergeChatAnalysisLorebooks(card.embeddedLorebook, lorebooks, chatAnalysisLorebook)
+    : { embeddedLorebook: card.embeddedLorebook, lorebooks };
+  const effectiveCard =
+    mergedBooks.embeddedLorebook !== card.embeddedLorebook
+      ? { ...card, embeddedLorebook: mergedBooks.embeddedLorebook }
+      : card;
 
   // Defensively merge transcript texts with local recentMessages cache
   const transcriptTexts = readRecentTranscriptTexts(payload.transcriptPath, 30);
@@ -417,9 +522,9 @@ export function handlePreInvocation(
 
     const startBundle = assembleSessionStart({
       config,
-      card,
+      card: effectiveCard,
       preset,
-      lorebooks,
+      lorebooks: mergedBooks.lorebooks,
       session,
       resumedStoryBlock,
       // Scan with the same buffer PreInvocation is about to use, so this fallback bundle honors
@@ -449,9 +554,9 @@ export function handlePreInvocation(
 
   const bundle = assemblePreInvocation({
     config,
-    card,
+    card: effectiveCard,
     preset,
-    lorebooks,
+    lorebooks: mergedBooks.lorebooks,
     session,
     recentMessages: scanMessages,
     scriptInjectedPrompts,

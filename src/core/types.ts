@@ -283,6 +283,66 @@ export interface SessionRuntime {
   lastTurnSource?: 'im' | 'ui' | 'chat';
   /** IM target that triggered the current/pending turn (for reply-to-origin routing & onlyReplyToImTurns) */
   lastTurnImTarget?: ImTargetRef;
+  /** Marks a subagent session unlocked by SessionStart as story-analyzer so PreInvocation never injects director prompts into it */
+  isAnalyzerSubagent?: boolean;
+  /** Queued background periodic-analyzer jobs staged for story-analyzer subagent execution (5-min TTL) */
+  pendingAnalyzerQueue?: PendingAnalyzerTaskJob[];
+  /** Currently popped job being executed by an active story-analyzer subagent */
+  activeAnalyzerJob?: PendingAnalyzerTaskJob;
+}
+
+export type PeriodicAnalyzerExecutor = 'subagent' | 'external_api';
+export type PeriodicAnalyzerSubagentModel = 'flash' | 'flash_lite' | 'pro' | 'inherit';
+
+export interface PeriodicAnalyzerExternalApiConfig {
+  /** OpenAI-compatible base URL (e.g. https://api.deepseek.com or http://127.0.0.1:11434/v1) */
+  url: string;
+  /** Exact model ID for external auxiliary API */
+  model: string;
+  /** Optional DeepSeek / provider thinking toggle */
+  thinkingEnabled?: boolean;
+  /** Optional sampling overrides (only sent when explicitly configured) */
+  temperature?: number;
+  topP?: number;
+  maxTokens?: number;
+  reasoningEffort?: 'low' | 'medium' | 'high' | '';
+}
+
+export interface PeriodicAnalyzerConfig {
+  /** Master enable switch for card-embedded periodic analyzer configs (e.g. RUBY v3) */
+  enabled: boolean;
+  /** Execution backend: AGY disposable subagent (zero extra API key) or external OpenAI-compatible API */
+  executor: PeriodicAnalyzerExecutor;
+  /** Model tier passed to invoke_subagent when executor === 'subagent' (default 'flash') */
+  subagentModel: PeriodicAnalyzerSubagentModel;
+  /** External OpenAI-compatible auxiliary model endpoint settings (API key stored separately in analyzer-secrets.json) */
+  externalApi: PeriodicAnalyzerExternalApiConfig;
+  /** Apply clean-room mechanical anti-cliche filter to analyzer outputs only (default true) */
+  enableSanitizer: boolean;
+  /** Honor card-embedded framing/format instructions (`jailbreak.items`) when enabled on task (default true) */
+  respectCardFraming: boolean;
+  /** Replace older story turns with TavernInAGY memorySummary when available (default false) */
+  useMemorySummary: boolean;
+  /** Disable the 200,000-character incremental body cap (default false) */
+  unlimitedInputChars: boolean;
+  /** Per-card selected analyzer preset override (`cardId -> presetId`) */
+  activePresetByCard?: Record<string, string>;
+}
+
+export interface PeriodicAnalyzerSecrets {
+  externalApiKey?: string;
+}
+
+export interface PendingAnalyzerTaskJob {
+  jobId: string;
+  storyKey: string;
+  cardId: string;
+  presetId: string;
+  taskKey: string;
+  displayName: string;
+  source: 'auto' | 'manual';
+  endOrdinal: number;
+  createdAt: number;
 }
 
 export type ImProvider = 'telegram' | 'feishu' | 'discord' | 'matrix';
@@ -508,6 +568,8 @@ export interface TavernConfig {
   memoryPlugin?: MemoryPluginConfig;
   /** External IM two-way bridge configuration (non-secret settings; secrets live in im-secrets.json) */
   imBridge?: ImBridgeConfig;
+  /** Periodic character/worldbook background analyzer configuration (compatible with card-embedded RUBY configs) */
+  periodicAnalyzer?: PeriodicAnalyzerConfig;
 }
 
 export function createDefaultImOutputFormat(): ImOutputFormatConfig {
@@ -686,6 +748,76 @@ export function resolveImBridgeConfig(partial?: Partial<ImBridgeConfig>): ImBrid
         : [],
       syncTimeoutMs,
     },
+  };
+}
+
+export function createDefaultPeriodicAnalyzerConfig(): PeriodicAnalyzerConfig {
+  return {
+    enabled: true,
+    executor: 'subagent',
+    subagentModel: 'flash',
+    externalApi: {
+      url: '',
+      model: '',
+      thinkingEnabled: false,
+      reasoningEffort: '',
+    },
+    enableSanitizer: true,
+    respectCardFraming: true,
+    useMemorySummary: false,
+    unlimitedInputChars: false,
+    activePresetByCard: {},
+  };
+}
+
+export function resolvePeriodicAnalyzerConfig(
+  partial?: Partial<PeriodicAnalyzerConfig> | null,
+): PeriodicAnalyzerConfig {
+  const def = createDefaultPeriodicAnalyzerConfig();
+  if (!partial) return def;
+  const executor: PeriodicAnalyzerExecutor =
+    partial.executor === 'external_api' ? 'external_api' : 'subagent';
+  const subagentModel: PeriodicAnalyzerSubagentModel =
+    partial.subagentModel === 'flash_lite' ||
+    partial.subagentModel === 'pro' ||
+    partial.subagentModel === 'inherit'
+      ? partial.subagentModel
+      : 'flash';
+  const ext = partial.externalApi;
+  const temp = typeof ext?.temperature === 'number' && Number.isFinite(ext.temperature)
+    ? Math.max(0, Math.min(2, ext.temperature))
+    : undefined;
+  const topP = typeof ext?.topP === 'number' && Number.isFinite(ext.topP) && ext.topP > 0 && ext.topP <= 1
+    ? ext.topP
+    : undefined;
+  const maxTokens = typeof ext?.maxTokens === 'number' && Number.isFinite(ext.maxTokens) && ext.maxTokens >= 1
+    ? Math.round(ext.maxTokens)
+    : undefined;
+  const reasoningEffort =
+    ext?.reasoningEffort === 'low' || ext?.reasoningEffort === 'medium' || ext?.reasoningEffort === 'high'
+      ? ext.reasoningEffort
+      : '';
+  return {
+    enabled: partial.enabled ?? def.enabled,
+    executor,
+    subagentModel,
+    externalApi: {
+      url: String(ext?.url ?? '').trim().replace(/\/+$/, ''),
+      model: String(ext?.model ?? '').trim(),
+      thinkingEnabled: ext?.thinkingEnabled === true,
+      ...(temp !== undefined ? { temperature: temp } : {}),
+      ...(topP !== undefined ? { topP } : {}),
+      ...(maxTokens !== undefined ? { maxTokens } : {}),
+      reasoningEffort,
+    },
+    enableSanitizer: partial.enableSanitizer ?? def.enableSanitizer,
+    respectCardFraming: partial.respectCardFraming ?? def.respectCardFraming,
+    useMemorySummary: Boolean(partial.useMemorySummary),
+    unlimitedInputChars: Boolean(partial.unlimitedInputChars),
+    activePresetByCard:
+      partial.activePresetByCard && typeof partial.activePresetByCard === 'object'
+        ? { ...partial.activePresetByCard }
+        : {},
   };
 }
 
