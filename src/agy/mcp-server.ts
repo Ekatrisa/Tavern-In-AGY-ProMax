@@ -20,6 +20,13 @@ import { publishRuntimeDataDirPointer, TavernStorage } from '../core/storage.js'
 import { addCardMediaOrigins, extractOriginsFromText, parseCharacterCardJson, parseCharacterCardPng } from '../core/card-parser.js';
 import { parsePresetJson } from '../core/preset-parser.js';
 import { isRegexSection, parseRegexImportJson } from '../core/regex-parser.js';
+import {
+  convertTavernRegexList,
+  fromTavernPreset,
+  parseHelperScriptImportJson,
+  toTavernPreset,
+  toTavernRegex,
+} from '../core/tavern-helper-compat.js';
 import { withHelperScriptIds } from '../core/helper-scripts.js';
 import { readableMvuData } from '../core/mvu-data.js';
 import {
@@ -88,7 +95,7 @@ function loadAppHtml(): string {
 }
 
 export function collectDynamicResourceDomains(
-  store: Pick<TavernStorage, 'listCards' | 'listPresets'> & Partial<Pick<TavernStorage, 'getGlobalRegexScripts'>> = storage,
+  store: Pick<TavernStorage, 'listCards' | 'listPresets'> & Partial<Pick<TavernStorage, 'getGlobalRegexScripts' | 'getGlobalHelperScripts'>> = storage,
 ): string[] {
   // Mainstream, trusted image hosts & public frontend/font CDNs commonly used by ST cards
   const origins = new Set<string>([
@@ -168,6 +175,9 @@ export function collectDynamicResourceDomains(
   const cards = store.listCards();
   const presets = store.listPresets();
   regexResourceOrigins(store.getGlobalRegexScripts?.() ?? [], origins);
+  for (const helper of store.getGlobalHelperScripts?.() ?? []) {
+    for (const o of getCachedHelperOrigins(helper)) origins.add(o);
+  }
   // Older assets were saved before lorebooks, extension strings and presets were indexed.
   for (const card of cards) addCardMediaOrigins(card.embeddedLorebook, card.customExtensions, origins);
   for (const preset of presets) {
@@ -205,6 +215,40 @@ export function isOriginCoveredByResourceDomains(origin: string, domains: Iterab
     } catch { /* Ignore malformed CSP entries. */ }
   }
   return false;
+}
+
+const globalHelperOriginsCache = new Map<string, string[]>();
+
+const MAX_UPLOAD_CHUNK_CHARS = 512 * 1024;
+const MAX_UPLOAD_TOTAL_BYTES = 20 * 1024 * 1024;
+const MAX_PENDING_UPLOADS = 16;
+
+function helperContentHash(content: string): string {
+  return createHash('sha256').update(content).digest('hex');
+}
+
+function assertJsonTextByteLimit(raw: string): string {
+  if (Buffer.byteLength(raw, 'utf8') > MAX_UPLOAD_TOTAL_BYTES) {
+    throw new Error(`JSON payload exceeds total byte limit of ${MAX_UPLOAD_TOTAL_BYTES} bytes`);
+  }
+  return raw;
+}
+
+function parseJsonText(raw: string): unknown {
+  assertJsonTextByteLimit(raw);
+  return JSON.parse(raw.replace(/^\uFEFF/, ''));
+}
+
+function getCachedHelperOrigins(helper: { id?: string; content: string }): string[] {
+  const sig = helperContentHash(helper.content);
+  const cached = globalHelperOriginsCache.get(sig);
+  if (cached) return cached;
+  const set = new Set<string>();
+  extractOriginsFromText(helper.content, set);
+  const arr = Array.from(set);
+  if (globalHelperOriginsCache.size > 64) globalHelperOriginsCache.clear();
+  globalHelperOriginsCache.set(sig, arr);
+  return arr;
 }
 
 function isHtmlBeautifyRegex(replaceString: string): boolean {
@@ -316,9 +360,10 @@ function extractActiveScopedVariables(
 }
 
 function summarizeHelperScript(script: TavernHelperScript, index: number) {
+  const contentHash = helperContentHash(script.content);
   return {
     index, id: script.id, name: script.name, enabled: script.enabled,
-    button: script.button, charLength: script.content.length,
+    button: script.button, charLength: script.content.length, contentHash,
   };
 }
 
@@ -362,8 +407,13 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
 
   const activeCardObj = config.activeCardId ? cards.find((c) => c.id === config.activeCardId) : undefined;
   const activePresetObj = config.activePresetId ? presets.find((p) => p.id === config.activePresetId) : undefined;
+  const globalHelpers = storage.getGlobalHelperScripts();
   const presetHelpers = activePresetObj?.tavernHelperScripts ?? [];
-  const activeHelpers = withHelperScriptIds([...presetHelpers, ...(activeCardObj?.tavernHelperScripts ?? [])]);
+  const activeHelpers = withHelperScriptIds([
+    ...globalHelpers,
+    ...presetHelpers,
+    ...(activeCardObj?.tavernHelperScripts ?? []),
+  ]);
   const activeDisplayRegexScripts = opts?.omitAvatars
     ? undefined
     : resolveRegexScripts(globalScripts, activePresetObj, activeCardObj)
@@ -434,7 +484,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
         regexScripts: isActiveCard ? (c.regexScripts ?? []).map(summarizeRegexScript) : undefined,
         regexRevision: isActiveCard ? regexRevision(c.regexScripts ?? []) : undefined,
         helperScripts: isActiveCard
-          ? activeHelpers.slice(presetHelpers.length).map(summarizeHelperScript)
+          ? activeHelpers.slice(globalHelpers.length + presetHelpers.length).map(summarizeHelperScript)
           : undefined,
         importedAt: c.importedAt,
       };
@@ -463,12 +513,13 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
       regexScripts: p.regexScripts.map(summarizeRegexScript),
       regexRevision: regexRevision(p.regexScripts),
       helperScripts: (p.id === config.activePresetId
-        ? activeHelpers.slice(0, presetHelpers.length)
+        ? activeHelpers.slice(globalHelpers.length, globalHelpers.length + presetHelpers.length)
         : withHelperScriptIds(p.tavernHelperScripts ?? [])).map(summarizeHelperScript),
       importedAt: p.importedAt,
     })),
     globalRegexScripts: globalScripts.map(summarizeRegexScript),
     globalRegexRevision: regexRevision(globalScripts),
+    globalHelperScripts: activeHelpers.slice(0, globalHelpers.length).map(summarizeHelperScript),
     activeDisplayRegexScripts,
     lorebooks: lorebooks.map((b) => ({
       id: b.id,
@@ -582,7 +633,8 @@ function withRegexScripts<T extends CharacterCard | Preset>(asset: T, regexScrip
     for (const greeting of asset.alternateGreetings ?? []) extractOriginsFromText(greeting, origins);
     addCardMediaOrigins(asset.embeddedLorebook, asset.customExtensions, origins);
   }
-  return { ...asset, regexScripts, resourceOrigins: Array.from(origins) };
+  const originList = Array.from(origins);
+  return { ...asset, regexScripts, resourceOrigins: originList.length > 0 ? originList : undefined };
 }
 
 const regexTargetSchema = {
@@ -1335,23 +1387,35 @@ registerAppAction(
     description: 'Fetch the active card HTML status-bar regexes, tavern_helper scripts, worldbook snapshots, and custom extensions for the side-pane TavernHelper shim.',
     inputSchema: {
       cardId: z.string().optional(),
+      skipScriptIds: z.array(z.string()).optional(),
+      skipScriptHashes: z.record(z.string(), z.string()).optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ cardId }) => {
+  async ({ cardId, skipScriptIds, skipScriptHashes }) => {
     const config = storage.getConfig();
-    const id = cardId ?? config.activeCardId;
+    const explicitCardId = cardId !== undefined;
+    const id = explicitCardId ? cardId : config.activeCardId;
     const card = id ? storage.getCard(id) : null;
     const activePreset = config.activePresetId ? storage.getPreset(config.activePresetId) : null;
-    if (!card && (id || !activePreset)) {
+    const globalHelpers = storage.getGlobalHelperScripts();
+    const allPresets = storage.listPresets();
+    const globalRegexes = storage.getGlobalRegexScripts().map((r, i) => toTavernRegex(r, i));
+    if (!card && (explicitCardId || Boolean(id) || (!activePreset && globalHelpers.length === 0))) {
       return {
-        content: [{ type: 'text', text: 'no active card' }],
+        content: [{ type: 'text', text: explicitCardId ? `card not found: ${cardId}` : 'no active card' }],
         structuredContent: {
           htmlTemplates: [],
           helperScripts: [],
           customExtensions: {},
           worldbookNames: [],
           charWorldbookName: null,
+          presetNames: allPresets.map((p) => p.name),
+          activePresetName: null,
+          activePresetData: null,
+          globalRegexes,
+          presetRegexes: [],
+          charRegexes: [],
         },
       };
     }
@@ -1367,10 +1431,23 @@ registerAppAction(
           .replace(/\s*```\s*$/i, ''),
       }));
 
+    const skipSet = new Set(Array.isArray(skipScriptIds) ? skipScriptIds : []);
+    const hasHashMap = skipScriptHashes !== undefined;
     const helperScripts = withHelperScriptIds([
-      ...(activePreset?.tavernHelperScripts ?? []),
-      ...(card?.tavernHelperScripts ?? []),
-    ]).filter((script) => script.enabled);
+      ...globalHelpers.map((s) => ({ ...s, source: 'global' as const })),
+      ...(activePreset?.tavernHelperScripts ?? []).map((s) => ({ ...s, source: 'preset' as const })),
+      ...(card?.tavernHelperScripts ?? []).map((s) => ({ ...s, source: 'card' as const })),
+    ])
+      .filter((script) => script.enabled)
+      .map((script) => {
+        const contentHash = helperContentHash(script.content);
+        const shouldOmit = hasHashMap
+          ? skipScriptHashes[script.id] === contentHash
+          : skipSet.has(script.id);
+        return shouldOmit
+          ? { ...script, content: '', omittedContent: true, contentHash }
+          : { ...script, contentHash };
+      });
 
     // Send only lightweight worldbook names at bootstrap; full entries are fetched on-demand via
     // `story_app_get_worldbook` so huge worldbooks are never truncated or bloat startup payloads.
@@ -1396,6 +1473,12 @@ registerAppAction(
         customExtensions: card?.customExtensions ?? {},
         worldbookNames,
         charWorldbookName: card?.embeddedLorebook?.name ?? null,
+        presetNames: allPresets.map((p) => p.name),
+        activePresetName: activePreset?.name ?? null,
+        activePresetData: activePreset ? toTavernPreset(activePreset) : null,
+        globalRegexes,
+        presetRegexes: (activePreset?.regexScripts ?? []).map((r, i) => toTavernRegex(r, i)),
+        charRegexes: (card?.regexScripts ?? []).map((r, i) => toTavernRegex(r, i)),
         charData: card ? {
           name: card.name,
           avatar: card.avatar,
@@ -1554,7 +1637,7 @@ registerAppAction(
     if (embedded) {
       const { card, book, entry, index } = embedded;
       if (serializeEmbeddedWorldInfo(card.id, entry).revision !== revision) throw new Error('世界书条目已被其他操作修改，请重新读取');
-      const document = JSON.parse(uploadId ? consumeUploadPayload(uploadId) : jsonText ?? '');
+      const document = parseJsonText(uploadId ? consumeUploadPayload(uploadId) : jsonText ?? '') as Parameters<typeof applyNativeWorldInfoEntry>[2];
       const updated = applyNativeWorldInfoEntry(book, entry, document);
       const savedRevision = serializeEmbeddedWorldInfo(card.id, updated).revision;
       if (savedRevision !== revision) {
@@ -1569,7 +1652,7 @@ registerAppAction(
     if (bookId === undefined && cardId === undefined) throw new Error('按名称保存世界书时须提供当前角色 ID');
     if (!target) throw new Error('找不到要保存的世界书');
     if (worldInfoRevision(JSON.stringify(nativeWorldInfo(target.book))) !== revision) throw new Error('世界书已被其他操作修改，请重新预览');
-    const document = JSON.parse(uploadId ? consumeUploadPayload(uploadId) : jsonText ?? '');
+    const document = parseJsonText(uploadId ? consumeUploadPayload(uploadId) : jsonText ?? '') as Parameters<typeof applyNativeWorldInfo>[1];
     const next = applyNativeWorldInfo(target.book, document);
     target.save(next);
     return { content: [{ type: 'text', text: 'ok' }], structuredContent: { saved: true, revision: worldInfoRevision(JSON.stringify(nativeWorldInfo(next))) } };
@@ -1688,7 +1771,10 @@ registerAppAction(
   },
 );
 
-const pendingUploads = new Map<string, { chunks: Array<string | undefined>; total: number; createdAt: number }>();
+const pendingUploads = new Map<
+  string,
+  { chunks: Array<string | undefined>; chunkBytes: number[]; totalBytes: number; total: number; createdAt: number }
+>();
 
 function cleanupExpiredUploads(): void {
   const cutoff = Date.now() - 5 * 60_000;
@@ -1698,6 +1784,7 @@ function cleanupExpiredUploads(): void {
 }
 
 function consumeUploadPayload(uploadId: string): string {
+  cleanupExpiredUploads();
   const rec = pendingUploads.get(uploadId);
   if (!rec) {
     throw new Error(`Upload session not found or expired: ${uploadId}`);
@@ -1725,17 +1812,46 @@ registerAppAction(
     _meta: APP_ONLY_META,
   },
   async ({ uploadId, chunkIndex, totalChunks, data }) => {
-    cleanupExpiredUploads();
-    let rec = pendingUploads.get(uploadId);
-    if (!rec || rec.total !== totalChunks) {
-      rec = { chunks: new Array(totalChunks), total: totalChunks, createdAt: Date.now() };
-      pendingUploads.set(uploadId, rec);
+    if (!uploadId.trim()) {
+      throw new Error('Upload ID cannot be empty');
     }
     if (chunkIndex >= totalChunks) {
       throw new Error(`Invalid chunk index ${chunkIndex} for total ${totalChunks}`);
     }
+    if (data.length > MAX_UPLOAD_CHUNK_CHARS) {
+      throw new Error(`Upload chunk exceeds limit of ${MAX_UPLOAD_CHUNK_CHARS} characters`);
+    }
+    cleanupExpiredUploads();
+    const existing = pendingUploads.get(uploadId);
+    if (!existing && pendingUploads.size >= MAX_PENDING_UPLOADS) {
+      throw new Error(`Too many active upload sessions (max ${MAX_PENDING_UPLOADS})`);
+    }
+    const incomingBytes = Buffer.byteLength(data, 'utf8');
+    let currentGlobalBytes = 0;
+    for (const r of pendingUploads.values()) currentGlobalBytes += r.totalBytes;
+
+    const resetSession = !existing || existing.total !== totalChunks;
+    const removedBytes = resetSession ? (existing?.totalBytes ?? 0) : (existing.chunkBytes[chunkIndex] ?? 0);
+    const nextSessionBytes = (resetSession ? 0 : existing.totalBytes - removedBytes) + incomingBytes;
+    const nextGlobalBytes = currentGlobalBytes - removedBytes + incomingBytes;
+    if (nextSessionBytes > MAX_UPLOAD_TOTAL_BYTES || nextGlobalBytes > MAX_UPLOAD_TOTAL_BYTES) {
+      throw new Error(`Upload payload exceeds total byte limit of ${MAX_UPLOAD_TOTAL_BYTES} bytes`);
+    }
+
+    let rec = existing;
+    if (!rec || resetSession) {
+      rec = {
+        chunks: new Array(totalChunks),
+        chunkBytes: new Array(totalChunks).fill(0),
+        totalBytes: 0,
+        total: totalChunks,
+        createdAt: Date.now(),
+      };
+      pendingUploads.set(uploadId, rec);
+    }
+    rec.totalBytes = nextSessionBytes;
+    rec.chunkBytes[chunkIndex] = incomingBytes;
     rec.chunks[chunkIndex] = data;
-    rec.createdAt = Date.now();
     const received = rec.chunks.filter((c) => typeof c === 'string').length;
     return {
       content: [{ type: 'text', text: `chunk ${chunkIndex + 1}/${totalChunks}` }],
@@ -1765,7 +1881,7 @@ registerAppAction(
     let card: CharacterCard;
     if (uploadId || jsonText !== undefined) {
       const resolvedJson = uploadId ? consumeUploadPayload(uploadId) : jsonText!;
-      card = parseCharacterCardJson(JSON.parse(resolvedJson), {
+      card = parseCharacterCardJson(parseJsonText(resolvedJson), {
         fallbackName,
         avatarDataUrl,
       });
@@ -1773,7 +1889,7 @@ registerAppAction(
       const buf = Buffer.from(contentBase64, 'base64');
       card = isPng
         ? parseCharacterCardPng(buf, fallbackName)
-        : parseCharacterCardJson(JSON.parse(buf.toString('utf8')), { fallbackName, avatarDataUrl });
+        : parseCharacterCardJson(parseJsonText(buf.toString('utf8')), { fallbackName, avatarDataUrl });
     } else {
       throw new Error('Missing card payload (expected jsonText, uploadId, or contentBase64)');
     }
@@ -1805,7 +1921,7 @@ registerAppAction(
   async ({ filename, jsonText, uploadId, setActive }) => {
     const resolvedJson = uploadId ? consumeUploadPayload(uploadId) : jsonText;
     if (!resolvedJson) throw new Error('Missing preset payload');
-    const raw = JSON.parse(resolvedJson);
+    const raw = parseJsonText(resolvedJson);
     const name = filename.replace(/\.json$/i, '');
     const preset = parsePresetJson(raw, { name });
     storage.savePreset(preset);
@@ -1836,7 +1952,7 @@ registerAppAction(
     const target = resolveRegexTarget(scope, targetId, revision);
     const payload = uploadId ? consumeUploadPayload(uploadId) : jsonText;
     if (!payload) throw new Error('缺少正则 JSON 文件内容');
-    const imported = parseRegexImportJson(JSON.parse(payload.replace(/^\uFEFF/, '')));
+    const imported = parseRegexImportJson(parseJsonText(payload));
     target.save(mode === 'append' ? [...target.scripts, ...imported] : imported);
     return {
       content: [{ type: 'text', text: `已导入 ${imported.length} 条正则` }],
@@ -1887,7 +2003,7 @@ registerAppAction(
     if (!current) throw new Error('未找到此条正则');
     const payload = uploadId ? consumeUploadPayload(uploadId) : jsonText;
     if (!payload) throw new Error('缺少正则修改内容');
-    const patch = regexEditSchema.parse(JSON.parse(payload.replace(/^\uFEFF/, '')));
+    const patch = regexEditSchema.parse(parseJsonText(payload));
     const edited = { ...current, ...patch };
     if (patch.placement && !isDeepStrictEqual(patch.placement, current.placement)) {
       if (patch.placement.length === 0) edited.strictPlacement = true;
@@ -1955,7 +2071,7 @@ registerAppAction(
   async ({ filename, jsonText, uploadId, activate }) => {
     const resolvedJson = uploadId ? consumeUploadPayload(uploadId) : jsonText;
     if (!resolvedJson) throw new Error('Missing lorebook payload');
-    const raw = JSON.parse(resolvedJson);
+    const raw = parseJsonText(resolvedJson);
     const name = filename.replace(/\.json$/i, '');
     const book = parseLorebookJson(raw, name);
     storage.saveLorebook(book);
@@ -1987,10 +2103,13 @@ registerAppAction(
   async ({ presetId, identifier, enabled }) => {
     const preset = storage.getPreset(presetId);
     if (!preset) throw new Error(`Preset not found: ${presetId}`);
-    const target = preset.prompts.find((p) => p.identifier === identifier);
-    if (target) {
-      target.enabled = enabled;
-      storage.savePreset(preset);
+    const idx = preset.prompts.findIndex((p) => p.identifier === identifier);
+    if (idx >= 0) {
+      const nextItem = { ...preset.prompts[idx], enabled };
+      if (enabled) delete nextItem.unused;
+      const nextPrompts = [...preset.prompts];
+      nextPrompts[idx] = nextItem;
+      storage.savePreset({ ...preset, prompts: nextPrompts });
     }
     return {
       content: [{ type: 'text', text: 'updated' }],
@@ -2038,12 +2157,17 @@ registerAppAction(
   async ({ presetId, identifier, content, role }) => {
     const preset = storage.getPreset(presetId);
     if (!preset) throw new Error(`Preset not found: ${presetId}`);
-    const target = preset.prompts.find((p) => p.identifier === identifier);
-    if (target) {
-      target.content = content;
-      target.isSectionHeader = !target.marker && content.trim().length === 0;
-      if (role) target.role = role;
-      storage.savePreset(preset);
+    const idx = preset.prompts.findIndex((p) => p.identifier === identifier);
+    if (idx >= 0) {
+      const current = preset.prompts[idx];
+      const nextPrompts = [...preset.prompts];
+      nextPrompts[idx] = {
+        ...current,
+        content,
+        isSectionHeader: !current.marker && content.trim().length === 0,
+        ...(role ? { role } : {}),
+      };
+      storage.savePreset({ ...preset, prompts: nextPrompts });
     }
     return {
       content: [{ type: 'text', text: 'prompt updated' }],
@@ -2059,7 +2183,7 @@ registerAppAction(
     description: 'Enable or disable a regex script inside a preset.',
     inputSchema: {
       presetId: z.string(),
-      index: z.number(),
+      index: z.number().int().nonnegative(),
       disabled: z.boolean(),
     },
     _meta: APP_ONLY_META,
@@ -2067,11 +2191,11 @@ registerAppAction(
   async ({ presetId, index, disabled }) => {
     const preset = storage.getPreset(presetId);
     if (!preset) throw new Error(`Preset not found: ${presetId}`);
-    const target = preset.regexScripts[index];
-    if (target) {
-      target.disabled = disabled;
-      storage.savePreset(preset);
+    if (index < 0 || index >= preset.regexScripts.length) {
+      throw new Error(`Preset regex index out of range: ${index}`);
     }
+    const nextRegexes = preset.regexScripts.map((r, i) => (i === index ? { ...r, disabled } : r));
+    storage.savePreset({ ...preset, regexScripts: nextRegexes });
     return {
       content: [{ type: 'text', text: 'regex toggled' }],
       structuredContent: buildBootstrapPayload(),
@@ -2086,7 +2210,7 @@ registerAppAction(
     description: 'Enable or disable a helper script inside a preset.',
     inputSchema: {
       presetId: z.string(),
-      index: z.number(),
+      index: z.number().int().nonnegative(),
       enabled: z.boolean(),
     },
     _meta: APP_ONLY_META,
@@ -2094,13 +2218,552 @@ registerAppAction(
   async ({ presetId, index, enabled }) => {
     const preset = storage.getPreset(presetId);
     if (!preset) throw new Error(`Preset not found: ${presetId}`);
-    const target = preset.tavernHelperScripts?.[index];
-    if (target) {
-      target.enabled = enabled;
-      storage.savePreset(preset);
+    if (!preset.tavernHelperScripts || index < 0 || index >= preset.tavernHelperScripts.length) {
+      throw new Error(`Preset helper script index out of range: ${index}`);
     }
+    const nextHelpers = preset.tavernHelperScripts.map((s, i) => (i === index ? { ...s, enabled } : s));
+    storage.savePreset({ ...preset, tavernHelperScripts: nextHelpers });
     return {
       content: [{ type: 'text', text: 'preset helper script toggled' }],
+      structuredContent: buildBootstrapPayload(),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_import_helper_script',
+  {
+    title: 'Import Standalone TavernHelper Script',
+    description: 'Import a standalone TavernHelper script JSON (type: script / folder / array) into global helper scripts.',
+    inputSchema: {
+      filename: z.string(),
+      jsonText: z.string().optional(),
+      uploadId: z.string().optional(),
+      mode: z.enum(['append', 'replace']).optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ filename, jsonText, uploadId, mode }) => {
+    const resolvedJson = uploadId ? consumeUploadPayload(uploadId) : jsonText;
+    if (!resolvedJson) throw new Error('Missing helper script payload');
+    const raw = parseJsonText(resolvedJson);
+    const fallbackName = filename.replace(/\.json$/i, '');
+    const imported = parseHelperScriptImportJson(raw, fallbackName, { preserveMissingId: true });
+    const existing = mode === 'replace' ? [] : storage.getGlobalHelperScripts();
+    const merged = [...existing];
+    const preExistingCount = existing.length;
+    const replacedIndices = new Set<number>();
+    const addedIndices = new Set<number>();
+    const updatedPreExisting = new Set<number>();
+    const batchTs = Date.now();
+    let batchSeq = 0;
+    for (const script of imported) {
+      const seq = batchSeq++;
+      const hasExplicitId = Boolean(script.id);
+      // When the imported script carries an explicit id, deduplicate strictly by id (never overwrite a differently-ID'd script by name).
+      // Only scripts without an explicit id fall back to matching pre-existing entries by name.
+      let idx = hasExplicitId ? merged.findIndex((cur) => cur.id && cur.id === script.id) : -1;
+      if (!hasExplicitId && script.name) {
+        idx = merged.findIndex(
+          (cur, i) => i < preExistingCount && !replacedIndices.has(i) && cur.name === script.name,
+        );
+      }
+      const resolvedScript: TavernHelperScript = hasExplicitId
+        ? script
+        : {
+            ...script,
+            id: (idx >= 0 && merged[idx].id) ? merged[idx].id : `global-script-${batchTs}-${seq}`,
+          };
+      if (idx >= 0) {
+        merged[idx] = resolvedScript;
+        replacedIndices.add(idx);
+        if (idx < preExistingCount) updatedPreExisting.add(idx);
+      } else {
+        const newIdx = merged.length;
+        merged.push(resolvedScript);
+        addedIndices.add(newIdx);
+      }
+    }
+    const origins = new Set<string>();
+    for (const idx of [...addedIndices, ...updatedPreExisting]) {
+      const sc = merged[idx];
+      if (sc) {
+        for (const o of getCachedHelperOrigins(sc)) origins.add(o);
+      }
+    }
+    const effectiveCount = addedIndices.size + updatedPreExisting.size;
+    storage.saveGlobalHelperScripts(merged);
+    return {
+      content: [{ type: 'text', text: `Imported ${effectiveCount} global helper script(s)` }],
+      structuredContent: {
+        ...importBootstrapPayload({ resourceOrigins: Array.from(origins) }),
+        importedCount: effectiveCount,
+        addedCount: addedIndices.size,
+        updatedCount: updatedPreExisting.size,
+      },
+    };
+  },
+);
+
+function resolveGlobalHelperScriptIndex(
+  scripts: TavernHelperScript[],
+  id: string | undefined,
+  index: number | undefined,
+): number {
+  if (id !== undefined) {
+    const directIdx = scripts.findIndex((s) => s.id === id);
+    if (directIdx >= 0) return directIdx;
+    const config = storage.getConfig();
+    const activePreset = config.activePresetId ? storage.getPreset(config.activePresetId) : null;
+    const activeCard = config.activeCardId ? storage.getCard(config.activeCardId) : null;
+    const globalWithIds = withHelperScriptIds([
+      ...scripts,
+      ...(activePreset?.tavernHelperScripts ?? []),
+      ...(activeCard?.tavernHelperScripts ?? []),
+    ]).slice(0, scripts.length);
+    if (index !== undefined && index >= 0 && index < scripts.length) {
+      if (globalWithIds[index]?.id === id || (!scripts[index].id && /^script-\d+(?:#\d+)?$/.test(id))) {
+        return index;
+      }
+    }
+    const synthIdx = globalWithIds.findIndex((s) => s.id === id);
+    if (synthIdx >= 0) return synthIdx;
+    throw new Error(`Global helper script not found: ${id}`);
+  }
+  if (index !== undefined) {
+    if (index < 0 || index >= scripts.length) {
+      throw new Error(`Global helper script index out of range: ${index}`);
+    }
+    return index;
+  }
+  throw new Error('Missing global helper script id or index');
+}
+
+registerAppAction(
+  'story_app_toggle_global_helper',
+  {
+    title: 'Toggle Global Helper Script',
+    description: 'Enable or disable a global TavernHelper script.',
+    inputSchema: {
+      index: z.number().int().nonnegative().optional(),
+      id: z.string().optional(),
+      enabled: z.boolean(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ index, id, enabled }) => {
+    const scripts = storage.getGlobalHelperScripts();
+    const targetIdx = resolveGlobalHelperScriptIndex(scripts, id, index);
+    const next = scripts.map((s, i) => (i === targetIdx ? { ...s, enabled } : s));
+    storage.saveGlobalHelperScripts(next);
+    syncAppResourceMetadata();
+    return {
+      content: [{ type: 'text', text: 'global helper script toggled' }],
+      structuredContent: buildBootstrapPayload(),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_delete_global_helper',
+  {
+    title: 'Delete Global Helper Script',
+    description: 'Delete a global TavernHelper script by id or index.',
+    inputSchema: {
+      index: z.number().int().nonnegative().optional(),
+      id: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ index, id }) => {
+    const scripts = storage.getGlobalHelperScripts();
+    const targetIdx = resolveGlobalHelperScriptIndex(scripts, id, index);
+    const next = scripts.filter((_, i) => i !== targetIdx);
+    storage.saveGlobalHelperScripts(next);
+    syncAppResourceMetadata();
+    return {
+      content: [{ type: 'text', text: 'global helper script deleted' }],
+      structuredContent: buildBootstrapPayload(),
+    };
+  },
+);
+
+function findPresetByNameOrInUse(name: string): Preset | null {
+  if (typeof name !== 'string') return null;
+  const trimmed = name.trim();
+  if (trimmed.length === 0) return null;
+  const config = storage.getConfig();
+  if (trimmed === 'in_use') {
+    return config.activePresetId ? storage.getPreset(config.activePresetId) : null;
+  }
+  const presets = storage.listPresets();
+  return presets.find((p) => p.name === trimmed) ?? presets.find((p) => p.id === trimmed) ?? null;
+}
+
+registerAppAction(
+  'story_app_get_preset_full',
+  {
+    title: 'Get Full Preset in TavernHelper Format',
+    description: 'Fetch full preset prompts, settings, and regexes in TavernHelper Preset format.',
+    inputSchema: {
+      name: z.string(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ name }) => {
+    const trimmed = name.trim();
+    const preset = findPresetByNameOrInUse(trimmed);
+    if (!preset) {
+      return {
+        content: [{ type: 'text', text: 'not found' }],
+        structuredContent: { found: false, name: trimmed, preset: null },
+      };
+    }
+    return {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: {
+        found: true,
+        presetId: preset.id,
+        name: preset.name,
+        preset: toTavernPreset(preset, { includeHelperScriptContents: true }),
+      },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_replace_preset',
+  {
+    title: 'Replace Preset from TavernHelper Script',
+    description: 'Persist updates to a preset made by TavernHelper preset APIs (replacePreset / updatePresetWith / savePreset).',
+    inputSchema: {
+      name: z.string(),
+      preset: z.record(z.string(), z.unknown()).optional(),
+      jsonText: z.string().optional(),
+      uploadId: z.string().optional(),
+      createIfMissing: z.boolean().optional(),
+      receiptOnly: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ name, preset: rawPresetInput, jsonText, uploadId, createIfMissing, receiptOnly }) => {
+    const rawPayload = uploadId
+      ? parseJsonText(consumeUploadPayload(uploadId))
+      : jsonText !== undefined
+        ? parseJsonText(jsonText)
+        : rawPresetInput;
+    if (!rawPayload || typeof rawPayload !== 'object' || Array.isArray(rawPayload)) {
+      throw new Error('Missing or invalid preset payload (expected JSON object)');
+    }
+    const rawPreset = rawPayload as Record<string, unknown>;
+    const trimmed = typeof name === 'string' ? name.trim() : '';
+    if (!trimmed) {
+      throw new Error('Preset name cannot be empty');
+    }
+    const existing = findPresetByNameOrInUse(trimmed);
+    if (!existing) {
+      if (trimmed === 'in_use') {
+        throw new Error('No active preset is currently in use');
+      }
+      if (!createIfMissing) {
+        throw new Error(`Preset not found: ${trimmed}`);
+      }
+    }
+    const cfg = storage.getConfig();
+    const active = cfg.activePresetId ? storage.getPreset(cfg.activePresetId) : null;
+    const allPresets = storage.listPresets();
+    const collected: TavernHelperScript[] = [];
+    if (existing) {
+      if (existing.tavernHelperScripts?.length) {
+        collected.push(...existing.tavernHelperScripts);
+      }
+      for (const p of allPresets) {
+        if (p.id === existing.id || (active && p.id === active.id)) continue;
+        if (p.tavernHelperScripts?.length) {
+          collected.push(...p.tavernHelperScripts);
+        }
+      }
+      if (active && active.id !== existing.id && active.tavernHelperScripts?.length) {
+        collected.push(...active.tavernHelperScripts);
+      }
+    } else {
+      if (active?.tavernHelperScripts?.length) {
+        collected.push(...active.tavernHelperScripts);
+      }
+      for (const p of allPresets) {
+        if (active && p.id === active.id) continue;
+        if (p.tavernHelperScripts?.length) {
+          collected.push(...p.tavernHelperScripts);
+        }
+      }
+    }
+    const fallbackHelperScripts = collected.length > 0 ? collected : undefined;
+    const targetName = existing?.name ?? trimmed;
+    const parsedNext = fromTavernPreset(rawPreset, existing ?? undefined, {
+      id: existing?.id,
+      name: targetName,
+      fallbackHelperScripts,
+    });
+    const next = withRegexScripts(parsedNext, parsedNext.regexScripts);
+    const normalizeForCompare = (p: Preset) => {
+      const cloned = JSON.parse(JSON.stringify(p)) as Record<string, unknown>;
+      if (Array.isArray(cloned.resourceOrigins) && cloned.resourceOrigins.length === 0) {
+        delete cloned.resourceOrigins;
+      }
+      if (Array.isArray(cloned.tavernHelperScripts) && cloned.tavernHelperScripts.length === 0) {
+        delete cloned.tavernHelperScripts;
+      }
+      return cloned;
+    };
+    const changed = !existing || !isDeepStrictEqual(normalizeForCompare(existing), normalizeForCompare(next));
+    if (changed) {
+      storage.savePreset(next);
+      syncAppResourceMetadata();
+    }
+    const canonical = toTavernPreset(next);
+    const presetNames = storage.listPresets().map((p) => p.name);
+    if (receiptOnly) {
+      return {
+        content: [{ type: 'text', text: changed ? 'preset saved' : 'preset unchanged' }],
+        structuredContent: { ok: true, changed, presetId: next.id, name: next.name, preset: canonical, presetNames },
+      };
+    }
+    return {
+      content: [{ type: 'text', text: changed ? 'preset saved' : 'preset unchanged' }],
+      structuredContent: { ...buildBootstrapPayload(), presetNames },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_load_preset_by_name',
+  {
+    title: 'Load Preset by Name',
+    description: 'Switch the active preset by preset name (TavernHelper loadPreset).',
+    inputSchema: {
+      name: z.string(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ name }) => {
+    const trimmed = name.trim();
+    const presetNames = storage.listPresets().map((p) => p.name);
+    const preset = findPresetByNameOrInUse(trimmed);
+    if (!preset) {
+      return {
+        content: [{ type: 'text', text: 'not found' }],
+        structuredContent: { ok: false, found: false, name: trimmed, presetNames },
+      };
+    }
+    storage.saveConfig({ activePresetId: preset.id });
+    return {
+      content: [{ type: 'text', text: `loaded preset ${preset.name}` }],
+      structuredContent: { ...buildBootstrapPayload(), presetNames },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_delete_preset_by_name',
+  {
+    title: 'Delete Preset by Name',
+    description: 'Delete a preset by name (TavernHelper deletePreset).',
+    inputSchema: {
+      name: z.string(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ name }) => {
+    const currentNames = () => storage.listPresets().map((p) => p.name);
+    const trimmed = name.trim();
+    if (!trimmed || trimmed === 'in_use') {
+      return {
+        content: [{ type: 'text', text: 'cannot delete in_use' }],
+        structuredContent: { ok: false, deleted: false, presetNames: currentNames() },
+      };
+    }
+    const preset = findPresetByNameOrInUse(trimmed);
+    if (!preset) {
+      return {
+        content: [{ type: 'text', text: 'not found' }],
+        structuredContent: { ok: false, deleted: false, presetNames: currentNames() },
+      };
+    }
+    const deleted = storage.deletePreset(preset.id);
+    const config = storage.getConfig();
+    if (deleted && config.activePresetId === preset.id) {
+      storage.saveConfig({ activePresetId: null });
+    }
+    if (deleted) {
+      syncAppResourceMetadata();
+    }
+    return {
+      content: [{ type: 'text', text: deleted ? 'deleted' : 'not deleted' }],
+      structuredContent: { ok: deleted, deleted, presetId: preset.id, presetNames: currentNames() },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_rename_preset',
+  {
+    title: 'Rename Preset',
+    description: 'Rename a preset by name (TavernHelper renamePreset).',
+    inputSchema: {
+      name: z.string(),
+      newName: z.string(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ name, newName }) => {
+    const currentNames = () => storage.listPresets().map((p) => p.name);
+    const trimmed = name.trim();
+    const trimmedNew = newName.trim();
+    if (!trimmed || trimmed === 'in_use' || !trimmedNew || trimmedNew === 'in_use') {
+      return {
+        content: [{ type: 'text', text: 'invalid preset rename' }],
+        structuredContent: { ok: false, presetNames: currentNames() },
+      };
+    }
+    const preset = findPresetByNameOrInUse(trimmed);
+    if (!preset) {
+      return {
+        content: [{ type: 'text', text: 'not found' }],
+        structuredContent: { ok: false, presetNames: currentNames() },
+      };
+    }
+    const conflict = storage.listPresets().find((p) => p.id !== preset.id && p.name === trimmedNew);
+    if (conflict) {
+      return {
+        content: [{ type: 'text', text: `preset already exists: ${trimmedNew}` }],
+        structuredContent: { ok: false, presetNames: currentNames() },
+      };
+    }
+    storage.savePreset({ ...preset, name: trimmedNew });
+    return {
+      content: [{ type: 'text', text: 'renamed' }],
+      structuredContent: { ok: true, presetId: preset.id, name: trimmedNew, presetNames: currentNames() },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_get_regexes',
+  {
+    title: 'Get Tavern Regexes by Scope',
+    description: 'Fetch global, preset, or character regex scripts in TavernHelper TavernRegex format.',
+    inputSchema: {
+      scope: z.enum(['global', 'preset', 'character']),
+      targetName: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ scope, targetName }) => {
+    if (scope === 'global') {
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: { found: true, scope, regexes: storage.getGlobalRegexScripts().map((r, i) => toTavernRegex(r, i)) },
+      };
+    }
+    if (scope === 'preset') {
+      const preset = findPresetByNameOrInUse(targetName ?? 'in_use');
+      if (!preset) {
+        return { content: [{ type: 'text', text: 'not found' }], structuredContent: { found: false, scope, regexes: [] } };
+      }
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: { found: true, scope, name: preset.name, regexes: (preset.regexScripts ?? []).map((r, i) => toTavernRegex(r, i)) },
+      };
+    }
+    const config = storage.getConfig();
+    const card =
+      !targetName || targetName === 'current'
+        ? (config.activeCardId ? storage.getCard(config.activeCardId) : null)
+        : storage.listCards().find((c) => c.name === targetName || c.avatar === targetName || `${c.name}.png` === targetName) ?? null;
+    if (!card) {
+      return { content: [{ type: 'text', text: 'not found' }], structuredContent: { found: false, scope, regexes: [] } };
+    }
+    return {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: { found: true, scope, name: card.name, regexes: (card.regexScripts ?? []).map((r, i) => toTavernRegex(r, i)) },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_replace_regexes',
+  {
+    title: 'Replace Tavern Regexes from Helper Script',
+    description: 'Persist updates to global, preset, or character regex scripts from TavernHelper replaceTavernRegexes.',
+    inputSchema: {
+      scope: z.enum(['global', 'preset', 'character']),
+      targetName: z.string().optional(),
+      regexes: z.array(z.record(z.string(), z.unknown())).optional(),
+      jsonText: z.string().optional(),
+      uploadId: z.string().optional(),
+      receiptOnly: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ scope, targetName, regexes, jsonText, uploadId, receiptOnly }) => {
+    const rawList = uploadId
+      ? parseJsonText(consumeUploadPayload(uploadId))
+      : jsonText !== undefined
+        ? parseJsonText(jsonText)
+        : regexes;
+    if (!Array.isArray(rawList)) {
+      throw new Error('Missing or invalid regexes payload (expected JSON array)');
+    }
+    const norm = <T,>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
+    const convertWithFallback = (existing: RegexScript[]) => convertTavernRegexList(rawList, existing);
+
+    let changed = false;
+    let normalizedOut: ReturnType<typeof toTavernRegex>[] = [];
+    if (scope === 'global') {
+      const existing = storage.getGlobalRegexScripts();
+      const next = convertWithFallback(existing);
+      changed = !isDeepStrictEqual(norm(existing), norm(next));
+      if (changed) {
+        storage.saveGlobalRegexScripts(next);
+        syncAppResourceMetadata();
+      }
+      normalizedOut = next.map((r, i) => toTavernRegex(r, i));
+    } else if (scope === 'preset') {
+      const preset = findPresetByNameOrInUse(targetName ?? 'in_use');
+      if (!preset) throw new Error(`Preset not found: ${targetName ?? 'in_use'}`);
+      const existing = preset.regexScripts ?? [];
+      const next = convertWithFallback(existing);
+      changed = !isDeepStrictEqual(norm(existing), norm(next));
+      if (changed) {
+        storage.savePreset(withRegexScripts(preset, next));
+        syncAppResourceMetadata();
+      }
+      normalizedOut = next.map((r, i) => toTavernRegex(r, i));
+    } else {
+      const config = storage.getConfig();
+      const card =
+        !targetName || targetName === 'current'
+          ? (config.activeCardId ? storage.getCard(config.activeCardId) : null)
+          : storage.listCards().find((c) => c.name === targetName || c.avatar === targetName || `${c.name}.png` === targetName) ?? null;
+      if (!card) throw new Error(`Character not found: ${targetName ?? 'current'}`);
+      const existing = card.regexScripts ?? [];
+      const next = convertWithFallback(existing);
+      changed = !isDeepStrictEqual(norm(existing), norm(next));
+      if (changed) {
+        storage.saveCard(withRegexScripts(card, next));
+        syncAppResourceMetadata();
+      }
+      normalizedOut = next.map((r, i) => toTavernRegex(r, i));
+    }
+
+    if (receiptOnly) {
+      return {
+        content: [{ type: 'text', text: changed ? 'regexes saved' : 'regexes unchanged' }],
+        structuredContent: { ok: true, changed, scope, count: normalizedOut.length, regexes: normalizedOut },
+      };
+    }
+    return {
+      content: [{ type: 'text', text: changed ? 'regexes saved' : 'regexes unchanged' }],
       structuredContent: buildBootstrapPayload(),
     };
   },
@@ -2113,7 +2776,7 @@ registerAppAction(
     description: 'Enable or disable a regex script inside a character card.',
     inputSchema: {
       cardId: z.string(),
-      index: z.number(),
+      index: z.number().int().nonnegative(),
       disabled: z.boolean(),
     },
     _meta: APP_ONLY_META,
@@ -2121,11 +2784,11 @@ registerAppAction(
   async ({ cardId, index, disabled }) => {
     const card = storage.getCard(cardId);
     if (!card) throw new Error(`Card not found: ${cardId}`);
-    const target = card.regexScripts?.[index];
-    if (target) {
-      target.disabled = disabled;
-      storage.saveCard(card);
+    if (!card.regexScripts || index < 0 || index >= card.regexScripts.length) {
+      throw new Error(`Card regex index out of range: ${index}`);
     }
+    const nextRegexes = card.regexScripts.map((r, i) => (i === index ? { ...r, disabled } : r));
+    storage.saveCard({ ...card, regexScripts: nextRegexes });
     return {
       content: [{ type: 'text', text: 'card regex toggled' }],
       structuredContent: buildBootstrapPayload(),
@@ -2140,7 +2803,7 @@ registerAppAction(
     description: 'Enable or disable a helper script inside a character card.',
     inputSchema: {
       cardId: z.string(),
-      index: z.number(),
+      index: z.number().int().nonnegative(),
       enabled: z.boolean(),
     },
     _meta: APP_ONLY_META,
@@ -2148,11 +2811,11 @@ registerAppAction(
   async ({ cardId, index, enabled }) => {
     const card = storage.getCard(cardId);
     if (!card) throw new Error(`Card not found: ${cardId}`);
-    const target = card.tavernHelperScripts?.[index];
-    if (target) {
-      target.enabled = enabled;
-      storage.saveCard(card);
+    if (!card.tavernHelperScripts || index < 0 || index >= card.tavernHelperScripts.length) {
+      throw new Error(`Card helper script index out of range: ${index}`);
     }
+    const nextHelpers = card.tavernHelperScripts.map((s, i) => (i === index ? { ...s, enabled } : s));
+    storage.saveCard({ ...card, tavernHelperScripts: nextHelpers });
     return {
       content: [{ type: 'text', text: 'card helper script toggled' }],
       structuredContent: buildBootstrapPayload(),
@@ -2168,6 +2831,7 @@ registerAppAction(
     inputSchema: {
       enabled: z.boolean().optional(),
       allowExternalApiProxy: z.boolean().optional(),
+      allowHostDomHelperMount: z.boolean().optional(),
       userName: z.string().optional(),
       userPersona: z.string().optional(),
       activeCardId: z.string().nullable().optional(),
@@ -2361,7 +3025,11 @@ registerAppAction(
     if (!card) {
       throw new Error(`Card not found: ${targetCardId}`);
     }
-    const rawText = uploadId ? consumeUploadPayload(uploadId) : jsonText;
+    const rawText = uploadId
+      ? consumeUploadPayload(uploadId)
+      : jsonText !== undefined
+        ? assertJsonTextByteLimit(jsonText)
+        : undefined;
     if (!rawText) {
       throw new Error('Missing chat history payload (expected jsonText or uploadId).');
     }
