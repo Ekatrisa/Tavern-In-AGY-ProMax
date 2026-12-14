@@ -42,7 +42,7 @@ export interface ImInboundCallbacks {
 
 const DISCORD_INTENTS_FULL = (1 << 0) | (1 << 9) | (1 << 12) | (1 << 15); // 37377 (GUILDS + GUILD_MESSAGES + DIRECT_MESSAGES + MESSAGE_CONTENT)
 const DISCORD_INTENTS_NO_PRIVILEGED = (1 << 0) | (1 << 9) | (1 << 12); // 4609 (fallback for DMs without privileged intent)
-const DISCORD_USER_AGENT = 'TavernInAGY (https://github.com/FACK-ANTHROPEEC/Tavern-In-AGY, 0.8.8)';
+const DISCORD_USER_AGENT = 'TavernInAGY (https://github.com/FACK-ANTHROPEEC/Tavern-In-AGY, 0.8.9)';
 
 const feishuTokenCache = new Map<string, { token: string; expiresAt: number }>();
 

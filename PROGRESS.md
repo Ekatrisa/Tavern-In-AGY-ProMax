@@ -2,8 +2,13 @@
 
 ## 1. 当前状态与里程碑
 - **项目基底**：`TavernInAGY` — 基于 Antigravity 原生插件体系（MCP Apps + Local MCP Server + Lifecycle Hooks + Skill + Custom Agents `story-director`/`story-writer`）打造的本地互动小说与角色扮演创作引擎（Apache-2.0，零反代、零凭据抽取）。
-- **当前阶段**：**v0.8.8 (main/dev) · PR #12/#13/#14/#17 合入（MVU 去循环 + Windows realpath 入口守卫 + TavernHelper Core 无损兼容 + 可选零公网 IM 双向桥接）**。全量 **31 套件 / 276 用例全绿**。
+- **当前阶段**：**v0.8.9 (main/dev) · PR #15 合入（TavernHelper 预设/正则/全局助手 MCP 动作 + 分片上传保护）、全局助手面板接线、玩家人设（User Personas）管理页、侧栏只读缓存优化、RP 回合写入与多周目状态隔离**。全量 **35 套件 / 304 用例全绿**。
 - **最近完成**：
+  - **v0.8.9 发布（PR #15 + 玩家人设 + 性能优化 + 回合/周目隔离）**：
+    - 合并社区 PR #15（`tavern-helper-mcp-compat`）：补齐 TavernHelper 预设/正则/全局助手脚本 MCP App 动作、分片上传配额保护与集成测试，并用 `GlobalHelperManager.tsx` 接入侧边栏面板（默认导入关闭 + 失败上传释放）；
+    - 新增玩家人设管理（`user-personas.ts` / `UserPersonas.tsx`）：独立侧边栏 Tab 管理/切换 `{{user}}`/`{{persona}}`，并冻结在途与导入楼层的说话人名；
+    - 性能优化（`helper-script-cache.ts` / `story-log.ts` / `mcp-server.ts`）：按哈希跳过未变更助手脚本重传、只读故事增量检查避免重复扫描大存档；
+    - 回合与周目隔离（`story-turn-handoff.ts` / `hook-pre-invocation.ts` / `hook-session-start.ts` / `App.tsx`）：引入每轮唯一 `turnId` 交接令牌拒绝过期/重复/无标记写入，切档/回滚完整恢复隔离的 RP 状态并在生成期间锁定切换控件。
   - **社区 PR #17 合入与空闲零写盘打磨（`main`/`dev`）**：
     - 合并零公网域名双向 IM 桥接（Telegram / 飞书 / Discord / Matrix，`plugin/sidecars/im-bridge/sidecar.json`、`im-bridge-sidecar.ts`、`im-channels.ts`、`im-commands.ts`、`im-dispatcher.ts`、`ImBridgeSettings.tsx`、`im-formatter.ts`、`discord-formatter.ts`），凭据隔离存于 `im-secrets.json`，新增 3 个内部 `story_app_call` action（顶层工具仍严守 7 个）；
     - 打磨 `im-bridge-sidecar.ts` 与 `im-dispatcher.ts`：`imBridge.enabled === false`（默认）时严格零写盘（不生成/写入 `im-runtime.json`、不触发 `stop()` 空闲落盘），开启后自动恢复 5s 心跳与 18s Sidecar/Relay 仲裁，新增回归单测锁死；
@@ -69,7 +74,7 @@
     - **其余**：`macro-engine.ts` `{{date}}`/`{{isodate}}` 改本地日历日（原 UTC 跨日差一天）；`mvu-engine.ts` JSON Patch 数组 `add` 拒绝负索引；`text-ranges.ts` `mergeSpans` 先过滤再短路并给 `blankSpans` 加长度防御；`story-log.ts` `listSlots` 只列真实存在的存档、`mcp-server.ts` 拒绝未知 slotId 且 bootstrap 的 `activeChatSlot` 加存在性回退；
     - 新增 `tests/regression-v083.test.ts`（16 用例，全部锁上述行为）。
   - **v0.8.0–v0.8.3 历史里程碑**：1x `self` 子智能体默认路由（保留 Legacy `story-writer`）、ST 官方精确队尾排序复刻、YAML `[initvar]` + 65 图床白名单、ST V2/V3 世界书递归防护、导演无回显防重路由、`/rp` 单窗口零污染隔离与记忆插件基础版。
-- **验证状态**：`npm run typecheck` & UI 严格 `tsc` 通过；`npm test` **31 套件 / 276 用例全绿（0 skipped）**；`npm run build`（`dist/ui/index.html` 1,558.86 kB / gzip 425.81 kB）& `npm run install:plugin` 通过。
+- **验证状态**：`npm run typecheck` & UI 严格 `tsc` 通过；`npm test` **35 套件 / 304 用例全绿（0 skipped）**；`npm run build`（`dist/ui/index.html` 1,573.29 kB / gzip 430.48 kB）& `npm run install:plugin` 通过。
 
 ## 2. 架构约束与关键契约
 - **目录与分层红线**：
