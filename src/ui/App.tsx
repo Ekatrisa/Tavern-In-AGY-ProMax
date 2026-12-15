@@ -888,10 +888,10 @@ export function AppView() {
         useDirector
           ? data?.config.directorSubagentType === 'story-writer-enhanced'
             ? '已交由导演派发全新加强版子智能体落笔（写完自动销毁并同步）...'
-            : '已交由导演派发全新 story-writer 子智能体落笔（写完自动销毁并同步）...'
-          : useStateless
-            ? '已按无状态单轮模式拉起全新上下文，等待角色落笔（完成后自动同步）...'
-            : '已发送，等待角色落笔回应（完成后将自动同步）...',
+            : data?.config.directorSubagentType === 'self'
+              ? '已交由导演派发内置 self 子智能体落笔（写完自动销毁并同步）...'
+              : '已交由导演派发全新 story-writer 子智能体落笔（写完自动销毁并同步）...'
+          : '已发送，等待角色落笔回应（完成后将自动同步）...',
       );
       let outboundText = text;
       if (submissionId) {
@@ -1243,13 +1243,13 @@ export function AppView() {
           content: [{ type: 'text', text: '请从当前分支点无缝续写下一轮剧情。' }],
           _meta: { 'com.google.antigravity/message': { target: 'new' } },
         } as Parameters<App['sendMessage']>[0]);
-        setStatusMsg('已拉起全新分支会话，SessionStart 将自动接力修剪后的楼层！');
+        setStatusMsg('已拉起全新分支会话，新窗口将自动接力修剪后的楼层！');
         return;
       } catch {
         // Fallback to manual new chat
       }
     }
-    setStatusMsg('分支状态已就绪！请新建对话，SessionStart 将自动接力修剪后的楼层。');
+    setStatusMsg('分支状态已就绪！请新建对话，系统将自动接力修剪后的楼层。');
   }
 
   const activeCard = useMemo(() => {
@@ -2799,17 +2799,10 @@ export function AppView() {
                 className="composer-input"
                 placeholder={
                   canMessage
-                    ? data.config.directorMode
-                      ? data.config.directorSubagentType === 'self'
-                        ? '导演模式（内置 self）：每轮自动派发干净子体落笔…（Enter 发送）'
-                        : data.config.directorSubagentType === 'story-writer-enhanced'
-                          ? '导演模式（加强版子智能体）：每轮自动派发加强版子体落笔…（Enter 发送）'
-                          : '导演模式（story-writer）：每轮自动派发纯净子体落笔…（Enter 发送）'
-                      : data.config.statelessPerTurn
-                        ? '无状态单轮模式：每句自动新开干净上下文全量重拼…（Enter 发送）'
-                        : '在此直接输入你的行动或对话…（Enter 发送，Shift+Enter 换行）'
-                    : readOnly ? '只读预览中，重开面板并点「载入酒馆」即可编辑'
-                    : '请从已有对话打开酒馆侧栏以发送消息'
+                    ? '请在本框内直接输入发送'
+                    : readOnly
+                      ? '只读预览中，重开面板并点「载入酒馆」即可编辑'
+                      : '请从已有对话打开酒馆侧栏以发送消息'
                 }
                 value={composerText}
                 disabled={!canMessage}
@@ -2936,9 +2929,9 @@ export function AppView() {
                 </label>
               </div>
               <div className="muted">
-                💡 新建对话时在输入框下方的 Agent 选择器中切换至{' '}
+                💡 在对话中发送 <code>/rp</code> 即可绑定单窗口导演模式（也可选择{' '}
                 <strong>story-director</strong>
-                ，在此一键切卡即刻生效。
+                ），在此一键切卡即刻生效。
               </div>
               {data.cards.length === 0 && (
                 <div className="muted">暂未导入角色卡，点击右上角导入标准 PNG/JSON 角色卡。</div>

@@ -272,8 +272,8 @@ export function PeriodicAnalyzerSettings({
             </select>
           </div>
           <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>
-            在单窗口导演模式下，楼层落笔后若命中到期任务，导演会自动派发一次性 <code>story-analyzer</code>{' '}
-            子智能体更新当前周目动态档案并立即销毁，主窗零污染。
+            在单窗口导演模式下，楼层落笔后若命中到期任务，导演会自动派发一次性分析子智能体（默认{' '}
+            <code>story-analyzer</code>，选用加强版时自动联动加强版分析子体）更新当前周目动态档案并立即销毁，主窗零污染。
           </div>
         </div>
       ) : (
