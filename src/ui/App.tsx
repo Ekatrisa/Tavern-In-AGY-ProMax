@@ -212,7 +212,8 @@ interface TavernConfig {
   enablePostHistoryInjection: boolean;
   statelessPerTurn?: boolean;
   directorMode?: boolean;
-  directorSubagentType?: 'self' | 'story-writer';
+  directorSubagentType?: 'self' | 'story-writer' | 'story-writer-enhanced';
+  enhancedSubagentAcknowledged?: boolean;
   uiScale?: number;
   proseFontSize?: number;
   proseLineHeight?: number;
@@ -341,6 +342,14 @@ export function AppView() {
   useEffect(() => {
     if (helperNotice && noticeDialog.current && !noticeDialog.current.open) noticeDialog.current.showModal();
   }, [helperNotice]);
+  const [enhancedConfirmOpen, setEnhancedConfirmOpen] = useState(false);
+  const [enhancedConfirmBusy, setEnhancedConfirmBusy] = useState(false);
+  const enhancedConfirmDialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    if (enhancedConfirmOpen && enhancedConfirmDialog.current && !enhancedConfirmDialog.current.open) {
+      enhancedConfirmDialog.current.showModal();
+    }
+  }, [enhancedConfirmOpen]);
   const [presetSearch, setPresetSearch] = useState('');
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
   const readOnly = false;
@@ -877,7 +886,9 @@ export function AppView() {
       }
       setStatusMsg(
         useDirector
-          ? '已交由导演派发全新 story-writer 子智能体落笔（写完自动销毁并同步）...'
+          ? data?.config.directorSubagentType === 'story-writer-enhanced'
+            ? '已交由导演派发全新加强版子智能体落笔（写完自动销毁并同步）...'
+            : '已交由导演派发全新 story-writer 子智能体落笔（写完自动销毁并同步）...'
           : useStateless
             ? '已按无状态单轮模式拉起全新上下文，等待角色落笔（完成后自动同步）...'
             : '已发送，等待角色落笔回应（完成后将自动同步）...',
@@ -2219,6 +2230,57 @@ export function AppView() {
           <button className="btn" onClick={() => noticeDialog.current?.close()}>关闭</button>
         </dialog>
       )}
+      {enhancedConfirmOpen && (
+        <dialog
+          ref={enhancedConfirmDialog}
+          aria-label="加强版子智能体风险提示"
+          className="card-box helper-notice"
+          onClose={() => {
+            if (!enhancedConfirmBusy) setEnhancedConfirmOpen(false);
+          }}
+        >
+          <strong style={{ display: 'block', marginBottom: 8 }}>风险提示</strong>
+          <p style={{ margin: '0 0 14px', lineHeight: 1.6 }}>
+            与默认的纯净子智能体不同，本套子智能体内置了较为强力的破甲词，效果较好，请注意使用风险
+          </p>
+          <div className="row" style={{ justifyContent: 'flex-end', gap: 8 }}>
+            <button
+              className="btn"
+              disabled={enhancedConfirmBusy}
+              onClick={() => {
+                enhancedConfirmDialog.current?.close();
+                setEnhancedConfirmOpen(false);
+              }}
+            >
+              取消
+            </button>
+            <button
+              className="btn btn-primary"
+              disabled={enhancedConfirmBusy}
+              onClick={async () => {
+                setEnhancedConfirmBusy(true);
+                try {
+                  const ok = await callTool('story_app_update_config', {
+                    directorSubagentType: 'story-writer-enhanced',
+                    enhancedSubagentAcknowledged: true,
+                  });
+                  setStatusMsg(
+                    ok
+                      ? '已切换为加强版子智能体（内置破甲词 · 同步联动写作与分析子体）'
+                      : '切换加强版子智能体失败，请查看下方错误提示',
+                  );
+                } finally {
+                  setEnhancedConfirmBusy(false);
+                  enhancedConfirmDialog.current?.close();
+                  setEnhancedConfirmOpen(false);
+                }
+              }}
+            >
+              {enhancedConfirmBusy ? '正在切换...' : '我已知晓'}
+            </button>
+          </div>
+        </dialog>
+      )}
       <MvuZodRuntimeHost
         ref={runtimeRef}
         onNotice={setHelperNotice}
@@ -2737,7 +2799,9 @@ export function AppView() {
                     ? data.config.directorMode
                       ? data.config.directorSubagentType === 'self'
                         ? '导演模式（内置 self）：每轮自动派发干净子体落笔…（Enter 发送）'
-                        : '导演模式（story-writer）：每轮自动派发纯净子体落笔…（Enter 发送）'
+                        : data.config.directorSubagentType === 'story-writer-enhanced'
+                          ? '导演模式（加强版子智能体）：每轮自动派发加强版子体落笔…（Enter 发送）'
+                          : '导演模式（story-writer）：每轮自动派发纯净子体落笔…（Enter 发送）'
                       : data.config.statelessPerTurn
                         ? '无状态单轮模式：每句自动新开干净上下文全量重拼…（Enter 发送）'
                         : '在此直接输入你的行动或对话…（Enter 发送，Shift+Enter 换行）'
@@ -4486,22 +4550,39 @@ export function AppView() {
                     </div>
                   </div>
                   <span className="mem-badge full" style={{ flexShrink: 0 }}>
-                    {data.config.directorSubagentType === 'self' ? '内置 self' : 'story-writer'}
+                    {data.config.directorSubagentType === 'self'
+                      ? '内置 self'
+                      : data.config.directorSubagentType === 'story-writer-enhanced'
+                        ? '加强版子智能体'
+                        : 'story-writer'}
                   </span>
                 </div>
                 <div className="row" style={{ marginTop: 8 }}>
                   <div>
                     <div>写作子智能体类型</div>
                     <div className="muted">
-                      默认使用插件纯净子智能体 <code>story-writer</code>（无编程助手系统提示干扰），同时保留内置 <code>self</code> 供按需随时切换。
+                      默认使用插件纯净子智能体 <code>story-writer</code>（无破甲词、无编程助手系统提示干扰）；可选切换为加强版子智能体（同步联动写作与后台分析子体）或内置 <code>self</code>。
                     </div>
                   </div>
                   <select
                     className="input"
-                    style={{ width: 'auto', minWidth: 180, flexShrink: 0 }}
+                    style={{ width: 'auto', minWidth: 210, flexShrink: 0 }}
                     value={data.config.directorSubagentType ?? 'story-writer'}
                     onChange={async (e) => {
-                      const nextType = e.target.value === 'self' ? 'self' : 'story-writer';
+                      const raw = e.target.value;
+                      const nextType: 'self' | 'story-writer' | 'story-writer-enhanced' =
+                        raw === 'self'
+                          ? 'self'
+                          : raw === 'story-writer-enhanced'
+                            ? 'story-writer-enhanced'
+                            : 'story-writer';
+                      if (
+                        nextType === 'story-writer-enhanced' &&
+                        !data.config.enhancedSubagentAcknowledged
+                      ) {
+                        setEnhancedConfirmOpen(true);
+                        return;
+                      }
                       const ok = await callTool('story_app_update_config', {
                         directorSubagentType: nextType,
                       });
@@ -4509,12 +4590,15 @@ export function AppView() {
                         ok
                           ? nextType === 'self'
                             ? '已切换为内置 self 子智能体'
-                            : '已切换为插件 story-writer 纯净子智能体（默认）'
+                            : nextType === 'story-writer-enhanced'
+                              ? '已切换为加强版子智能体（内置破甲词 · 同步联动写作与分析子体）'
+                              : '已切换为插件 story-writer 纯净子智能体（默认）'
                           : '切换写作子智能体类型失败，请查看下方错误提示',
                       );
                     }}
                   >
                     <option value="story-writer">插件 story-writer（默认 · 纯净隔离）</option>
+                    <option value="story-writer-enhanced">插件 加强版子智能体（内置破甲词）</option>
                     <option value="self">内置 self（可选备选）</option>
                   </select>
                 </div>

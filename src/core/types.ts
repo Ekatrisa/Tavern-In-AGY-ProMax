@@ -641,8 +641,10 @@ export interface TavernConfig {
   statelessPerTurn?: boolean;
   /** When true, main window PreInvocation skips heavy injection and relays user input to a disposable writer subagent */
   directorMode?: boolean;
-  /** Which subagent type Director Mode dispatches per turn: plugin `story-writer` (default) or built-in `self` */
-  directorSubagentType?: 'self' | 'story-writer';
+  /** Which subagent type Director Mode dispatches per turn: pure `story-writer` (default), enhanced `story-writer-enhanced`, or built-in `self` */
+  directorSubagentType?: DirectorSubagentType;
+  /** Whether the user has acknowledged the one-time risk notice for the enhanced subagent suite */
+  enhancedSubagentAcknowledged?: boolean;
   /** UI visual scale percentage (80 - 130, default 100) */
   uiScale?: number;
   /** Narrative prose font size in px (12 - 22, default 14) */
@@ -954,6 +956,23 @@ export function createDefaultState(): LiveCharacterState {
   };
 }
 
+export type DirectorSubagentType = 'story-writer' | 'story-writer-enhanced' | 'self';
+
+export function resolveDirectorSubagentTypes(
+  type?: DirectorSubagentType | string,
+): {
+  writerType: DirectorSubagentType;
+  analyzerType: 'story-analyzer' | 'story-analyzer-enhanced';
+} {
+  if (type === 'self') {
+    return { writerType: 'self', analyzerType: 'story-analyzer' };
+  }
+  if (type === 'story-writer-enhanced') {
+    return { writerType: 'story-writer-enhanced', analyzerType: 'story-analyzer-enhanced' };
+  }
+  return { writerType: 'story-writer', analyzerType: 'story-analyzer' };
+}
+
 export function createDefaultConfig(): TavernConfig {
   return {
     enabled: true,
@@ -971,6 +990,7 @@ export function createDefaultConfig(): TavernConfig {
     statelessPerTurn: false,
     directorMode: true,
     directorSubagentType: 'story-writer',
+    enhancedSubagentAcknowledged: false,
     uiScale: 100,
     proseFontSize: 14,
     proseLineHeight: 1.7,

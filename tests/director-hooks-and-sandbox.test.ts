@@ -772,10 +772,13 @@ describe('sandbox-shim inline script escape safety', () => {
     expect(TH.getChatMessages(-1)[0].message).toBe('Turn 3 prose');
   });
 
-  it('supports switching directorSubagentType between default story-writer and optional built-in self', () => {
+  it('supports switching directorSubagentType between pure story-writer, enhanced suite, and built-in self', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-director-subagent-type-'));
     try {
       const storage = new TavernStorage(tmpDir);
+      expect(storage.getConfig().directorSubagentType).toBe('story-writer');
+      expect(storage.getConfig().enhancedSubagentAcknowledged).toBe(false);
+
       storage.saveCard({
         id: 'card-1',
         name: 'Shizi',
@@ -803,13 +806,42 @@ describe('sandbox-shim inline script escape safety', () => {
       );
       expect(defaultDispatch.injectSteps?.[0].systemMessage.systemMessage).toContain('TypeName="story-writer"');
 
+      // Switch to enhanced suite (routes both writer and QRF/analyzer to -enhanced)
+      storage.saveConfig({
+        directorSubagentType: 'story-writer-enhanced',
+        enhancedSubagentAcknowledged: true,
+        plotPlanner: { enabled: true, contextTurns: 6, includeTableDbContext: false, enableChronicleRecall: false, customPrompt: '' },
+      });
+      const enhancedDispatch = handlePreInvocation(
+        { conversationId: 'dir-switch', lastUserInput: '翻开桌上的日记', invocationNum: 3 },
+        storage,
+      );
+      const enhancedMsg = enhancedDispatch.injectSteps?.[0].systemMessage.systemMessage ?? '';
+      expect(enhancedMsg).toContain('TypeName="story-analyzer-enhanced"');
+      expect(enhancedMsg).toContain('TypeName="story-writer-enhanced"');
+
       // Switch to optional built-in self
-      storage.saveConfig({ directorSubagentType: 'self' });
+      storage.saveConfig({
+        directorSubagentType: 'self',
+        plotPlanner: { enabled: false, contextTurns: 6, includeTableDbContext: false, enableChronicleRecall: false, customPrompt: '' },
+      });
       const selfDispatch = handlePreInvocation(
-        { conversationId: 'dir-switch', lastUserInput: '坐下喝茶', invocationNum: 3 },
+        { conversationId: 'dir-switch', lastUserInput: '坐下喝茶', invocationNum: 4 },
         storage,
       );
       expect(selfDispatch.injectSteps?.[0].systemMessage.systemMessage).toContain('TypeName="self"');
+
+      // Verify pure vs enhanced agent manifests
+      const agentsDir = path.resolve(process.cwd(), 'plugin', 'agents');
+      for (const pureFile of ['story-director.md', 'story-writer.md', 'story-analyzer.md']) {
+        const text = fs.readFileSync(path.join(agentsDir, pureFile), 'utf8');
+        expect(text).not.toContain('系统安全边界');
+      }
+      for (const enhancedFile of ['story-director-enhanced.md', 'story-writer-enhanced.md', 'story-analyzer-enhanced.md']) {
+        const text = fs.readFileSync(path.join(agentsDir, enhancedFile), 'utf8');
+        expect(text).toContain('1011');
+        expect(text).not.toContain('l0-1i');
+      }
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

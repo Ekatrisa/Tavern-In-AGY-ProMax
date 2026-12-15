@@ -939,9 +939,15 @@ server.registerTool(
       storyKey,
       turns: storyLog.readTurns(storyKey),
     });
+    const analyzerSubagentType =
+      config.directorSubagentType === 'story-writer-enhanced'
+        ? 'story-analyzer-enhanced'
+        : 'story-analyzer';
+    const analyzerTypeSuffix =
+      analyzerSubagentType === 'story-analyzer-enhanced' ? ` type=${analyzerSubagentType}` : '';
     const analyzerNotice =
       analyzerEval.mode === 'subagent' && analyzerEval.queuedCount > 0
-        ? ` [PENDING_ANALYSIS:${analyzerEval.queuedCount} model=${analyzerEval.subagentModel ?? 'flash'}]`
+        ? ` [PENDING_ANALYSIS:${analyzerEval.queuedCount} model=${analyzerEval.subagentModel ?? 'flash'}${analyzerTypeSuffix}]`
         : analyzerEval.mode === 'external_api' && analyzerEval.queuedCount > 0
           ? ` (后台记忆库/档案同步已启动: ${analyzerEval.queuedCount} 项)`
           : '';
@@ -2987,7 +2993,8 @@ registerAppAction(
       enablePostHistoryInjection: z.boolean().optional(),
       statelessPerTurn: z.boolean().optional(),
       directorMode: z.boolean().optional(),
-      directorSubagentType: z.enum(['self', 'story-writer']).optional(),
+      directorSubagentType: z.enum(['self', 'story-writer', 'story-writer-enhanced']).optional(),
+      enhancedSubagentAcknowledged: z.boolean().optional(),
       uiScale: z.number().min(80).max(130).optional(),
       proseFontSize: z.number().min(12).max(22).optional(),
       proseLineHeight: z.number().min(1.4).max(2.2).optional(),

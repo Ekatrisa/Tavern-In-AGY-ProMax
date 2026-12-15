@@ -16,6 +16,7 @@ import { mergeChatAnalysisLorebooks, resolveActiveOpeningGreeting } from '../cor
 import { resolveMemoryPluginConfig } from '../core/memory-engine.js';
 import { getEffectiveDbBoundaryOrdinal } from '../core/table-db-engine.js';
 import {
+  resolveDirectorSubagentTypes,
   resolvePeriodicAnalyzerConfig,
   resolveTableDatabaseConfig,
   type Lorebook,
@@ -329,6 +330,7 @@ export function handlePreInvocation(
         storage.saveSession(shared);
 
         const analyzerModel = analyzerCfg.subagentModel;
+        const { analyzerType } = resolveDirectorSubagentTypes(config.directorSubagentType);
         session.lastUserInputHash = inputHash;
         session.lastDispatchedUserStep = currentUserStepStamp ?? undefined;
         storage.saveSession(session);
@@ -337,7 +339,7 @@ export function handlePreInvocation(
             {
               systemMessage: {
                 systemMessage:
-                  `[Story Director · Analysis Router] There are ${freshBgQueue.count} queued background archive analysis task(s). Do NOT dispatch story-writer. Dispatch \`story-analyzer\` via invoke_subagent(TypeName="story-analyzer", Role="Story Background Analyzer", Model="${analyzerModel}", Prompt="${ANALYZER_PROMPT_MARKER} 执行当前待处理的后台档案分析任务，并通过 story_update_state 提交结果。"), wait for completion, kill the subagent, repeat while [REMAINING:N] > 0 (max 6 tasks), then reply with a concise 1-line summary.`,
+                  `[Story Director · Analysis Router] There are ${freshBgQueue.count} queued background archive analysis task(s). Do NOT dispatch story-writer. Dispatch \`${analyzerType}\` via invoke_subagent(TypeName="${analyzerType}", Role="Story Background Analyzer", Model="${analyzerModel}", Prompt="${ANALYZER_PROMPT_MARKER} 执行当前待处理的后台档案分析任务，并通过 story_update_state 提交结果。"), wait for completion, kill the subagent, repeat while [REMAINING:N] > 0 (max 6 tasks), then reply with a concise 1-line summary.`,
               },
             },
           ],
@@ -412,7 +414,7 @@ export function handlePreInvocation(
     if (convId !== 'default') {
       storage.saveSession(session);
     }
-    const writerType = config.directorSubagentType === 'self' ? 'self' : 'story-writer';
+    const { writerType, analyzerType } = resolveDirectorSubagentTypes(config.directorSubagentType);
     if (plotPlannerActive && shared.pendingDirectorInput) {
       const activeSlotForPlot = config.activeChatSlots?.[card.id] || 'default';
       const storyKeyForPlot = resolveStoryKey(card.id, activeSlotForPlot);
@@ -439,7 +441,7 @@ export function handlePreInvocation(
           {
             systemMessage: {
               systemMessage:
-                `[Story Director · Two-Stage Plot + Turn Router] Step 1: Dispatch \`story-analyzer\` via invoke_subagent(TypeName="story-analyzer", Role="Story Plot Planner", Model="${analyzerCfg.subagentModel}", Prompt="${ANALYZER_PROMPT_MARKER} 执行前置剧情规划并通过 story_update_state 提交结果。"), wait for completion, and immediately kill that subagent. Step 2: Immediately delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer", Prompt=${JSON.stringify(formatWriterDispatch(turnId))}), wait for completion, clean up the subagent, and reply with only the 1-line floor index.`,
+                `[Story Director · Two-Stage Plot + Turn Router] Step 1: Dispatch \`${analyzerType}\` via invoke_subagent(TypeName="${analyzerType}", Role="Story Plot Planner", Model="${analyzerCfg.subagentModel}", Prompt="${ANALYZER_PROMPT_MARKER} 执行前置剧情规划并通过 story_update_state 提交结果。"), wait for completion, and immediately kill that subagent. Step 2: Immediately delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer", Prompt=${JSON.stringify(formatWriterDispatch(turnId))}), wait for completion, clean up the subagent, and reply with only the 1-line floor index.`,
             },
           },
         ],
