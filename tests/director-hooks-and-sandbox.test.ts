@@ -883,7 +883,7 @@ describe('sandbox-shim inline script escape safety', () => {
       }
       for (const enhancedFile of ['story-writer-enhanced.md', 'story-analyzer-enhanced.md']) {
         const text = fs.readFileSync(path.join(agentsDir, enhancedFile), 'utf8');
-        expect(text).toContain('1011');
+        expect(text).toContain('1o-11');
         expect(text).not.toContain('l0-1i');
       }
     } finally {
