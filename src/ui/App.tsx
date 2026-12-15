@@ -2942,9 +2942,9 @@ export function AppView() {
                   }}
                   title="切换写作子智能体（同步联动后台分析子体）：纯净默认版 / 加强破甲版 / 内置 self"
                 >
-                  <option value="story-writer">子体：纯净</option>
-                  <option value="story-writer-enhanced">子体：加强</option>
-                  <option value="self">子体：self</option>
+                  <option value="story-writer">纯净子体</option>
+                  <option value="story-writer-enhanced">加强破甲</option>
+                  <option value="self">内置 self</option>
                 </select>
                 <button
                   className="btn composer-tool-btn"
