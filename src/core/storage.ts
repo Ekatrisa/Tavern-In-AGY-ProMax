@@ -18,6 +18,7 @@ import {
   type TavernHelperScript,
 } from './types.js';
 import type { StoryAnalyzerState } from './analyzer-engine.js';
+import type { StoryTableDatabaseState } from './table-db-types.js';
 
 const RUNTIME_DATA_DIR_POINTER = path.join(
   os.homedir(),
@@ -516,6 +517,36 @@ export class TavernStorage {
 
   deleteStoryAnalyzerState(storyKey: string): void {
     const p = this.subPath('analyzer-state', `${safeId(storyKey)}.json`);
+    if (!fs.existsSync(p)) return;
+    try {
+      fs.unlinkSync(p);
+    } finally {
+      this.invalidateCache(p);
+    }
+  }
+
+  // --- Per-Playthrough Structured Memory Database (`table-db/<storyKey>.json`) ---
+  getStoryTableDatabase(storyKey: string): StoryTableDatabaseState | null {
+    return this.readJsonCached<StoryTableDatabaseState>(
+      this.subPath('table-db', `${safeId(storyKey)}.json`),
+    );
+  }
+
+  saveStoryTableDatabase(
+    storyKey: string,
+    state: StoryTableDatabaseState,
+  ): StoryTableDatabaseState {
+    const p = this.subPath('table-db', `${safeId(storyKey)}.json`);
+    try {
+      writeJsonAtomic(p, state);
+    } finally {
+      this.invalidateCache(p);
+    }
+    return state;
+  }
+
+  deleteStoryTableDatabase(storyKey: string): void {
+    const p = this.subPath('table-db', `${safeId(storyKey)}.json`);
     if (!fs.existsSync(p)) return;
     try {
       fs.unlinkSync(p);

@@ -10,6 +10,8 @@ export interface AnalyzerStatusSummary {
   config: PeriodicAnalyzerConfig;
   hasExternalApiKey: boolean;
   hasCardConfig: boolean;
+  tableDbEnabled?: boolean;
+  cardSummaryProvider?: string;
   storyKey: string;
   activePresetId: string;
   presets: Array<{ id: string; name: string; description: string; taskCount: number }>;
@@ -67,6 +69,7 @@ interface PeriodicAnalyzerSettingsProps {
     deleteEntry?: boolean;
   }) => Promise<void>;
   onRefresh: () => Promise<void>;
+  onEnableTableDb?: () => Promise<void>;
 }
 
 function formatTime(ts?: number): string {
@@ -86,6 +89,7 @@ export function PeriodicAnalyzerSettings({
   onFetchModels,
   onUpdateEntry,
   onRefresh,
+  onEnableTableDb,
 }: PeriodicAnalyzerSettingsProps) {
   const cfg = resolvePeriodicAnalyzerConfig(status?.config);
   const [busy, setBusy] = useState(false);
@@ -394,8 +398,8 @@ export function PeriodicAnalyzerSettings({
         </div>
       )}
 
-      {/* Common pipeline switches */}
-      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, marginTop: 8, fontSize: 12 }}>
+      {/* Common pipeline switches & unified summary data source */}
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, marginTop: 8, fontSize: 12, alignItems: 'center' }}>
         <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
           <input
             type="checkbox"
@@ -417,15 +421,6 @@ export function PeriodicAnalyzerSettings({
         <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
           <input
             type="checkbox"
-            checked={cfg.useMemorySummary}
-            disabled={busy}
-            onChange={(e) => void savePatch({ useMemorySummary: e.currentTarget.checked })}
-          />
-          旧楼用记忆摘要替代
-        </label>
-        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-          <input
-            type="checkbox"
             checked={cfg.unlimitedInputChars}
             disabled={busy}
             onChange={(e) => void savePatch({ unlimitedInputChars: e.currentTarget.checked })}
@@ -433,6 +428,57 @@ export function PeriodicAnalyzerSettings({
           无字符上限
         </label>
       </div>
+
+      <div className="row" style={{ marginTop: 8, gap: 6, alignItems: 'center' }}>
+        <span className="muted" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>底层总结数据源</span>
+        <select
+          className="input"
+          value={cfg.summarySource ?? (cfg.useMemorySummary ? 'memory_summary' : 'auto')}
+          disabled={busy}
+          onChange={(e) => {
+            const v = e.currentTarget.value as 'auto' | 'off' | 'memory_summary' | 'table_db';
+            void savePatch({
+              summarySource: v,
+              useMemorySummary: v === 'memory_summary',
+            });
+          }}
+        >
+          <option value="auto">自动（优先结构化数据库 / 遵循卡内声明）</option>
+          <option value="table_db">结构化数据库 (shujuku 边界两段替换)</option>
+          <option value="memory_summary">轻量小总结 (memorySummary)</option>
+          <option value="off">关闭（纯增量原文，20 楼窗口）</option>
+        </select>
+      </div>
+
+      {!status?.tableDbEnabled &&
+        ((cfg.summarySource === 'table_db') ||
+          (cfg.summarySource === 'auto' && status?.cardSummaryProvider === 'shujuku')) && (
+          <div
+            className="muted"
+            style={{
+              marginTop: 6,
+              padding: '5px 8px',
+              borderRadius: 6,
+              background: 'rgba(184, 134, 11, 0.14)',
+              fontSize: 12,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+            }}
+          >
+            <span>⚠ 底层结构化数据库未开启，当前将兼容卡内静态条目或回退原文。</span>
+            {onEnableTableDb && (
+              <button
+                className="btn btn-xs btn-primary"
+                disabled={busy}
+                onClick={() => void onEnableTableDb()}
+              >
+                一键开启结构化数据库
+              </button>
+            )}
+          </div>
+        )}
 
       {/* Tasks & manual triggers */}
       {hasCardConfig && tasks.length > 0 && (

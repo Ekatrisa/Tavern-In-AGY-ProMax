@@ -4,14 +4,29 @@ import { assembleSessionStart, splitIntoInjectChunks } from '../core/prompt-asse
 import { hasEjsInAssets, initEjsSandbox } from '../core/ejs-engine.js';
 import { resolveRegexScripts } from '../core/regex-engine.js';
 import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
-import { mergeChatAnalysisLorebooks } from '../core/analyzer-engine.js';
+import {
+  mergeChatAnalysisLorebooks,
+  resolveActiveOpeningGreeting,
+} from '../core/analyzer-engine.js';
+import { resolveMemoryPluginConfig } from '../core/memory-engine.js';
+import { getEffectiveDbBoundaryOrdinal } from '../core/table-db-engine.js';
 import {
   getFreshAnalyzerQueueInfo,
   isAnalyzerSubagentPromptText,
   popAndBuildNextSubagentJob,
 } from './analyzer-runner.js';
+import {
+  consumePendingPlotPlan,
+  isPlotPlannerEffectivelyEnabled,
+  loadActiveTableDbLorebook,
+} from './table-db-runner.js';
 import { readRecentTranscriptTexts } from './transcript-reader.js';
-import { resolvePeriodicAnalyzerConfig, type Lorebook, type ScriptInjectedPrompt } from '../core/types.js';
+import {
+  resolvePeriodicAnalyzerConfig,
+  resolveTableDatabaseConfig,
+  type Lorebook,
+  type ScriptInjectedPrompt,
+} from '../core/types.js';
 
 export interface SessionStartInput {
   conversationId?: string;
@@ -74,37 +89,54 @@ export function handleSessionStart(
   const hasMatchingPendingFork = Boolean(pendingForkPeek && pendingForkPeek.cardId === card.id);
 
   // Detect story-analyzer subagent boot BEFORE story-writer routing so stale pendingDirectorInput
-  // from earlier OOC chat messages can never hijack a booting story-analyzer subagent.
-  // When periodicAnalyzer is disabled, skip ALL analyzer queue checks & dynamic lorebook reads cleanly.
+  // from earlier OOC chat messages (or QRF pre-planning staged input) can never hijack a booting
+  // story-analyzer subagent. When all 3 optional engines are disabled, skip ALL queue checks cleanly.
   const analyzerEnabled = resolvePeriodicAnalyzerConfig(config.periodicAnalyzer).enabled;
-  if (analyzerEnabled && !session.rpModeActive && !hasMatchingPendingFork) {
-    const analyzerQueueInfo = getFreshAnalyzerQueueInfo(storage);
-    if (analyzerQueueInfo.count > 0) {
-      const recentBootTexts = payload.transcriptPath
-        ? readRecentTranscriptTexts(payload.transcriptPath, 6)
-        : [];
-      const explicitAnalyzerBoot =
-        isAnalyzerSubagentPromptText(payload.lastUserInput) ||
-        recentBootTexts.some((t) => isAnalyzerSubagentPromptText(t));
-      const analyzerQueueIsNewerOrSole =
-        !hasFreshDirectorInput ||
-        explicitAnalyzerBoot ||
-        analyzerQueueInfo.newestCreatedAt >= (shared.pendingDirectorInputAt ?? 0);
+  const tableDbEnabled = resolveTableDatabaseConfig(config.tableDatabase).enabled;
+  const plotPlannerActive = isPlotPlannerEffectivelyEnabled(config);
+  const anyBackgroundJobEnabled = analyzerEnabled || tableDbEnabled || plotPlannerActive;
+  const analyzerQueueInfo =
+    !session.rpModeActive && !hasMatchingPendingFork
+      ? getFreshAnalyzerQueueInfo(storage)
+      : { count: 0, newestCreatedAt: 0, oldestCreatedAt: 0 };
 
-      if (analyzerQueueIsNewerOrSole) {
-        const analyzerJob = popAndBuildNextSubagentJob(storage);
-        if (analyzerJob) {
-          session.isAnalyzerSubagent = true;
-          session.isWriterSubagent = true;
-          storage.saveSession(session);
-          const analyzerChunks = splitIntoInjectChunks(analyzerJob.systemMessage, 20480);
-          if (analyzerChunks.length > 0) {
-            return {
-              injectSteps: analyzerChunks.map((chunk) => ({
-                systemMessage: { systemMessage: chunk },
-              })),
-            };
-          }
+  if (
+    (anyBackgroundJobEnabled || analyzerQueueInfo.count > 0) &&
+    !session.rpModeActive &&
+    !hasMatchingPendingFork &&
+    analyzerQueueInfo.count > 0
+  ) {
+    const recentBootTexts = payload.transcriptPath
+      ? readRecentTranscriptTexts(payload.transcriptPath, 6)
+      : [];
+    const explicitAnalyzerBoot =
+      isAnalyzerSubagentPromptText(payload.lastUserInput) ||
+      recentBootTexts.some((t) => isAnalyzerSubagentPromptText(t));
+    // Never hijack an explicit story-writer boot even if a queued backlog job happens to have a newer timestamp!
+    const isWriterBootText = (t?: string) =>
+      Boolean(t && t.includes('story_commit_turn') && !isAnalyzerSubagentPromptText(t));
+    const explicitWriterBoot =
+      !explicitAnalyzerBoot &&
+      (isWriterBootText(payload.lastUserInput) || recentBootTexts.some((t) => isWriterBootText(t)));
+    const analyzerQueueIsNewerOrSole =
+      !explicitWriterBoot &&
+      (!hasFreshDirectorInput ||
+        explicitAnalyzerBoot ||
+        analyzerQueueInfo.newestCreatedAt >= (shared.pendingDirectorInputAt ?? 0));
+
+    if (analyzerQueueIsNewerOrSole) {
+      const analyzerJob = popAndBuildNextSubagentJob(storage);
+      if (analyzerJob) {
+        session.isAnalyzerSubagent = true;
+        session.isWriterSubagent = true;
+        storage.saveSession(session);
+        const analyzerChunks = splitIntoInjectChunks(analyzerJob.systemMessage, 20480);
+        if (analyzerChunks.length > 0) {
+          return {
+            injectSteps: analyzerChunks.map((chunk) => ({
+              systemMessage: { systemMessage: chunk },
+            })),
+          };
         }
       }
     }
@@ -172,6 +204,33 @@ export function handleSessionStart(
     }
   }
 
+  const activeSlotForAnalysis = config.activeChatSlots?.[card.id] || 'default';
+  const storyKeyForAnalysis = resolveStoryKey(card.id, activeSlotForAnalysis);
+  const pendingPlotPlan = plotPlannerActive
+    ? consumePendingPlotPlan(storage, storyKeyForAnalysis)
+    : null;
+  const tableDbState = tableDbEnabled
+    ? storage.getStoryTableDatabase(storyKeyForAnalysis)
+    : null;
+  const tableDbLorebook = tableDbEnabled
+    ? loadActiveTableDbLorebook(storage, storyKeyForAnalysis, {
+        recalledCodes: pendingPlotPlan?.recalledCodes,
+      })
+    : null;
+  const memCfg = resolveMemoryPluginConfig(config.memoryPlugin);
+  const tableDbTakeoverActive = Boolean(
+    memCfg.enabled &&
+      memCfg.longTermMode === 'table_db_takeover' &&
+      tableDbEnabled &&
+      tableDbLorebook,
+  );
+  const tableDbCoveredOrdinal = tableDbTakeoverActive
+    ? getEffectiveDbBoundaryOrdinal(tableDbState)
+    : 0;
+  const hasOpeningGreeting = Boolean(
+    resolveActiveOpeningGreeting(card, config.activeGreetingIndices?.[storyKeyForAnalysis] ?? 0),
+  );
+
   // Always auto-resume existing story turns for the active card (or pending fork if staged)
   let resumedStoryBlock = '';
   const recentTurnTexts: string[] = [];
@@ -195,12 +254,17 @@ export function handleSessionStart(
       pendingFork.turns,
       card.name,
       config.userName || 'User',
-      { maxContextTokens: 150_000, memoryPlugin: config.memoryPlugin },
+      {
+        maxContextTokens: 150_000,
+        memoryPlugin: config.memoryPlugin,
+        tableDbTakeoverActive,
+        tableDbCoveredOrdinal,
+        hasOpeningGreeting,
+      },
       activeRegexScripts,
     );
   } else {
-    const activeSlot = config.activeChatSlots?.[card.id] || 'default';
-    const existingTurns = storyLog.readTurns(resolveStoryKey(card.id, activeSlot));
+    const existingTurns = storyLog.readTurns(storyKeyForAnalysis);
     if (existingTurns.length > 0) {
       for (const t of existingTurns.slice(-6)) {
         if (t.userMessage) recentTurnTexts.push(t.userMessage);
@@ -210,7 +274,13 @@ export function handleSessionStart(
         existingTurns,
         card.name,
         config.userName || 'User',
-        { maxContextTokens: 150_000, memoryPlugin: config.memoryPlugin },
+        {
+          maxContextTokens: 150_000,
+          memoryPlugin: config.memoryPlugin,
+          tableDbTakeoverActive,
+          tableDbCoveredOrdinal,
+          hasOpeningGreeting,
+        },
         activeRegexScripts,
       );
     }
@@ -219,14 +289,15 @@ export function handleSessionStart(
     recentTurnTexts.push(pendingDirectorInput);
   }
 
-  const activeSlotForAnalysis = config.activeChatSlots?.[card.id] || 'default';
-  const storyKeyForAnalysis = resolveStoryKey(card.id, activeSlotForAnalysis);
   const chatAnalysisLorebook = analyzerEnabled
     ? storage.getChatAnalysisLorebook(storyKeyForAnalysis)
     : null;
   const mergedBooks = chatAnalysisLorebook
     ? mergeChatAnalysisLorebooks(card.embeddedLorebook, lorebooks, chatAnalysisLorebook)
     : { embeddedLorebook: card.embeddedLorebook, lorebooks };
+  const effectiveLorebooks = tableDbLorebook
+    ? [...mergedBooks.lorebooks, tableDbLorebook]
+    : mergedBooks.lorebooks;
   const effectiveCard =
     mergedBooks.embeddedLorebook !== card.embeddedLorebook
       ? { ...card, embeddedLorebook: mergedBooks.embeddedLorebook }
@@ -236,12 +307,14 @@ export function handleSessionStart(
     config,
     card: effectiveCard,
     preset,
-    lorebooks: mergedBooks.lorebooks,
+    lorebooks: effectiveLorebooks,
     session,
     resumedStoryBlock,
     recentTurnTexts,
     currentUserInput: pendingDirectorInput || undefined,
     scriptInjectedPrompts,
+    plotPlanText: pendingPlotPlan?.planText,
+    tableDbEnabled: tableDbEnabled && Boolean(tableDbLorebook),
   });
 
   session.variables = bundle.variables;

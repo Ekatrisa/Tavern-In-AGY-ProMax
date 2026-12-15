@@ -143,6 +143,10 @@ export function assembleSessionStart(params: {
   currentUserInput?: string;
   /** Dynamic prompt blocks injected by helper scripts (`injectPrompts`) before generation */
   scriptInjectedPrompts?: ScriptInjectedPrompt[];
+  /** Optional QRF pre-generation plot plan guidance for this turn */
+  plotPlanText?: string;
+  /** Whether TableDB is currently enabled (suppresses redundant <memory_summary> contract in takeover mode) */
+  tableDbEnabled?: boolean;
 }): SessionStartBundle {
   const {
     config,
@@ -154,6 +158,8 @@ export function assembleSessionStart(params: {
     recentTurnTexts,
     currentUserInput,
     scriptInjectedPrompts,
+    plotPlanText,
+    tableDbEnabled,
   } = params;
   const allBooks = card.embeddedLorebook ? [card.embeddedLorebook, ...lorebooks] : lorebooks;
   const userName = config.userName || 'User';
@@ -353,6 +359,11 @@ export function assembleSessionStart(params: {
     parts.push(`[Author's Note]\n${renderText(config.authorsNote.trim())}`);
   }
 
+  // Optional QRF pre-generation plot guidance (only present when Plot Planner ran for this turn)
+  if (plotPlanText && plotPlanText.trim()) {
+    parts.push(`[Director Plot Guidance]\n${plotPlanText.trim()}`);
+  }
+
   // 3. [Current Turn User Input] — strictly BEFORE Depth=0 injections and Post-History Instructions
   if (trimmedCurrentUserInput) {
     parts.push(`[Current Turn User Input]\n${trimmedCurrentUserInput}`);
@@ -369,7 +380,9 @@ export function assembleSessionStart(params: {
   }
 
   // Optional Memory Plugin contract: instruct the model to append a concise ~200-char <memory_summary>
-  const memoryContract = buildMemoryPromptInstruction(config.memoryPlugin);
+  const memoryContract = buildMemoryPromptInstruction(config.memoryPlugin, {
+    tableDbEnabled: Boolean(tableDbEnabled),
+  });
   session.memoryContractInjected = Boolean(memoryContract);
   if (memoryContract) {
     parts.push(memoryContract);
@@ -418,8 +431,19 @@ export function assemblePreInvocation(params: {
   session: SessionRuntime;
   recentMessages: string[];
   scriptInjectedPrompts?: ScriptInjectedPrompt[];
+  /** Whether TableDB is currently active (keeps memory contract suppressed in takeover mode) */
+  tableDbEnabled?: boolean;
 }): PreInvocationBundle {
-  const { config, card, preset, lorebooks, session, recentMessages, scriptInjectedPrompts } = params;
+  const {
+    config,
+    card,
+    preset,
+    lorebooks,
+    session,
+    recentMessages,
+    scriptInjectedPrompts,
+    tableDbEnabled,
+  } = params;
   const allBooks = card.embeddedLorebook ? [card.embeddedLorebook, ...lorebooks] : lorebooks;
   const nextTurn = session.turnCount + 1;
 
@@ -502,7 +526,9 @@ export function assemblePreInvocation(params: {
   }
 
   // L3c: If memory plugin was toggled on mid-session (non-director mode), inject contract once
-  const memContract = buildMemoryPromptInstruction(config.memoryPlugin);
+  const memContract = buildMemoryPromptInstruction(config.memoryPlugin, {
+    tableDbEnabled: Boolean(tableDbEnabled),
+  });
   if (memContract && !session.memoryContractInjected) {
     parts.push(memContract);
     session.memoryContractInjected = true;

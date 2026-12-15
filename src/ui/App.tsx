@@ -18,6 +18,10 @@ import {
   PeriodicAnalyzerSettings,
   type AnalyzerStatusSummary,
 } from './PeriodicAnalyzerSettings';
+import {
+  TableDatabaseSettings,
+  type TableDatabaseStatusSummary,
+} from './TableDatabaseSettings';
 import { createChatApiFetch, type SandboxApiProxy, type SandboxProxyResult } from './sandbox-api-proxy';
 import { installWindowExportBridge, type SandboxExportHandler } from './export-bridge';
 import { createWorldInfoFetch, readWorldbook, type NativeWorldInfo, type WorldbookTarget } from './world-info';
@@ -227,6 +231,7 @@ interface BootstrapData {
   activeDisplayRegexScripts?: RegexScript[];
   imBridgeStatus?: ImBridgeStatusSummary;
   analyzerStatus?: AnalyzerStatusSummary;
+  tableDbStatus?: TableDatabaseStatusSummary;
   dataDir: string;
 }
 
@@ -290,6 +295,7 @@ export function AppView() {
   const composerTextRef = useRef<string>('');
   const [data, setData] = useState<BootstrapData | null>(null);
   const [tab, setTab] = useState<TabKey>('chat');
+  const [memorySubTab, setMemorySubTab] = useState<'window' | 'table_db' | 'plot_planner'>('window');
   const [statusMsg, setStatusMsg] = useState<string>('正在连接 TavernInAGY 本地引擎...');
   const [helperNotice, setHelperNotice] = useState('');
   const noticeDialog = useRef<HTMLDialogElement>(null);
@@ -2185,7 +2191,7 @@ export function AppView() {
           世界书 ({data.lorebooks.length + (activeCard?.hasEmbeddedLorebook ? 1 : 0)})
         </button>
         <button className={`tab-btn ${tab === 'memory' ? 'active' : ''}`} onClick={() => setTab('memory')}>
-          记忆{data.config.memoryPlugin?.enabled ? ' ●' : ''}
+          记忆{(data.config.memoryPlugin?.enabled || data.tableDbStatus?.config.enabled || data.tableDbStatus?.plotPlannerEffectivelyActive) ? ' ●' : ''}
         </button>
         <button className={`tab-btn ${tab === 'state' ? 'active' : ''}`} onClick={() => setTab('state')}>
           状态与设置
@@ -3251,20 +3257,179 @@ export function AppView() {
             const split = splitTurnsByRecentFloors(turns, memCfg.recentFullFloors);
             const summarizedIds = new Set(split.summarizedTurns.map((t) => t.turnId));
             const summarizedWithText = turns.filter((t) => Boolean(t.memorySummary?.trim())).length;
+            const tableDbEnabled = Boolean(data.tableDbStatus?.config.enabled);
+            const plotActive = Boolean(data.tableDbStatus?.plotPlannerEffectivelyActive);
 
             const patchMemory = (patch: Partial<MemoryPluginConfig>, msg?: string) =>
               callTool('story_app_update_config', { memoryPlugin: patch }).then(() => {
                 if (msg) setStatusMsg(msg);
               });
 
+            const updateTableDbConfig = async (payload: Record<string, unknown>, msg?: string) => {
+              const app = appRef.current;
+              if (!app) return;
+              const res = await callAppTool(app, 'story_app_update_table_db_config', payload);
+              const sc = res?.structuredContent as
+                | { tableDbStatus?: TableDatabaseStatusSummary; analyzerStatus?: AnalyzerStatusSummary }
+                | undefined;
+              if (sc?.tableDbStatus || sc?.analyzerStatus) {
+                setData((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        ...(sc.tableDbStatus ? { tableDbStatus: sc.tableDbStatus } : {}),
+                        ...(sc.analyzerStatus ? { analyzerStatus: sc.analyzerStatus } : {}),
+                        ...(payload.enableDirectorMode ? { config: { ...prev.config, directorMode: true } } : {}),
+                      }
+                    : prev,
+                );
+              }
+              setStatusMsg(msg || (res?.isError ? '配置保存失败' : '记忆库/规划配置已保存'));
+            };
+
             return (
+              <>
+                <div className="card-box" style={{ padding: '8px 10px' }}>
+                  <div className="row-actions" style={{ gap: 6, flexWrap: 'wrap' }}>
+                    <button
+                      className={`btn btn-xs ${memorySubTab === 'window' ? 'btn-primary' : ''}`}
+                      onClick={() => setMemorySubTab('window')}
+                    >
+                      🪟 滑动窗口与摘要{memCfg.enabled ? ' ●' : ''}
+                    </button>
+                    <button
+                      className={`btn btn-xs ${memorySubTab === 'table_db' ? 'btn-primary' : ''}`}
+                      onClick={() => {
+                        setMemorySubTab('table_db');
+                        const app = appRef.current;
+                        if (app) {
+                          void callAppTool(app, 'story_app_get_table_db_status', {}).then((res) => {
+                            const sc = res?.structuredContent as { tableDbStatus?: TableDatabaseStatusSummary } | undefined;
+                            if (sc?.tableDbStatus) {
+                              setData((prev) => (prev ? { ...prev, tableDbStatus: sc.tableDbStatus } : prev));
+                            }
+                          });
+                        }
+                      }}
+                    >
+                      🗄️ 结构化数据库{tableDbEnabled ? ' ●' : ''}
+                    </button>
+                    <button
+                      className={`btn btn-xs ${memorySubTab === 'plot_planner' ? 'btn-primary' : ''}`}
+                      onClick={() => {
+                        setMemorySubTab('plot_planner');
+                        const app = appRef.current;
+                        if (app && !data.tableDbStatus) {
+                          void callAppTool(app, 'story_app_get_table_db_status', {}).then((res) => {
+                            const sc = res?.structuredContent as { tableDbStatus?: TableDatabaseStatusSummary } | undefined;
+                            if (sc?.tableDbStatus) {
+                              setData((prev) => (prev ? { ...prev, tableDbStatus: sc.tableDbStatus } : prev));
+                            }
+                          });
+                        }
+                      }}
+                    >
+                      🎬 前置剧情规划 (QRF){plotActive ? ' ●' : ''}
+                    </button>
+                  </div>
+                </div>
+
+                {memorySubTab !== 'window' ? (
+                  <TableDatabaseSettings
+                    mode={memorySubTab}
+                    status={data.tableDbStatus}
+                    onSaveConfig={(payload) => updateTableDbConfig(payload)}
+                    onRunFill={async (targetSheetKeys) => {
+                      const app = appRef.current;
+                      if (!app) return;
+                      const res = await callAppTool(
+                        app,
+                        'story_app_run_table_db',
+                        { ...(targetSheetKeys ? { targetSheetKeys } : {}) },
+                        { timeout: 185_000 },
+                      );
+                      const sc = res?.structuredContent as
+                        | {
+                            result?: {
+                              ok?: boolean;
+                              mode?: string;
+                              summary?: string;
+                              triggerPlaceholder?: string;
+                            };
+                            tableDbStatus?: TableDatabaseStatusSummary;
+                          }
+                        | undefined;
+                      if (sc?.tableDbStatus) {
+                        setData((prev) => (prev ? { ...prev, tableDbStatus: sc.tableDbStatus } : prev));
+                      }
+                      if (sc?.result?.ok && sc.result.mode === 'subagent' && sc.result.triggerPlaceholder) {
+                        try {
+                          await app.sendMessage({
+                            role: 'user',
+                            content: [{ type: 'text', text: sc.result.triggerPlaceholder }],
+                          });
+                        } catch {
+                          // fallback: user can trigger manually
+                        }
+                      }
+                      setStatusMsg(sc?.result?.summary || '填表任务已触发');
+                    }}
+                    onMutateRow={async (payload) => {
+                      const app = appRef.current;
+                      if (!app) return;
+                      const res = await callAppTool(app, 'story_app_mutate_table_db_row', payload);
+                      const sc = res?.structuredContent as
+                        | { result?: { message?: string }; tableDbStatus?: TableDatabaseStatusSummary }
+                        | undefined;
+                      if (sc?.tableDbStatus) {
+                        setData((prev) => (prev ? { ...prev, tableDbStatus: sc.tableDbStatus } : prev));
+                      }
+                      setStatusMsg(sc?.result?.message || '表格已更新');
+                    }}
+                    onImportTemplate={async (payload) => {
+                      const app = appRef.current;
+                      if (!app) return false;
+                      const res = await callAppTool(app, 'story_app_import_table_db_template', payload);
+                      const sc = res?.structuredContent as
+                        | { result?: { ok?: boolean; templateName?: string; error?: string }; tableDbStatus?: TableDatabaseStatusSummary }
+                        | undefined;
+                      if (sc?.tableDbStatus) {
+                        setData((prev) => (prev ? { ...prev, tableDbStatus: sc.tableDbStatus } : prev));
+                      }
+                      const ok = Boolean(!res?.isError && sc?.result?.ok);
+                      setStatusMsg(
+                        ok
+                          ? `模板已应用：${sc?.result?.templateName}`
+                          : (sc?.result?.error || '模板导入失败'),
+                      );
+                      return ok;
+                    }}
+                    onExportTemplate={async (includeDataRows) => {
+                      const app = appRef.current;
+                      if (!app) return null;
+                      const res = await callAppTool(app, 'story_app_export_table_db_template', { includeDataRows });
+                      const sc = res?.structuredContent as { json?: string } | undefined;
+                      setStatusMsg('已导出 shujuku 兼容模板 JSON');
+                      return sc?.json ?? null;
+                    }}
+                    onRefresh={async () => {
+                      const app = appRef.current;
+                      if (!app) return;
+                      const res = await callAppTool(app, 'story_app_get_table_db_status', {});
+                      const sc = res?.structuredContent as { tableDbStatus?: TableDatabaseStatusSummary } | undefined;
+                      if (sc?.tableDbStatus) {
+                        setData((prev) => (prev ? { ...prev, tableDbStatus: sc.tableDbStatus } : prev));
+                      }
+                    }}
+                  />
+                ) : (
               <>
                 <div className="card-box">
                   <div className="row" style={{ alignItems: 'center' }}>
                     <div>
-                      <strong>🧠 记忆插件（滑动窗口 + 逐楼小总结）</strong>
+                      <strong>🧠 滑动窗口与长期记忆</strong>
                       <div className="muted" style={{ marginTop: 2 }}>
-                        开启后，每轮正文末尾要求模型附带约 {memCfg.summaryLengthHint} 字 <code>&lt;memory_summary&gt;</code>；发送上下文时仅最新 {memCfg.recentFullFloors} 楼喂完整正文，更早楼层全部只喂小总结。
+                        发送上下文时仅最新 {memCfg.recentFullFloors} 楼喂完整正文，更早楼层按下方选定的长期记忆策略供给。
                       </div>
                     </div>
                     <button
@@ -3272,13 +3437,54 @@ export function AppView() {
                       onClick={() =>
                         patchMemory(
                           { enabled: !memCfg.enabled },
-                          !memCfg.enabled ? '记忆插件已开启' : '记忆插件已关闭（恢复全量历史）',
+                          !memCfg.enabled ? '滑动窗口记忆已开启' : '滑动窗口记忆已关闭（恢复全量历史）',
                         )
                       }
                     >
-                      {memCfg.enabled ? '● 总开关：已开启' : '○ 总开关：已关闭'}
+                      {memCfg.enabled ? '● 窗口开关：已开启' : '○ 窗口开关：已关闭'}
                     </button>
                   </div>
+
+                  <div className="row" style={{ marginTop: 8, gap: 6, alignItems: 'center' }}>
+                    <span className="muted" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>窗口外长期记忆</span>
+                    <select
+                      className="input"
+                      value={memCfg.longTermMode ?? 'light_summary'}
+                      onChange={(e) => {
+                        const nextMode = e.currentTarget.value as 'light_summary' | 'table_db_takeover' | 'hybrid_both';
+                        void patchMemory({ longTermMode: nextMode }, '长期记忆策略已切换');
+                      }}
+                    >
+                      <option value="light_summary">轻量小总结（主模型每轮附带 &lt;memory_summary&gt;）</option>
+                      <option value="table_db_takeover">结构化数据库接管（推荐：已入库旧楼不再重复塞小总结）</option>
+                      <option value="hybrid_both">双开并存（小总结 + 结构化数据库叠加）</option>
+                    </select>
+                  </div>
+
+                  {memCfg.longTermMode === 'table_db_takeover' && !tableDbEnabled && (
+                    <div
+                      className="muted"
+                      style={{
+                        marginTop: 6,
+                        padding: '5px 8px',
+                        borderRadius: 6,
+                        background: 'rgba(184, 134, 11, 0.14)',
+                        fontSize: 12,
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                      }}
+                    >
+                      <span>⚠ 结构化数据库当前未开启，已自动降级为轻量小总结防失忆。</span>
+                      <button
+                        className="btn btn-xs btn-primary"
+                        onClick={() => void updateTableDbConfig({ tableDatabase: { enabled: true } }, '已联动开启结构化数据库')}
+                      >
+                        一键开启结构化数据库
+                      </button>
+                    </div>
+                  )}
 
                   <div className="mem-stats-bar">
                     <span>
@@ -3519,6 +3725,8 @@ export function AppView() {
                   )}
                 </div>
               </>
+                )}
+              </>
             );
           })()}
 
@@ -3679,10 +3887,18 @@ export function AppView() {
                   if (!app) return;
                   const res = await callAppTool(app, 'story_app_update_analyzer_config', payload);
                   const sc = res?.structuredContent as
-                    | { analyzerStatus?: AnalyzerStatusSummary }
+                    | { analyzerStatus?: AnalyzerStatusSummary; tableDbStatus?: TableDatabaseStatusSummary }
                     | undefined;
-                  if (sc?.analyzerStatus) {
-                    setData((prev) => (prev ? { ...prev, analyzerStatus: sc.analyzerStatus } : prev));
+                  if (sc?.analyzerStatus || sc?.tableDbStatus) {
+                    setData((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            ...(sc.analyzerStatus ? { analyzerStatus: sc.analyzerStatus } : {}),
+                            ...(sc.tableDbStatus ? { tableDbStatus: sc.tableDbStatus } : {}),
+                          }
+                        : prev,
+                    );
                   }
                   setStatusMsg(res?.isError ? '周期分析配置保存失败' : '周期分析配置已保存');
                 }}
@@ -3782,6 +3998,28 @@ export function AppView() {
                   if (sc?.analyzerStatus) {
                     setData((prev) => (prev ? { ...prev, analyzerStatus: sc.analyzerStatus } : prev));
                   }
+                }}
+                onEnableTableDb={async () => {
+                  const app = appRef.current;
+                  if (!app) return;
+                  const res = await callAppTool(app, 'story_app_update_table_db_config', {
+                    tableDatabase: { enabled: true },
+                  });
+                  const sc = res?.structuredContent as
+                    | { tableDbStatus?: TableDatabaseStatusSummary; analyzerStatus?: AnalyzerStatusSummary }
+                    | undefined;
+                  if (sc?.tableDbStatus || sc?.analyzerStatus) {
+                    setData((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            ...(sc.tableDbStatus ? { tableDbStatus: sc.tableDbStatus } : {}),
+                            ...(sc.analyzerStatus ? { analyzerStatus: sc.analyzerStatus } : {}),
+                          }
+                        : prev,
+                    );
+                  }
+                  setStatusMsg('已一键开启结构化记忆数据库');
                 }}
               />
 

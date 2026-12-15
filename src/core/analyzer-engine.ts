@@ -9,6 +9,7 @@ import {
   sanitizeAnalyzerOutput,
 } from './analyzer-sanitizer.js';
 import { evaluateMacros } from './macro-engine.js';
+import type { ShujukuSummaryPayload } from './table-db-worldbook.js';
 import type {
   CharacterCard,
   Lorebook,
@@ -195,6 +196,8 @@ export function buildIncrementalRead(params: {
   task: AnalyzerTaskConfig;
   useMemorySummary: boolean;
   unlimitedInputChars: boolean;
+  /** Optional shujuku / TableDB condensed summary + processed boundary ordinal (RUBY parity) */
+  shujukuSummary?: ShujukuSummaryPayload | null;
 }): IncrementalReadResult {
   const {
     openingGreeting,
@@ -206,6 +209,7 @@ export function buildIncrementalRead(params: {
     task,
     useMemorySummary,
     unlimitedInputChars,
+    shujukuSummary,
   } = params;
 
   const hasOpening = Boolean(openingGreeting && openingGreeting.trim().length > 0);
@@ -223,8 +227,10 @@ export function buildIncrementalRead(params: {
   }
 
   const endOrd = totalOrd;
+  const hasProviderSummary = Boolean(shujukuSummary && shujukuSummary.boundaryOrdinal > 0 && shujukuSummary.text.trim());
+  const noWindowLimit = useMemorySummary || hasProviderSummary;
   const startFloor =
-    useMemorySummary && bookmark > 0
+    noWindowLimit && bookmark > 0
       ? bookmark + 1
       : Math.max(bookmark > 0 ? bookmark + 1 : 1, endOrd - ANALYZER_MAX_READ_FLOORS + 1);
 
@@ -243,6 +249,7 @@ export function buildIncrementalRead(params: {
   const rawLines: string[] = [];
   const summaryLines: string[] = [];
   const unsummarizedLines: string[] = [];
+  const afterShujukuBoundaryLines: string[] = [];
   let summaryApplied = false;
 
   const userLabel = userName || 'User';
@@ -266,9 +273,21 @@ export function buildIncrementalRead(params: {
     return { lines: out, summary: turn.memorySummary?.trim() || undefined };
   };
 
+  const shujukuActive = Boolean(
+    hasProviderSummary && shujukuSummary && shujukuSummary.boundaryOrdinal >= startFloor,
+  );
+  const shujukuBoundary = shujukuActive && shujukuSummary ? shujukuSummary.boundaryOrdinal : 0;
+
   for (let ord = startFloor; ord <= endOrd; ord++) {
     const floor = formatRawFloor(ord);
     rawLines.push(...floor.lines);
+
+    if (shujukuActive) {
+      if (ord > shujukuBoundary) {
+        afterShujukuBoundaryLines.push(...floor.lines);
+      }
+      continue;
+    }
 
     // When useMemorySummary is enabled, replace older floors (except the latest 2) that have memorySummary
     if (useMemorySummary && ord < endOrd - 1 && floor.summary) {
@@ -282,7 +301,20 @@ export function buildIncrementalRead(params: {
   const rawText = rawLines.join('\n\n');
   let bodyText = rawText;
 
-  if (summaryApplied) {
+  if (shujukuActive && shujukuSummary) {
+    summaryApplied = true;
+    const summarizedUpTo = Math.min(shujukuBoundary, endOrd);
+    const parts: string[] = [
+      `【${shujukuSummary.label}（第${startFloor}至${summarizedUpTo}楼已总结内容的浓缩替代，作为分析素材）】\n${shujukuSummary.text}`,
+    ];
+    if (shujukuBoundary < endOrd && afterShujukuBoundaryLines.length > 0) {
+      const rawCount = endOrd - shujukuBoundary;
+      parts.push(
+        `【本次正文（增量，第${shujukuBoundary + 1}楼至第${endOrd}楼，共${rawCount}楼）】\n${afterShujukuBoundaryLines.join('\n\n')}`,
+      );
+    }
+    bodyText = parts.join('\n\n');
+  } else if (summaryApplied) {
     const parts: string[] = [];
     if (summaryLines.length > 0) {
       parts.push(`【剧情摘要替代（已浓缩楼层，作为分析素材）】\n${summaryLines.join('\n')}`);

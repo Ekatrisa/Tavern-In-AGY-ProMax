@@ -31,6 +31,7 @@ import { TavernStorage } from '../core/storage.js';
 import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
 import {
   resolvePeriodicAnalyzerConfig,
+  resolveTableDatabaseConfig,
   type CharacterCard,
   type Lorebook,
   type PendingAnalyzerTaskJob,
@@ -38,7 +39,27 @@ import {
   type PeriodicAnalyzerSubagentModel,
   type StoryTurn,
 } from '../core/types.js';
+import {
+  buildShujukuSummaryFromDbState,
+  buildShujukuSummaryFromLorebooks,
+  type ShujukuSummaryPayload,
+} from '../core/table-db-worldbook.js';
+import { hasAnyDbDataRows } from '../core/table-db-engine.js';
+import {
+  buildPlotPlanSubagentJobPrompt,
+  buildTableDbSubagentJobPrompt,
+  commitPlotPlanSubagentResult,
+  commitTableDbSubagentResult,
+  isPlotPlannerEffectivelyEnabled,
+  planTableDbJobsForCommit,
+  runExternalApiTableDbGroups,
+} from './table-db-runner.js';
 import { proxyChatApi } from './external-api-proxy.js';
+import {
+  buildSharedExternalApiPayload,
+  enqueueStoryWork,
+  extractAssistantTextFromProxyBody,
+} from './background-api-utils.js';
 
 const DEFAULT_SESSION_ID = 'default';
 const JOB_TTL_MS = 1_800_000; // 30 minutes so queued batches survive OOC troubleshooting pauses
@@ -46,7 +67,8 @@ const MAX_LOGS = 40;
 const MAX_TRIGGERED_KEYS = 200;
 
 export const ANALYZER_TRIGGER_PLACEHOLDER = '第 #分析 · 执行后台档案分析';
-export const ANALYZER_PROMPT_MARKER = '[TAVERN_ANALYZER_JOB]';
+export const ANALYZER_PROMPT_MARKER = '[STORY_BG_JOB]';
+const LEGACY_ANALYZER_PROMPT_MARKER = '[TAVERN_ANALYZER_JOB]';
 const ANALYZER_TRIGGER_RE = /^第\s*#分析\s*·\s*执行后台档案分析$/;
 const ANALYZER_STOP_CMD_RE = /^(?:请)?(?:停止|取消|清空|中止)(?:全部|当前|待处理)?(?:后台|档案)?分析(?:任务|队列)?[\s。！!.]*$/i;
 const ANALYZER_RESUME_CMD_RE = /^(?:请)?(?:重新|继续|再次|立即|手动)?(?:执行|触发|运行|跑|开始|恢复)(?:全部|当前|待处理|剩余)?(?:后台|档案)?分析(?:任务|队列)?[\s。！!.]*$/i;
@@ -66,10 +88,71 @@ export function isAnalyzerResumeCommand(text: string): boolean {
 export function isAnalyzerSubagentPromptText(text: string | undefined): boolean {
   const s = String(text || '').trim();
   if (!s) return false;
-  if (s.includes(ANALYZER_PROMPT_MARKER)) return true;
+  if (s.includes(ANALYZER_PROMPT_MARKER) || s.includes(LEGACY_ANALYZER_PROMPT_MARKER)) return true;
   if (s.includes('后台档案分析') && (s.includes('story_update_state') || s.includes('提交结果'))) return true;
+  if (s.includes('结构化记忆填表') || s.includes('前置剧情规划')) return true;
   if (s.includes('Background Archive Analyzer') || s.includes('analysisCommit')) return true;
   return false;
+}
+
+/**
+ * Resolves the effective summary replacement context for RUBY periodic analysis:
+ * - 'off': raw incremental prose
+ * - 'memory_summary': TavernInAGY per-turn memorySummary
+ * - 'table_db': active TableDB (when enabled) -> static TavernDB-ACU-* lorebook entries -> fallback raw
+ * - 'auto': follows card's RubyAnalyzer.summaryProvider ('shujuku') or active TableDB with rows, else useMemorySummary
+ */
+export function resolveRubySummaryInput(params: {
+  storage: TavernStorage;
+  card: CharacterCard;
+  cardConfig: NormalizedCardAnalyzerConfig;
+  analyzerCfg: PeriodicAnalyzerConfig;
+  storyKey: string;
+  externalLorebooks: Lorebook[];
+  currentOrdinal: number;
+}): {
+  useMemorySummary: boolean;
+  shujukuSummary: ShujukuSummaryPayload | null;
+  effectiveSource: 'off' | 'memory_summary' | 'table_db' | 'static_shujuku';
+} {
+  const { storage, card, cardConfig, analyzerCfg, storyKey, externalLorebooks, currentOrdinal } = params;
+  const source = analyzerCfg.summarySource ?? (analyzerCfg.useMemorySummary ? 'memory_summary' : 'auto');
+  if (source === 'off') {
+    return { useMemorySummary: false, shujukuSummary: null, effectiveSource: 'off' };
+  }
+  if (source === 'memory_summary') {
+    return { useMemorySummary: true, shujukuSummary: null, effectiveSource: 'memory_summary' };
+  }
+
+  const config = storage.getConfig();
+  const dbCfg = resolveTableDatabaseConfig(config.tableDatabase);
+  const wantShujuku = source === 'table_db' || cardConfig.summaryProvider === 'shujuku';
+
+  if (dbCfg.enabled) {
+    const dbState = storage.getStoryTableDatabase(storyKey);
+    if (dbState && hasAnyDbDataRows(dbState) && (wantShujuku || source === 'auto')) {
+      const shujukuSummary = buildShujukuSummaryFromDbState(dbState, dbCfg);
+      if (shujukuSummary) {
+        return { useMemorySummary: false, shujukuSummary, effectiveSource: 'table_db' };
+      }
+    }
+  }
+
+  // Fallback compatibility: if card or active external lorebooks carry static TavernDB-ACU-* entries
+  // Use currentOrdinal - 1 so the latest newly committed turn's raw prose is still appended as incremental context!
+  if (wantShujuku && currentOrdinal > 1) {
+    const staticBooks: Array<Lorebook | null | undefined> = [card.embeddedLorebook, ...externalLorebooks];
+    const staticSummary = buildShujukuSummaryFromLorebooks(staticBooks, currentOrdinal - 1);
+    if (staticSummary) {
+      return { useMemorySummary: false, shujukuSummary: staticSummary, effectiveSource: 'static_shujuku' };
+    }
+  }
+
+  return {
+    useMemorySummary: analyzerCfg.useMemorySummary,
+    shujukuSummary: null,
+    effectiveSource: analyzerCfg.useMemorySummary ? 'memory_summary' : 'off',
+  };
 }
 
 export function getFreshAnalyzerQueueInfo(storage: TavernStorage): {
@@ -118,23 +201,6 @@ export function hasActiveAnalyzerJobInFlight(storage: TavernStorage, maxAgeMs = 
   return Date.now() - active.createdAt <= maxAgeMs;
 }
 
-/** Per-story serialization queue so concurrent external_api runs never race on disk writes */
-const externalRunQueues = new Map<string, Promise<unknown>>();
-
-function enqueueStoryWork<T>(storyKey: string, fn: () => Promise<T>): Promise<T> {
-  const prev = externalRunQueues.get(storyKey) ?? Promise.resolve();
-  const next = prev.catch(() => undefined).then(fn);
-  externalRunQueues.set(
-    storyKey,
-    next.finally(() => {
-      if (externalRunQueues.get(storyKey) === next) {
-        externalRunQueues.delete(storyKey);
-      }
-    }),
-  );
-  return next;
-}
-
 function getActiveExternalLorebooks(storage: TavernStorage): Lorebook[] {
   const config = storage.getConfig();
   return config.activeLorebookIds
@@ -178,59 +244,16 @@ function resolveChatVarsForStory(
   return { ...globalVars, ...chatVars };
 }
 
-function extractAssistantTextFromProxyBody(body: unknown): string {
-  if (!body || typeof body !== 'object') return '';
-  const data = body as Record<string, unknown>;
-  const choices = Array.isArray(data.choices) ? data.choices : [];
-  const first = choices[0] as Record<string, unknown> | undefined;
-  const msg = first?.message as Record<string, unknown> | undefined;
-  if (typeof msg?.content === 'string' && msg.content.trim()) return msg.content;
-  if (Array.isArray(msg?.content)) {
-    const joined = msg.content
-      .map((part) => (part && typeof part === 'object' ? String((part as Record<string, unknown>).text ?? '') : ''))
-      .join('');
-    if (joined.trim()) return joined;
-  }
-  if (typeof first?.text === 'string' && first.text.trim()) return first.text;
-  if (typeof data.content === 'string' && data.content.trim()) return data.content;
-  return '';
-}
-
 function buildExternalApiPayload(params: {
   analyzerCfg: PeriodicAnalyzerConfig;
   cardConfig: NormalizedCardAnalyzerConfig;
   messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>;
 }): Record<string, unknown> {
-  const { analyzerCfg, cardConfig, messages } = params;
-  const ext = analyzerCfg.externalApi;
-  const payload: Record<string, unknown> = {
-    model: ext.model,
-    messages,
-  };
-
-  // Card sampling params apply only when card explicitly enabled them; user overrides win
-  if (cardConfig.gen.enabled) {
-    for (const k of ['temperature', 'top_p', 'top_k', 'presence_penalty', 'frequency_penalty', 'max_tokens'] as const) {
-      if (cardConfig.gen[k] !== undefined) payload[k] = cardConfig.gen[k];
-    }
-    if (cardConfig.gen.reasoning_effort) {
-      payload.reasoning_effort = cardConfig.gen.reasoning_effort;
-    }
-  }
-  if (ext.temperature !== undefined) payload.temperature = ext.temperature;
-  if (ext.topP !== undefined) payload.top_p = ext.topP;
-  if (ext.maxTokens !== undefined) payload.max_tokens = ext.maxTokens;
-  if (ext.reasoningEffort) payload.reasoning_effort = ext.reasoningEffort;
-
-  const isDeepSeek = /api\.deepseek\.com|deepseek/i.test(`${ext.url} ${ext.model}`);
-  if (isDeepSeek) {
-    payload.thinking = { type: ext.thinkingEnabled ? 'enabled' : 'disabled' };
-    if (!ext.thinkingEnabled) {
-      delete payload.reasoning_effort;
-    }
-  }
-
-  return payload;
+  return buildSharedExternalApiPayload({
+    analyzerCfg: params.analyzerCfg,
+    messages: params.messages,
+    cardGen: params.cardConfig.gen,
+  });
 }
 
 export interface ExternalTaskExecutionResult {
@@ -295,6 +318,16 @@ export async function runExternalApiAnalyzerBatch(
     }
 
     const unlimited = analyzerCfg.unlimitedInputChars || params.cardConfig.unlimitedInputChars;
+    const totalOrdinal = countStoryOrdinals(turns, openingGreeting);
+    const summaryInput = resolveRubySummaryInput({
+      storage,
+      card: params.card,
+      cardConfig: params.cardConfig,
+      analyzerCfg,
+      storyKey: params.storyKey,
+      externalLorebooks,
+      currentOrdinal: totalOrdinal,
+    });
 
     for (const item of params.tasks) {
       const task = item.config;
@@ -314,8 +347,9 @@ export async function runExternalApiAnalyzerBatch(
           bookmark,
           customTags: params.cardConfig.customContentTags,
           task,
-          useMemorySummary: analyzerCfg.useMemorySummary,
+          useMemorySummary: summaryInput.useMemorySummary,
           unlimitedInputChars: unlimited,
+          shujukuSummary: summaryInput.shujukuSummary,
         });
 
         // Manual run resets bookmark if nothing unread so user can re-analyze cleanly
@@ -329,8 +363,9 @@ export async function runExternalApiAnalyzerBatch(
             bookmark: 0,
             customTags: params.cardConfig.customContentTags,
             task,
-            useMemorySummary: analyzerCfg.useMemorySummary,
+            useMemorySummary: summaryInput.useMemorySummary,
             unlimitedInputChars: unlimited,
+            shujukuSummary: summaryInput.shujukuSummary,
           });
         }
 
@@ -532,8 +567,19 @@ export function evaluateAnalyzerAfterTurnCommit(
   }
 
   // Pre-filter keyword scans & empty reads before queuing/spawning subagents
+  // Include resolved shujukuSummary so noWindowLimit lifts the 20-floor cap cleanly when TableDB is active
   const userName = config.userName || 'User';
   const unlimited = analyzerCfg.unlimitedInputChars || cardConfig.unlimitedInputChars;
+  const externalLorebooks = getActiveExternalLorebooks(storage);
+  const preSummaryInput = resolveRubySummaryInput({
+    storage,
+    card,
+    cardConfig,
+    analyzerCfg,
+    storyKey,
+    externalLorebooks,
+    currentOrdinal,
+  });
   const executable: Array<{ taskKey: string; config: AnalyzerTaskConfig }> = [];
 
   for (const item of due) {
@@ -546,8 +592,9 @@ export function evaluateAnalyzerAfterTurnCommit(
       bookmark,
       customTags: cardConfig.customContentTags,
       task: item.config,
-      useMemorySummary: analyzerCfg.useMemorySummary,
+      useMemorySummary: preSummaryInput.useMemorySummary,
       unlimitedInputChars: unlimited,
+      shujukuSummary: preSummaryInput.shujukuSummary,
     });
     if (inc.count === 0 || !inc.rawText) continue;
     const kw = checkKeywordScan(item.config, inc.rawText);
@@ -609,6 +656,125 @@ export function evaluateAnalyzerAfterTurnCommit(
   };
 }
 
+/**
+ * Unified post-commit background orchestrator called by `story_commit_turn`.
+ * Strictly enforces TableDB -> RUBY execution order whenever both are due on the same turn:
+ * - Both disabled: strict zero-footprint (0 reads, 0 writes, 0 calls).
+ * - external_api mode: runs a single sequential non-blocking Promise chain (`TableDB` then `RUBY`)
+ *   using `enqueueStoryWork` so RUBY always sees freshly updated DB snapshots.
+ * - subagent mode: prepends `table_db` jobs strictly BEFORE `ruby_archive` jobs in `pendingAnalyzerQueue`
+ *   (and `ruby_archive` builds its prompt lazily on dequeue so it reads the freshly committed DB!).
+ */
+export function evaluatePostCommitBackgroundWork(
+  storage: TavernStorage,
+  params: {
+    card: CharacterCard | null;
+    storyKey: string;
+    turns: StoryTurn[];
+  },
+): {
+  queuedCount: number;
+  mode: 'disabled' | 'external_api' | 'subagent';
+  subagentModel?: PeriodicAnalyzerSubagentModel;
+  tableDbCount: number;
+  rubyCount: number;
+  taskNames?: string[];
+} {
+  const config = storage.getConfig();
+  const dbCfg = resolveTableDatabaseConfig(config.tableDatabase);
+  const analyzerCfg = resolvePeriodicAnalyzerConfig(config.periodicAnalyzer);
+
+  // Strict zero-footprint fast path when both post-commit modules are disabled
+  if (!dbCfg.enabled && !analyzerCfg.enabled) {
+    return { queuedCount: 0, mode: 'disabled', tableDbCount: 0, rubyCount: 0 };
+  }
+
+  const dbPlan = dbCfg.enabled
+    ? planTableDbJobsForCommit(storage, {
+        card: params.card,
+        storyKey: params.storyKey,
+        turns: params.turns,
+      })
+    : { enabled: false, groups: [], subagentJobs: [] };
+
+  if (analyzerCfg.executor === 'external_api') {
+    const tableDbCount = dbPlan.groups.length;
+    if (tableDbCount > 0 && params.card) {
+      // Queue TableDB first on the story's serialized external work chain and re-plan lazily inside
+      // enqueueStoryWork so rapid back-to-back turns never double-process overlapping floors!
+      const cardRef = params.card;
+      void enqueueStoryWork(params.storyKey, async () => {
+        const latestStoryLog = new StoryLogStore(storage.rootDir);
+        const latestTurns = latestStoryLog.readTurns(params.storyKey);
+        const freshPlan = planTableDbJobsForCommit(storage, {
+          card: cardRef,
+          storyKey: params.storyKey,
+          turns: latestTurns,
+        });
+        if (freshPlan.groups.length === 0) return;
+        await runExternalApiTableDbGroups(storage, {
+          card: cardRef,
+          storyKey: params.storyKey,
+          groups: freshPlan.groups,
+        });
+      }).catch((err) => {
+        console.error('[TavernTableDB] External API update error:', err);
+      });
+    }
+
+    const rubyEval = analyzerCfg.enabled
+      ? evaluateAnalyzerAfterTurnCommit(storage, params)
+      : { queuedCount: 0, mode: 'disabled' as const, taskNames: [] as string[] };
+
+    const totalCount = tableDbCount + rubyEval.queuedCount;
+    return {
+      queuedCount: totalCount,
+      mode: totalCount > 0 ? 'external_api' : 'disabled',
+      tableDbCount,
+      rubyCount: rubyEval.queuedCount,
+      taskNames: [
+        ...dbPlan.groups.map((g) => `记忆库:${g.sheetNames.join('+')}`),
+        ...(rubyEval.taskNames ?? []),
+      ],
+    };
+  }
+
+  // Subagent executor: replace any stale undrained table_db jobs for this storyKey (deduplicate!)
+  // and prepend newly planned TableDB jobs strictly BEFORE RUBY jobs on the unified queue.
+  const now = Date.now();
+  if (dbPlan.subagentJobs.length > 0) {
+    const shared = storage.getSession(DEFAULT_SESSION_ID);
+    const existingFresh = (shared.pendingAnalyzerQueue ?? []).filter(
+      (j) => now - j.createdAt <= JOB_TTL_MS && j.storyKey === params.storyKey,
+    );
+    const plotJobs = existingFresh.filter((j) => j.kind === 'plot_plan');
+    const rubyJobs = existingFresh.filter((j) => (j.kind ?? 'ruby_archive') === 'ruby_archive');
+    shared.pendingAnalyzerQueue = [...plotJobs, ...dbPlan.subagentJobs, ...rubyJobs];
+    storage.saveSession(shared);
+  }
+
+  const rubyEval = analyzerCfg.enabled
+    ? evaluateAnalyzerAfterTurnCommit(storage, params)
+    : { queuedCount: 0, mode: 'disabled' as const, taskNames: [] as string[] };
+
+  const sharedAfter = storage.getSession(DEFAULT_SESSION_ID);
+  const totalQueued = (sharedAfter.pendingAnalyzerQueue ?? []).filter(
+    (j) => now - j.createdAt <= JOB_TTL_MS && j.storyKey === params.storyKey,
+  ).length;
+
+  return {
+    queuedCount: totalQueued,
+    mode: totalQueued > 0 ? 'subagent' : 'disabled',
+    subagentModel: analyzerCfg.subagentModel,
+    tableDbCount: dbPlan.subagentJobs.length,
+    rubyCount: rubyEval.taskNames?.length ?? 0,
+    taskNames: [
+      ...dbPlan.subagentJobs.map((j) => j.displayName),
+      ...(rubyEval.taskNames ?? []),
+    ],
+  };
+}
+
 export interface PoppedSubagentJobBundle {
   job: PendingAnalyzerTaskJob;
   systemMessage: string;
@@ -625,15 +791,19 @@ export function popAndBuildNextSubagentJob(
 ): PoppedSubagentJobBundle | null {
   const config = storage.getConfig();
   const analyzerCfg = resolvePeriodicAnalyzerConfig(config.periodicAnalyzer);
-  if (!analyzerCfg.enabled) {
-    return null;
-  }
+  const dbCfg = resolveTableDatabaseConfig(config.tableDatabase);
+  const plotActive = isPlotPlannerEffectivelyEnabled(config);
 
   const shared = storage.getSession(DEFAULT_SESSION_ID);
   const now = Date.now();
   const freshQueue = (shared.pendingAnalyzerQueue ?? []).filter(
     (j) => now - j.createdAt <= JOB_TTL_MS,
   );
+  // Zero-footprint fast exit when all 3 engines are OFF AND no explicit manual job was staged
+  const hasManualJob = freshQueue.some((j) => j.source === 'manual');
+  if (!analyzerCfg.enabled && !dbCfg.enabled && !plotActive && !hasManualJob) {
+    return null;
+  }
   if (freshQueue.length === 0) {
     if (shared.pendingAnalyzerQueue && shared.pendingAnalyzerQueue.length > 0) {
       shared.pendingAnalyzerQueue = undefined;
@@ -645,16 +815,18 @@ export function popAndBuildNextSubagentJob(
   // If a prior subagent job was interrupted/canceled before committing, record an audit log entry
   if (shared.activeAnalyzerJob) {
     const prev = shared.activeAnalyzerJob;
-    const prevState = loadOrCreateState(storage, prev.storyKey, prev.cardId);
-    appendRunLog(prevState, {
-      at: now,
-      taskKey: prev.taskKey,
-      displayName: prev.displayName,
-      ok: false,
-      executor: 'subagent',
-      reason: '上次分析中断未提交',
-    });
-    storage.saveStoryAnalyzerState(prev.storyKey, prevState);
+    if ((prev.kind ?? 'ruby_archive') === 'ruby_archive') {
+      const prevState = loadOrCreateState(storage, prev.storyKey, prev.cardId);
+      appendRunLog(prevState, {
+        at: now,
+        taskKey: prev.taskKey,
+        displayName: prev.displayName,
+        ok: false,
+        executor: 'subagent',
+        reason: '上次分析中断未提交',
+      });
+      storage.saveStoryAnalyzerState(prev.storyKey, prevState);
+    }
     shared.activeAnalyzerJob = undefined;
   }
 
@@ -664,6 +836,31 @@ export function popAndBuildNextSubagentJob(
 
   while (freshQueue.length > 0) {
     const job = freshQueue.shift()!;
+    const kind = job.kind ?? 'ruby_archive';
+
+    if (kind === 'plot_plan') {
+      if (!plotActive) continue;
+      const systemMessage = buildPlotPlanSubagentJobPrompt(storage, job, freshQueue.length);
+      if (!systemMessage) continue;
+      const updatedJob: PendingAnalyzerTaskJob = { ...job, createdAt: now };
+      shared.pendingAnalyzerQueue = freshQueue.length > 0 ? freshQueue : undefined;
+      shared.activeAnalyzerJob = updatedJob;
+      storage.saveSession(shared);
+      return { job: updatedJob, systemMessage, remainingAfterPop: freshQueue.length };
+    }
+
+    if (kind === 'table_db') {
+      if (!dbCfg.enabled && job.source !== 'manual') continue;
+      const systemMessage = buildTableDbSubagentJobPrompt(storage, job, freshQueue.length);
+      if (!systemMessage) continue;
+      const updatedJob: PendingAnalyzerTaskJob = { ...job, createdAt: now };
+      shared.pendingAnalyzerQueue = freshQueue.length > 0 ? freshQueue : undefined;
+      shared.activeAnalyzerJob = updatedJob;
+      storage.saveSession(shared);
+      return { job: updatedJob, systemMessage, remainingAfterPop: freshQueue.length };
+    }
+
+    if (!analyzerCfg.enabled && job.source !== 'manual') continue;
     const card = storage.getCard(job.cardId);
     const cardConfig = extractCardAnalyzerConfig(card);
     if (!card || !cardConfig) continue;
@@ -683,6 +880,18 @@ export function popAndBuildNextSubagentJob(
     const state = loadOrCreateState(storage, job.storyKey, card.id);
     const chatLorebook = storage.getChatAnalysisLorebook(job.storyKey);
     const unlimited = analyzerCfg.unlimitedInputChars || cardConfig.unlimitedInputChars;
+    const totalOrd = countStoryOrdinals(turns, openingGreeting);
+
+    // Lazily read latest TableDB snapshot on dequeue so same-turn TableDB -> RUBY sees fresh rows!
+    const summaryInput = resolveRubySummaryInput({
+      storage,
+      card,
+      cardConfig,
+      analyzerCfg,
+      storyKey: job.storyKey,
+      externalLorebooks,
+      currentOrdinal: totalOrd,
+    });
 
     let bookmark = state.bookmarks[job.taskKey] ?? 0;
     let inc = buildIncrementalRead({
@@ -693,8 +902,9 @@ export function popAndBuildNextSubagentJob(
       bookmark,
       customTags: cardConfig.customContentTags,
       task,
-      useMemorySummary: analyzerCfg.useMemorySummary,
+      useMemorySummary: summaryInput.useMemorySummary,
       unlimitedInputChars: unlimited,
+      shujukuSummary: summaryInput.shujukuSummary,
     });
     if ((inc.count === 0 || !inc.rawText) && job.source === 'manual') {
       bookmark = 0;
@@ -706,8 +916,9 @@ export function popAndBuildNextSubagentJob(
         bookmark: 0,
         customTags: cardConfig.customContentTags,
         task,
-        useMemorySummary: analyzerCfg.useMemorySummary,
+        useMemorySummary: summaryInput.useMemorySummary,
         unlimitedInputChars: unlimited,
+        shujukuSummary: summaryInput.shujukuSummary,
       });
     }
     if (inc.count === 0 || !inc.rawText) continue;
@@ -775,6 +986,7 @@ export function popAndBuildNextSubagentJob(
 
 export interface CommitSubagentAnalysisResult {
   ok: boolean;
+  jobKind?: 'ruby_archive' | 'table_db' | 'plot_plan';
   displayName?: string;
   outputKey?: string;
   sanitizedSummary?: string;
@@ -800,6 +1012,38 @@ export function commitSubagentAnalysisResult(
       ok: false,
       remainingCount,
       reason: `未找到匹配的分析任务 (${params.jobId || 'empty'})`,
+    };
+  }
+
+  const jobKind = job.kind ?? 'ruby_archive';
+  if (jobKind === 'plot_plan') {
+    const res = commitPlotPlanSubagentResult(storage, job, params.content, remainingCount);
+    const latestShared = storage.getSession(DEFAULT_SESSION_ID);
+    latestShared.activeAnalyzerJob = undefined;
+    storage.saveSession(latestShared);
+    return {
+      ok: res.ok,
+      jobKind: 'plot_plan',
+      displayName: res.displayName,
+      remainingCount: res.remainingCount,
+      sanitizedSummary:
+        res.recalledCodes.length > 0 ? `点名召回 ${res.recalledCodes.join(', ')}` : undefined,
+      reason: res.reason,
+    };
+  }
+
+  if (jobKind === 'table_db') {
+    const res = commitTableDbSubagentResult(storage, job, params.content, remainingCount);
+    shared.activeAnalyzerJob = undefined;
+    storage.saveSession(shared);
+    return {
+      ok: res.ok,
+      jobKind: 'table_db',
+      displayName: res.displayName,
+      remainingCount: res.remainingCount,
+      sanitizedSummary:
+        typeof res.appliedOps === 'number' ? `已应用 ${res.appliedOps} 项变更` : undefined,
+      reason: res.reason,
     };
   }
 
@@ -978,7 +1222,11 @@ export async function runManualAnalyzerTasks(
   }));
 
   const shared = storage.getSession(DEFAULT_SESSION_ID);
-  shared.pendingAnalyzerQueue = jobs;
+  // Preserve any queued table_db or plot_plan jobs instead of wiping them when starting a manual RUBY batch
+  const keptNonRuby = (shared.pendingAnalyzerQueue ?? []).filter(
+    (j) => now - j.createdAt <= JOB_TTL_MS && (j.kind ?? 'ruby_archive') !== 'ruby_archive',
+  );
+  shared.pendingAnalyzerQueue = [...keptNonRuby, ...jobs];
   // Clear any prior uncommitted active job & stale RP writer input when starting a fresh manual batch
   shared.activeAnalyzerJob = undefined;
   shared.pendingDirectorInput = undefined;
@@ -1082,6 +1330,8 @@ export interface AnalyzerStatusSnapshot {
   config: PeriodicAnalyzerConfig;
   hasExternalApiKey: boolean;
   hasCardConfig: boolean;
+  tableDbEnabled: boolean;
+  cardSummaryProvider: string;
   storyKey: string;
   activePresetId: string;
   presets: Array<{ id: string; name: string; description: string; taskCount: number }>;
@@ -1121,6 +1371,7 @@ export function buildAnalyzerStatusSnapshot(
 ): AnalyzerStatusSnapshot {
   const config = storage.getConfig();
   const analyzerCfg = resolvePeriodicAnalyzerConfig(config.periodicAnalyzer);
+  const tableDbEnabled = resolveTableDatabaseConfig(config.tableDatabase).enabled;
   const secrets = storage.getAnalyzerSecrets();
   const card = config.activeCardId ? storage.getCard(config.activeCardId) : null;
   const cardConfig = extractCardAnalyzerConfig(card);
@@ -1130,7 +1381,10 @@ export function buildAnalyzerStatusSnapshot(
   const shared = storage.getSession(DEFAULT_SESSION_ID);
   const now = Date.now();
   const pendingQueueCount = (shared.pendingAnalyzerQueue ?? []).filter(
-    (j) => now - j.createdAt <= JOB_TTL_MS && j.storyKey === storyKey,
+    (j) =>
+      now - j.createdAt <= JOB_TTL_MS &&
+      j.storyKey === storyKey &&
+      (j.kind ?? 'ruby_archive') === 'ruby_archive',
   ).length;
 
   const chatLorebook = card ? storage.getChatAnalysisLorebook(storyKey) : null;
@@ -1153,6 +1407,8 @@ export function buildAnalyzerStatusSnapshot(
       config: analyzerCfg,
       hasExternalApiKey: Boolean(secrets.externalApiKey),
       hasCardConfig: false,
+      tableDbEnabled,
+      cardSummaryProvider: '',
       storyKey,
       activePresetId: '',
       presets: [],
@@ -1219,6 +1475,8 @@ export function buildAnalyzerStatusSnapshot(
     config: analyzerCfg,
     hasExternalApiKey: Boolean(secrets.externalApiKey),
     hasCardConfig: true,
+    tableDbEnabled,
+    cardSummaryProvider: cardConfig.summaryProvider || '',
     storyKey,
     activePresetId: preset.id,
     presets: cardConfig.presets.map((p) => ({

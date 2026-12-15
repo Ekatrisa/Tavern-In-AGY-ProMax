@@ -54,6 +54,14 @@ export interface TavernHelperScript {
   button?: { enabled: boolean; buttons: TavernHelperScriptButton[] };
 }
 
+import type {
+  MemoryLongTermMode,
+  PendingPlotPlan,
+  PlotPlannerConfig,
+  TableDatabaseConfig,
+} from './table-db-types.js';
+export * from './table-db-types.js';
+
 export interface CharacterCard {
   id: string;
   name: string;
@@ -187,6 +195,8 @@ export interface MemoryPluginConfig {
   customPrompt?: string;
   /** How <memory_summary> is displayed in the side-pane reader: 'fold' (collapsible chip) or 'hide' */
   summaryDisplayMode?: 'fold' | 'hide';
+  /** Long-term memory strategy for floors outside recentFullFloors */
+  longTermMode?: MemoryLongTermMode;
 }
 
 export interface PendingForkContext {
@@ -289,6 +299,8 @@ export interface SessionRuntime {
   pendingAnalyzerQueue?: PendingAnalyzerTaskJob[];
   /** Currently popped job being executed by an active story-analyzer subagent */
   activeAnalyzerJob?: PendingAnalyzerTaskJob;
+  /** Pre-generation QRF plot plan staged for the upcoming story-writer SessionStart */
+  pendingPlotPlan?: PendingPlotPlan;
 }
 
 export type PeriodicAnalyzerExecutor = 'subagent' | 'external_api';
@@ -308,6 +320,8 @@ export interface PeriodicAnalyzerExternalApiConfig {
   reasoningEffort?: 'low' | 'medium' | 'high' | '';
 }
 
+export type PeriodicAnalyzerSummarySource = 'auto' | 'off' | 'memory_summary' | 'table_db';
+
 export interface PeriodicAnalyzerConfig {
   /** Master enable switch for card-embedded periodic analyzer configs (e.g. RUBY v3) */
   enabled: boolean;
@@ -323,6 +337,8 @@ export interface PeriodicAnalyzerConfig {
   respectCardFraming: boolean;
   /** Replace older story turns with TavernInAGY memorySummary when available (default false) */
   useMemorySummary: boolean;
+  /** Unified summary data source ('auto' | 'off' | 'memory_summary' | 'table_db') */
+  summarySource?: PeriodicAnalyzerSummarySource;
   /** Disable the 200,000-character incremental body cap (default false) */
   unlimitedInputChars: boolean;
   /** Per-card selected analyzer preset override (`cardId -> presetId`) */
@@ -333,8 +349,12 @@ export interface PeriodicAnalyzerSecrets {
   externalApiKey?: string;
 }
 
+export type BackgroundAnalyzerJobKind = 'ruby_archive' | 'table_db' | 'plot_plan';
+
 export interface PendingAnalyzerTaskJob {
   jobId: string;
+  /** Unified background job kind (defaults to 'ruby_archive' for backward compatibility) */
+  kind?: BackgroundAnalyzerJobKind;
   storyKey: string;
   cardId: string;
   presetId: string;
@@ -343,6 +363,21 @@ export interface PendingAnalyzerTaskJob {
   source: 'auto' | 'manual';
   endOrdinal: number;
   createdAt: number;
+  /** TableDB batch payload when kind === 'table_db' */
+  tableGroup?: {
+    groupId: number;
+    sheetKeys: string[];
+    sheetNames: string[];
+    startOrdinal: number;
+    endOrdinal: number;
+    batchSize: number;
+    contextDepth: number;
+  };
+  /** QRF plot-planner payload when kind === 'plot_plan' */
+  plotRequest?: {
+    userInput: string;
+    inputHash: string;
+  };
 }
 
 export type ImProvider = 'telegram' | 'feishu' | 'discord' | 'matrix';
@@ -570,6 +605,10 @@ export interface TavernConfig {
   imBridge?: ImBridgeConfig;
   /** Periodic character/worldbook background analyzer configuration (compatible with card-embedded RUBY configs) */
   periodicAnalyzer?: PeriodicAnalyzerConfig;
+  /** Structured multi-sheet memory database (clean-room shujuku compatible) */
+  tableDatabase?: TableDatabaseConfig;
+  /** Pre-generation QRF plot planner configuration (requires directorMode) */
+  plotPlanner?: PlotPlannerConfig;
 }
 
 export function createDefaultImOutputFormat(): ImOutputFormatConfig {
@@ -765,6 +804,7 @@ export function createDefaultPeriodicAnalyzerConfig(): PeriodicAnalyzerConfig {
     enableSanitizer: true,
     respectCardFraming: true,
     useMemorySummary: false,
+    summarySource: 'auto',
     unlimitedInputChars: false,
     activePresetByCard: {},
   };
@@ -813,6 +853,15 @@ export function resolvePeriodicAnalyzerConfig(
     enableSanitizer: partial.enableSanitizer ?? def.enableSanitizer,
     respectCardFraming: partial.respectCardFraming ?? def.respectCardFraming,
     useMemorySummary: Boolean(partial.useMemorySummary),
+    summarySource:
+      partial.summarySource === 'off' ||
+      partial.summarySource === 'memory_summary' ||
+      partial.summarySource === 'table_db' ||
+      partial.summarySource === 'auto'
+        ? partial.summarySource
+        : partial.useMemorySummary
+          ? 'memory_summary'
+          : 'auto',
     unlimitedInputChars: Boolean(partial.unlimitedInputChars),
     activePresetByCard:
       partial.activePresetByCard && typeof partial.activePresetByCard === 'object'

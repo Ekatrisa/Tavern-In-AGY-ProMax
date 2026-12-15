@@ -66,6 +66,7 @@ export interface AnalyzerGenParams {
 export interface NormalizedCardAnalyzerConfig {
   charName: string;
   customContentTags: string[];
+  summaryProvider: '' | 'littlewhitebox' | 'shujuku' | 'yuzuki' | 'baibaibook';
   unlimitedInputChars: boolean;
   presets: AnalyzerPresetConfig[];
   activePresetId: string;
@@ -278,9 +279,19 @@ export function normalizeAnalyzerConfigData(raw: unknown): NormalizedCardAnalyze
     ? requestedActive
     : presets[0].id;
 
+  const rawProvider = String(data.summaryProvider ?? '').trim();
+  const summaryProvider =
+    rawProvider === 'littlewhitebox' ||
+    rawProvider === 'shujuku' ||
+    rawProvider === 'yuzuki' ||
+    rawProvider === 'baibaibook'
+      ? rawProvider
+      : '';
+
   return {
     charName: String(data.charName ?? '').trim(),
     customContentTags: asStringArray(data.customContentTags),
+    summaryProvider,
     unlimitedInputChars: data.unlimitedInputChars === true,
     presets,
     activePresetId,
