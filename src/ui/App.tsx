@@ -344,6 +344,7 @@ export function AppView() {
   }, [helperNotice]);
   const [enhancedConfirmOpen, setEnhancedConfirmOpen] = useState(false);
   const [enhancedConfirmBusy, setEnhancedConfirmBusy] = useState(false);
+  const [subagentSwitching, setSubagentSwitching] = useState(false);
   const enhancedConfirmDialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     if (enhancedConfirmOpen && enhancedConfirmDialog.current && !enhancedConfirmDialog.current.open) {
@@ -799,6 +800,48 @@ export function AppView() {
       if (options?.throwOnError) throw err;
       setStatusMsg(`操作失败: ${String(err)}`);
       return undefined;
+    }
+  }
+
+  async function handleSelectDirectorSubagent(raw: string): Promise<void> {
+    const currentType: 'self' | 'story-writer' | 'story-writer-enhanced' =
+      data?.config.directorSubagentType === 'self'
+        ? 'self'
+        : data?.config.directorSubagentType === 'story-writer-enhanced'
+          ? 'story-writer-enhanced'
+          : 'story-writer';
+    const nextType: 'self' | 'story-writer' | 'story-writer-enhanced' =
+      raw === 'self'
+        ? 'self'
+        : raw === 'story-writer-enhanced'
+          ? 'story-writer-enhanced'
+          : 'story-writer';
+    if (nextType === currentType || subagentSwitching || enhancedConfirmBusy || Boolean(pendingSend)) {
+      return;
+    }
+    if (
+      nextType === 'story-writer-enhanced' &&
+      !data?.config.enhancedSubagentAcknowledged
+    ) {
+      setEnhancedConfirmOpen(true);
+      return;
+    }
+    setSubagentSwitching(true);
+    try {
+      const ok = await callTool('story_app_update_config', {
+        directorSubagentType: nextType,
+      });
+      setStatusMsg(
+        ok
+          ? nextType === 'self'
+            ? '已切换为内置 self 子智能体'
+            : nextType === 'story-writer-enhanced'
+              ? '已切换为加强版子智能体（内置破甲词 · 同步联动写作与分析子体）'
+              : '已切换为插件 story-writer 纯净子智能体（默认）'
+          : '切换写作子智能体类型失败，请查看下方错误提示',
+      );
+    } finally {
+      setSubagentSwitching(false);
     }
   }
 
@@ -2828,12 +2871,12 @@ export function AppView() {
               </button>
             </div>
 
-            <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, alignItems: 'center' }}>
+            <div className="composer-toolbar">
+              <div className="composer-toolbar-group">
                 {activeCard && (data.chatSlots?.length ?? 0) > 0 && (
                   <select
-                    className="input"
-                    style={{ padding: '2px 6px', fontSize: 11, height: 24, width: 'auto', minWidth: 96 }}
+                    className="input composer-tool-select"
+                    style={{ minWidth: 96 }}
                     value={data.activeChatSlot || 'default'}
                     disabled={Boolean(pendingSend)}
                     onChange={(e) =>
@@ -2852,8 +2895,7 @@ export function AppView() {
                 )}
                 {activeCard && (
                   <button
-                    className="btn btn-xs"
-                    style={{ whiteSpace: 'nowrap' }}
+                    className="btn composer-tool-btn"
                     disabled={Boolean(pendingSend)}
                     onClick={async () => {
                       await callTool('story_app_new_chat_slot', {});
@@ -2866,8 +2908,7 @@ export function AppView() {
                 )}
                 {activeCard && (
                   <label
-                    className="btn btn-xs"
-                    style={{ whiteSpace: 'nowrap', cursor: 'pointer' }}
+                    className={`btn composer-tool-btn${pendingSend ? ' is-disabled' : ''}`}
                     title="导入 SillyTavern 导出的 .jsonl 聊天记录（当前存档非空时自动创建新存档，绝不覆盖旧记录）"
                   >
                     导入ST记录
@@ -2881,8 +2922,7 @@ export function AppView() {
                   </label>
                 )}
                 <button
-                  className="btn btn-xs"
-                  style={{ whiteSpace: 'nowrap' }}
+                  className="btn composer-tool-btn"
                   disabled={!canMessage || rollingBack || Boolean(pendingSend) || (data.storyTurns?.length ?? 0) === 0}
                   onClick={() => prepareReplay(data.storyTurns.at(-1))}
                   title={canMessage ? '撤回最新一楼并将原指令填回输入框，按 Enter 重发' : '在已绑定对话的可写酒馆中重发'}
@@ -2891,10 +2931,23 @@ export function AppView() {
                 </button>
               </div>
 
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, alignItems: 'center' }}>
+              <div className="composer-toolbar-group">
+                <select
+                  className="input composer-tool-select"
+                  aria-label="写作子智能体类型"
+                  value={data.config.directorSubagentType ?? 'story-writer'}
+                  disabled={Boolean(pendingSend) || enhancedConfirmBusy || subagentSwitching}
+                  onChange={(e) => {
+                    void handleSelectDirectorSubagent(e.target.value);
+                  }}
+                  title="切换写作子智能体（同步联动后台分析子体）：纯净默认版 / 加强破甲版 / 内置 self"
+                >
+                  <option value="story-writer">子体：纯净</option>
+                  <option value="story-writer-enhanced">子体：加强</option>
+                  <option value="self">子体：self</option>
+                </select>
                 <button
-                  className="btn btn-xs"
-                  style={{ whiteSpace: 'nowrap' }}
+                  className="btn composer-tool-btn"
                   onClick={() =>
                     callTool('story_app_update_config', {
                       enableRegexBeautify: !enableRegexBeautify,
@@ -4572,33 +4625,9 @@ export function AppView() {
                     className="input"
                     style={{ width: 'auto', minWidth: 210, flexShrink: 0 }}
                     value={data.config.directorSubagentType ?? 'story-writer'}
-                    onChange={async (e) => {
-                      const raw = e.target.value;
-                      const nextType: 'self' | 'story-writer' | 'story-writer-enhanced' =
-                        raw === 'self'
-                          ? 'self'
-                          : raw === 'story-writer-enhanced'
-                            ? 'story-writer-enhanced'
-                            : 'story-writer';
-                      if (
-                        nextType === 'story-writer-enhanced' &&
-                        !data.config.enhancedSubagentAcknowledged
-                      ) {
-                        setEnhancedConfirmOpen(true);
-                        return;
-                      }
-                      const ok = await callTool('story_app_update_config', {
-                        directorSubagentType: nextType,
-                      });
-                      setStatusMsg(
-                        ok
-                          ? nextType === 'self'
-                            ? '已切换为内置 self 子智能体'
-                            : nextType === 'story-writer-enhanced'
-                              ? '已切换为加强版子智能体（内置破甲词 · 同步联动写作与分析子体）'
-                              : '已切换为插件 story-writer 纯净子智能体（默认）'
-                          : '切换写作子智能体类型失败，请查看下方错误提示',
-                      );
+                    disabled={Boolean(pendingSend) || enhancedConfirmBusy || subagentSwitching}
+                    onChange={(e) => {
+                      void handleSelectDirectorSubagent(e.target.value);
                     }}
                   >
                     <option value="story-writer">插件 story-writer（默认 · 纯净隔离）</option>
