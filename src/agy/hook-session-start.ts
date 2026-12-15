@@ -1,4 +1,6 @@
 import { isDirectMain } from './is-direct-main.js';
+import { activePersonaSignature, readTurnPersona } from '../core/user-personas.js';
+import { formatTurnHandoff, formatWriterDispatch } from '../core/story-turn-handoff.js';
 import { TavernStorage } from '../core/storage.js';
 import { assembleSessionStart, splitIntoInjectChunks } from '../core/prompt-assembler.js';
 import { hasEjsInAssets, initEjsSandbox } from '../core/ejs-engine.js';
@@ -30,9 +32,10 @@ import {
 
 export interface SessionStartInput {
   conversationId?: string;
+  rootConversationId?: string;
+  lastUserInput?: string;
   workspacePaths?: string[];
   transcriptPath?: string;
-  lastUserInput?: string;
   modelName?: string;
 }
 
@@ -52,7 +55,7 @@ export function handleSessionStart(
   payload: SessionStartInput,
   storage = new TavernStorage(),
 ): HookOutput {
-  const config = storage.getConfig();
+  let config = storage.getConfig();
 
   if (!config.enabled || !config.activeCardId) {
     return {};
@@ -72,6 +75,8 @@ export function handleSessionStart(
   const session = storage.getSession(convId);
   // Sync latest live state & MVU statData written by MCP server ('default' shared store)
   let pendingDirectorInput = '';
+  let turnId: string | undefined;
+  let hostBoundWriter = false;
   let scriptInjectedPrompts: ScriptInjectedPrompt[] | undefined;
   const shared = convId === 'default' ? session : storage.getSession('default');
   if (convId !== 'default') {
@@ -145,6 +150,10 @@ export function handleSessionStart(
   if (config.directorMode) {
     if (!hasFreshDirectorInput) {
       if (shared.pendingDirectorInput || shared.pendingDirectorScriptPrompts) {
+        if (shared.pendingDirectorInput && shared.pendingDirectorInput === shared.lastUserInputForCommit) {
+          shared.lastUserInputForCommit = undefined;
+          shared.lastTurnPersona = undefined;
+        }
         shared.pendingDirectorInput = undefined;
         shared.pendingDirectorInputAt = undefined;
         shared.pendingDirectorScriptPrompts = undefined;
@@ -158,12 +167,32 @@ export function handleSessionStart(
       }
       return {};
     }
+    const rootId = payload.rootConversationId;
+    const originId = shared.directorOriginConversationId;
+    const id = shared.lastIssuedCommitId;
+    const hasMarker = payload.lastUserInput?.startsWith('[Tavern RP dispatch: ');
+    // Real modern host metadata must match this dispatch's root and distinguish the child.
+    // A marked call from an earlier round is rejected, never retagged with the current ID.
+    if (rootId && originId && (rootId !== originId || convId === rootId)) return {};
+    if (hasMarker && (!id || payload.lastUserInput?.trim() !== formatWriterDispatch(id))) return {};
+    if (session.isWriterSubagent) return {};
     pendingDirectorInput = shared.pendingDirectorInput!;
+    const dispatchedPersona = pendingDirectorInput === shared.lastUserInputForCommit
+      ? readTurnPersona(shared, resolveStoryKey(card.id, config.activeChatSlots?.[card.id])) : undefined;
+    if (dispatchedPersona) {
+      turnId = shared.lastIssuedCommitId;
+      if (turnId && rootId && rootId === originId && convId !== rootId && hasMarker) {
+        session.writerTurnBinding = { turnId, rootConversationId: rootId };
+        hostBoundWriter = true;
+      }
+      config = { ...config, userName: dispatchedPersona.userName, userPersona: dispatchedPersona.userPersona };
+    }
     scriptInjectedPrompts = shared.pendingDirectorScriptPrompts;
     shared.pendingDirectorInput = undefined;
     shared.pendingDirectorInputAt = undefined;
     shared.stagedSidePaneInput = undefined;
     shared.stagedSidePaneInputAt = undefined;
+    shared.stagedSubmissionId = undefined;
     shared.pendingDirectorScriptPrompts = undefined;
     shared.stagedScriptPrompts = undefined;
     shared.stagedScriptPromptsAt = undefined;
@@ -187,6 +216,7 @@ export function handleSessionStart(
       shared.pendingDirectorInputAt = undefined;
       shared.stagedSidePaneInput = undefined;
       shared.stagedSidePaneInputAt = undefined;
+      shared.stagedSubmissionId = undefined;
       shared.pendingDirectorScriptPrompts = undefined;
       if (config.statelessPerTurn) {
         shared.stagedScriptPrompts = undefined;
@@ -253,7 +283,7 @@ export function handleSessionStart(
     resumedStoryBlock = storyLog.formatForForkResume(
       pendingFork.turns,
       card.name,
-      config.userName || 'User',
+      config.legacyUserName || config.userName || 'User',
       {
         maxContextTokens: 150_000,
         memoryPlugin: config.memoryPlugin,
@@ -273,7 +303,7 @@ export function handleSessionStart(
       resumedStoryBlock = storyLog.formatForForkResume(
         existingTurns,
         card.name,
-        config.userName || 'User',
+        config.legacyUserName || config.userName || 'User',
         {
           maxContextTokens: 150_000,
           memoryPlugin: config.memoryPlugin,
@@ -320,7 +350,10 @@ export function handleSessionStart(
   session.variables = bundle.variables;
   session.statData = bundle.statData;
   session.sessionStartCardId = card.id;
+  session.sessionStartStoryKey = resolveStoryKey(card.id, config.activeChatSlots?.[card.id]);
+  session.sessionStartContextEpoch = shared.storyContextEpoch;
   session.sessionStartPresetId = preset?.id ?? '';
+  session.sessionStartPersonaSignature = activePersonaSignature(config);
   if (config.enablePostHistoryInjection) {
     session.lastPostHistoryTurn = session.turnCount + 1;
   }
@@ -344,7 +377,13 @@ export function handleSessionStart(
     }
   }
 
-  const chunks = splitIntoInjectChunks(bundle.systemMessage, 20480);
+  const handoff = turnId
+    ? hostBoundWriter
+      ? `The host normally attaches this turn ID. Omit it on the first tool call. Only if the hook was unavailable and this exact turn is still active, use its fixed fallback: ${turnId}. Do not retry a stale reply.`
+      : formatTurnHandoff(turnId)
+    : '';
+  const systemMessage = [bundle.systemMessage, handoff].filter(Boolean).join('\n\n');
+  const chunks = splitIntoInjectChunks(systemMessage, 20480);
   if (chunks.length === 0) {
     return {};
   }
@@ -359,7 +398,7 @@ export function handleSessionStart(
 }
 
 async function warmupEjsIfNeeded(storage: TavernStorage): Promise<void> {
-  const config = storage.getConfig();
+  let config = storage.getConfig();
   if (!config.enabled || !config.activeCardId) return;
   const card = storage.getCard(config.activeCardId);
   if (!card) return;

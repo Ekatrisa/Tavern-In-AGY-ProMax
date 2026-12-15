@@ -7,6 +7,18 @@
         "timeout": 20
       }
     ],
+    "PreToolUse": [
+      {
+        "matcher": "call_mcp_tool|mcp_tavern-in-agy_tavern-in-agy_story_commit_turn",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./dist/agy/hook-pre-tool-use.js",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
     "PreInvocation": [
       {
         "type": "command",

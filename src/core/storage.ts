@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { readUserPersonas } from './user-personas.js';
 import {
   createDefaultConfig,
   createDefaultState,
@@ -192,6 +193,10 @@ export class TavernStorage {
 
   saveConfig(patch: Partial<TavernConfig>): TavernConfig {
     const merged = { ...this.getConfig(), ...patch };
+    if (merged.userPersonas && !patch.userPersonas && (patch.userName !== undefined || patch.userPersona !== undefined)) {
+      // A legacy caller updated only the scalar projection; keep its selected profile in sync.
+      merged.userPersonas = readUserPersonas(merged);
+    }
     writeJsonAtomic(this.subPath('config.json'), merged);
     return merged;
   }

@@ -196,8 +196,8 @@ export interface FloorWindowSplit<T = StoryTurn> {
   summarizedFloorCount: number;
 }
 
-export function countStoryFloors(turns: ReadonlyArray<{ userMessage?: string }>): number {
-  return turns.reduce((count, turn) => count + (turn.userMessage ? 2 : 1), 0);
+export function countStoryFloors(turns: ReadonlyArray<{ userMessage?: string; userOnly?: true }>): number {
+  return turns.reduce((count, turn) => count + (turn.userMessage ? 1 : 0) + (turn.userOnly ? 0 : 1), 0);
 }
 
 /**
@@ -205,7 +205,7 @@ export function countStoryFloors(turns: ReadonlyArray<{ userMessage?: string }>)
  * For example, `recentFullFloors = 10` keeps the latest 5 complete turns (5 user + 5 assistant floors);
  * `recentFullFloors = 7` keeps the latest 3 complete turns (6 floors) + the 4th-from-last assistant floor (1 floor).
  */
-export function splitTurnsByRecentFloors<T extends { userMessage?: string }>(
+export function splitTurnsByRecentFloors<T extends { userMessage?: string; userOnly?: true }>(
   turns: T[],
   recentFullFloors: number,
 ): FloorWindowSplit<T> {
@@ -224,9 +224,11 @@ export function splitTurnsByRecentFloors<T extends { userMessage?: string }>(
       continue;
     }
 
-    // Assistant narrative occupies the latest floor of this turn
-    remaining -= 1;
-    fullFloorCount += 1;
+    // A player-only imported record has no assistant floor to count.
+    if (!turn.userOnly) {
+      remaining -= 1;
+      fullFloorCount += 1;
+    }
 
     let includeUserFull = false;
     if (turn.userMessage) {

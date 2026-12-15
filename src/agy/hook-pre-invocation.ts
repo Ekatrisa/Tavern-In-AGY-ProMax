@@ -1,4 +1,6 @@
 import { isDirectMain } from './is-direct-main.js';
+import { activePersonaSignature } from '../core/user-personas.js';
+import { beginTurnHandoff, clearTurnHandoff, formatTurnHandoff, formatWriterDispatch } from '../core/story-turn-handoff.js';
 import { publishRuntimeDataDirPointer, TavernStorage } from '../core/storage.js';
 import {
   assemblePreInvocation,
@@ -53,7 +55,7 @@ async function readStdin(): Promise<string> {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-const SIDE_PANE_PLACEHOLDER_RE = /^第\s*#\d+\s*楼\s*·\s*开始演绎$/;
+const SIDE_PANE_PLACEHOLDER_RE = /^第\s*#\d+\s*楼\s*·\s*开始演绎(?: \[([0-9a-f-]{36})\])?$/;
 
 function isSidePanePlaceholder(text: string): boolean {
   return SIDE_PANE_PLACEHOLDER_RE.test(text.trim());
@@ -82,8 +84,9 @@ export function handlePreInvocation(
       session.rpModeActive = false;
       storage.saveSession(session);
       const sharedOnUnbind = convId === 'default' ? session : storage.getSession('default');
-      if (sharedOnUnbind.activeRpConversationId === convId) {
-        sharedOnUnbind.activeRpConversationId = undefined;
+      if (sharedOnUnbind.activeRpConversationId === convId || convId === 'default') {
+        if (sharedOnUnbind.activeRpConversationId === convId) sharedOnUnbind.activeRpConversationId = undefined;
+        clearTurnHandoff(sharedOnUnbind);
         storage.saveSession(sharedOnUnbind);
       }
     } else {
@@ -105,6 +108,7 @@ export function handlePreInvocation(
       ) {
         sharedOnBind.stagedSidePaneInput = undefined;
         sharedOnBind.stagedSidePaneInputAt = undefined;
+        sharedOnBind.stagedSubmissionId = undefined;
         sharedOnBind.stagedScriptPrompts = undefined;
         sharedOnBind.stagedScriptPromptsAt = undefined;
         dirtyShared = true;
@@ -199,6 +203,7 @@ export function handlePreInvocation(
     ) {
       shared.stagedSidePaneInput = undefined;
       shared.stagedSidePaneInputAt = undefined;
+      shared.stagedSubmissionId = undefined;
       shared.stagedScriptPrompts = undefined;
       shared.stagedScriptPromptsAt = undefined;
       storage.saveSession(shared);
@@ -208,6 +213,12 @@ export function handlePreInvocation(
 
   // Deduplicate multiple model invocations ONLY within the SAME user turn (explicit invocationNum > 1),
   // so sending the same short message (e.g. "继续") across consecutive turns never drops pendingDirectorInput.
+  const placeholder = SIDE_PANE_PLACEHOLDER_RE.exec(lastUserInput);
+  const submissionId = placeholder?.[1];
+  const hasFreshStagedInput = Boolean(placeholder && shared.stagedSidePaneInput &&
+    shared.stagedSubmissionId === submissionId && Date.now() - (shared.stagedSidePaneInputAt ?? 0) <= 300_000);
+  // A late or canceled sidebar wakeup must never pick up a newer staged message.
+  if (submissionId && (!config.directorMode || !hasFreshStagedInput)) return {};
   const inputHash = hashText(lastUserInput);
   if (
     session.lastUserInputHash === inputHash &&
@@ -222,11 +233,7 @@ export function handlePreInvocation(
   // with a 5-min TTL so the spawned story-writer subagent's SessionStart unlocks and injects full context.
   if (config.directorMode) {
     const currentUserStepStamp = readLastUserInputStamp(payload.transcriptPath);
-    const isFromSidePanePlaceholder = isSidePanePlaceholder(lastUserInput);
-    const hasFreshStagedInput =
-      isFromSidePanePlaceholder &&
-      Boolean(shared.stagedSidePaneInput) &&
-      Date.now() - (shared.stagedSidePaneInputAt ?? 0) <= 300_000;
+    const isFromSidePanePlaceholder = Boolean(placeholder);
 
     // 1. Exact same-turn deduplication via transcript USER_INPUT step stamp:
     // suppresses ALL follow-up PreInvocation calls within the same user turn
@@ -258,12 +265,8 @@ export function handlePreInvocation(
     //   return {} cleanly.
     const sameInputAsLast = session.lastUserInputHash === inputHash;
     if (sameInputAsLast && !hasFreshStagedInput) {
-      if (shared.directorTurnState === 'dispatched') {
-        if (!shared.pendingDirectorInput) {
-          // Writer already claimed pendingDirectorInput and exited without committing -> reset to idle
-          shared.directorTurnState = 'idle';
-          storage.saveSession(shared);
-        }
+      if (shared.directorTurnState === 'dispatched' &&
+          Date.now() - (shared.lastTurnPersona?.startedAt ?? shared.pendingDirectorInputAt ?? 0) <= 300_000) {
         return {};
       }
       if (shared.directorTurnState === 'committed') {
@@ -370,7 +373,6 @@ export function handlePreInvocation(
       const staged = shared.stagedSidePaneInput!;
       shared.pendingDirectorInput = staged;
       shared.pendingDirectorInputAt = shared.stagedSidePaneInputAt ?? Date.now();
-      shared.lastUserInputForCommit = staged;
       const hasFreshScriptPrompts =
         Array.isArray(shared.stagedScriptPrompts) &&
         shared.stagedScriptPrompts.length > 0 &&
@@ -384,12 +386,12 @@ export function handlePreInvocation(
       if (shared.stagedSidePaneInput || shared.stagedSidePaneInputAt || shared.stagedScriptPrompts || shared.stagedScriptPromptsAt) {
         shared.stagedSidePaneInput = undefined;
         shared.stagedSidePaneInputAt = undefined;
+        shared.stagedSubmissionId = undefined;
         shared.stagedScriptPrompts = undefined;
         shared.stagedScriptPromptsAt = undefined;
       }
       shared.pendingDirectorInput = lastUserInput;
       shared.pendingDirectorInputAt = Date.now();
-      shared.lastUserInputForCommit = lastUserInput;
       shared.pendingDirectorScriptPrompts = undefined;
       shared.lastTurnSource = 'chat';
       shared.lastTurnImTarget = undefined;
@@ -398,6 +400,9 @@ export function handlePreInvocation(
     if (convId !== 'default') {
       shared.activeRpConversationId = convId;
     }
+    const turnId = beginTurnHandoff(shared, config, resolveStoryKey(card.id, config.activeChatSlots?.[card.id]), shared.pendingDirectorInput);
+    shared.directorOriginConversationId = convId;
+    shared.activeSubmissionId = hasFreshStagedInput ? submissionId : undefined;
     shared.directorTurnState = 'dispatched';
     shared.directorCommittedAt = undefined;
     session.lastUserInputHash = inputHash;
@@ -417,7 +422,7 @@ export function handlePreInvocation(
             {
               systemMessage: {
                 systemMessage:
-                  `[Story Director · Two-Stage Plot + Turn Router] Step 1: Run pre-generation plot planning via call_mcp_tool(ServerName="tavern-in-agy_tavern-in-agy", ToolName="story_get_state", Arguments={"runPlotPlan": true}). Step 2: Immediately delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer", Prompt="开始，本轮所有输出内容均通过调用 story_commit_turn 完整包裹并提交至侧边栏。"), wait for completion, clean up the subagent, and reply with only the 1-line floor index.`,
+                  `[Story Director · Two-Stage Plot + Turn Router] Step 1: Run pre-generation plot planning via call_mcp_tool(ServerName="tavern-in-agy_tavern-in-agy", ToolName="story_get_state", Arguments={"runPlotPlan": true}). Step 2: Immediately delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer", Prompt=${JSON.stringify(formatWriterDispatch(turnId))}), wait for completion, clean up the subagent, and reply with only the 1-line floor index.`,
               },
             },
           ],
@@ -434,7 +439,7 @@ export function handlePreInvocation(
           {
             systemMessage: {
               systemMessage:
-                `[Story Director · Two-Stage Plot + Turn Router] Step 1: Dispatch \`story-analyzer\` via invoke_subagent(TypeName="story-analyzer", Role="Story Plot Planner", Model="${analyzerCfg.subagentModel}", Prompt="${ANALYZER_PROMPT_MARKER} 执行前置剧情规划并通过 story_update_state 提交结果。"), wait for completion, and immediately kill that subagent. Step 2: Immediately delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer", Prompt="开始，本轮所有输出内容均通过调用 story_commit_turn 完整包裹并提交至侧边栏。"), wait for completion, clean up the subagent, and reply with only the 1-line floor index.`,
+                `[Story Director · Two-Stage Plot + Turn Router] Step 1: Dispatch \`story-analyzer\` via invoke_subagent(TypeName="story-analyzer", Role="Story Plot Planner", Model="${analyzerCfg.subagentModel}", Prompt="${ANALYZER_PROMPT_MARKER} 执行前置剧情规划并通过 story_update_state 提交结果。"), wait for completion, and immediately kill that subagent. Step 2: Immediately delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer", Prompt=${JSON.stringify(formatWriterDispatch(turnId))}), wait for completion, clean up the subagent, and reply with only the 1-line floor index.`,
             },
           },
         ],
@@ -445,7 +450,7 @@ export function handlePreInvocation(
         {
           systemMessage: {
             systemMessage:
-              `[Story Director · Turn Router] Delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer", Prompt="开始，本轮所有输出内容均通过调用 story_commit_turn 完整包裹并提交至侧边栏。"), wait for completion, clean up the subagent, and reply with only the 1-line floor index.`,
+              `[Story Director · Turn Router] Delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer", Prompt=${JSON.stringify(formatWriterDispatch(turnId))}), wait for completion, clean up the subagent, and reply with only the 1-line floor index.`,
           },
         },
       ],
@@ -464,13 +469,13 @@ export function handlePreInvocation(
     .map((id) => storage.getLorebook(id))
     .filter((b): b is Lorebook => b !== null);
 
-  const activeSlotForPre = config.activeChatSlots?.[card.id] || 'default';
-  const storyKeyForPre = resolveStoryKey(card.id, activeSlotForPre);
+  const activeSlot = config.activeChatSlots?.[card.id] || 'default';
+  const storyKey = resolveStoryKey(card.id, activeSlot);
   const chatAnalysisLorebook = analyzerEnabled
-    ? storage.getChatAnalysisLorebook(storyKeyForPre)
+    ? storage.getChatAnalysisLorebook(storyKey)
     : null;
   const tableDbLorebook = tableDbEnabled
-    ? loadActiveTableDbLorebook(storage, storyKeyForPre)
+    ? loadActiveTableDbLorebook(storage, storyKey)
     : null;
   const mergedBooks = chatAnalysisLorebook
     ? mergeChatAnalysisLorebooks(card.embeddedLorebook, lorebooks, chatAnalysisLorebook)
@@ -483,8 +488,20 @@ export function handlePreInvocation(
       ? { ...card, embeddedLorebook: mergedBooks.embeddedLorebook }
       : card;
 
+  const scopeSwitched = session.sessionStartCardId !== card.id ||
+    (session.sessionStartStoryKey !== undefined && session.sessionStartStoryKey !== storyKey) ||
+    session.sessionStartContextEpoch !== shared.storyContextEpoch;
+  // Host transcript belongs to the conversation, not the selected save.
+  // On a save change ignore its tail and rebuild from the selected JSONL instead.
+  const loadedTurns = scopeSwitched ? new StoryLogStore(storage.rootDir).readTurns(storyKey) : undefined;
+  if (loadedTurns) {
+    session.recentMessages = loadedTurns.slice(-10).flatMap(t => [t.userMessage, t.narrative].filter((x): x is string => Boolean(x)));
+    session.injectedLorebookTurns = {};
+    session.lastStateInjectedHash = '';
+    session.lastFallbackMvuSignature = undefined;
+  }
   // Defensively merge transcript texts with local recentMessages cache
-  const transcriptTexts = readRecentTranscriptTexts(payload.transcriptPath, 30);
+  const transcriptTexts = loadedTurns ? [] : readRecentTranscriptTexts(payload.transcriptPath, 30);
   const latestOptions = extractWaveOptions(transcriptTexts);
   if (latestOptions.length > 0) {
     session.latestOptions = latestOptions;
@@ -502,8 +519,7 @@ export function handlePreInvocation(
   //      tail is still the old playthrough's text.
   //   3. Signatures are scoped by card#slot, so an identical `<update>` payload from another
   //      playthrough (common with template MVU cards) is not mistaken for "already applied".
-  const streamScope = `${card.id}#${config.activeChatSlots?.[card.id] || 'default'}`;
-  const scopeSwitched = session.sessionStartCardId !== card.id;
+  const streamScope = `${card.id}#${activeSlot}`;
   const committedSig = session.lastCommittedMvuSignature ?? '';
   const sigSep = committedSig.indexOf('|');
   const committedScope = sigSep > 0 ? committedSig.slice(0, sigSep) : '';
@@ -544,11 +560,13 @@ export function handlePreInvocation(
 
   // Fallback: if SessionStart was missed (e.g. user selected card/preset after opening the window,
   // or switched cards mid-session), inject the full SessionStart bundle right before L2/L3!
+  const personaSignature = activePersonaSignature(config);
   const currentPresetId = preset?.id ?? '';
   let sessionStartPrefix = '';
   if (
-    session.sessionStartCardId !== card.id ||
-    session.sessionStartPresetId !== currentPresetId
+    scopeSwitched ||
+    session.sessionStartPresetId !== currentPresetId ||
+    session.sessionStartPersonaSignature !== personaSignature
   ) {
     let resumedStoryBlock = '';
     const storyLog = new StoryLogStore(storage.rootDir);
@@ -559,7 +577,7 @@ export function handlePreInvocation(
     const pendingFork =
       pendingForkNow && pendingForkNow.cardId === card.id ? storage.consumePendingFork() : null;
     const preMemCfg = resolveMemoryPluginConfig(config.memoryPlugin);
-    const preDbState = tableDbEnabled ? storage.getStoryTableDatabase(storyKeyForPre) : null;
+    const preDbState = tableDbEnabled ? storage.getStoryTableDatabase(storyKey) : null;
     const preTakeoverActive = Boolean(
       preMemCfg.enabled &&
         preMemCfg.longTermMode === 'table_db_takeover' &&
@@ -570,7 +588,7 @@ export function handlePreInvocation(
       ? getEffectiveDbBoundaryOrdinal(preDbState)
       : 0;
     const preHasOpening = Boolean(
-      resolveActiveOpeningGreeting(card, config.activeGreetingIndices?.[storyKeyForPre] ?? 0),
+      resolveActiveOpeningGreeting(card, config.activeGreetingIndices?.[storyKey] ?? 0),
     );
 
     if (pendingFork) {
@@ -581,7 +599,7 @@ export function handlePreInvocation(
       resumedStoryBlock = storyLog.formatForForkResume(
         pendingFork.turns,
         card.name,
-        config.userName || 'User',
+        config.legacyUserName || config.userName || 'User',
         {
           maxContextTokens: 150_000,
           memoryPlugin: config.memoryPlugin,
@@ -592,12 +610,12 @@ export function handlePreInvocation(
         activeRegexScripts,
       );
     } else {
-      const existingTurns = storyLog.readTurns(storyKeyForPre);
+      const existingTurns = loadedTurns ?? storyLog.readTurns(storyKey);
       if (existingTurns.length > 0) {
         resumedStoryBlock = storyLog.formatForForkResume(
           existingTurns,
           card.name,
-          config.userName || 'User',
+          config.legacyUserName || config.userName || 'User',
           {
             maxContextTokens: 150_000,
             memoryPlugin: config.memoryPlugin,
@@ -626,6 +644,7 @@ export function handlePreInvocation(
     session.statData = startBundle.statData;
     session.sessionStartCardId = card.id;
     session.sessionStartPresetId = currentPresetId;
+    session.sessionStartPersonaSignature = personaSignature;
     if (config.enablePostHistoryInjection) {
       session.lastPostHistoryTurn = session.turnCount + 1;
     }
@@ -654,6 +673,8 @@ export function handlePreInvocation(
     tableDbEnabled: tableDbEnabled && Boolean(tableDbLorebook),
   });
 
+  session.sessionStartStoryKey = storyKey;
+  session.sessionStartContextEpoch = shared.storyContextEpoch;
   session.turnCount += 1;
   session.lastUserInputHash = inputHash;
   session.lastDispatchedUserStep = nonDirectorUserStep ?? undefined;
@@ -671,7 +692,8 @@ export function handlePreInvocation(
 
   storage.saveSession(session);
   const sharedForCommit = storage.getSession('default');
-  sharedForCommit.lastUserInputForCommit = lastUserInput;
+  const turnId = beginTurnHandoff(sharedForCommit, config, storyKey, lastUserInput);
+  sharedForCommit.activeSubmissionId = undefined;
   if (sharedForCommit.stagedScriptPrompts || sharedForCommit.stagedScriptPromptsAt) {
     sharedForCommit.stagedScriptPrompts = undefined;
     sharedForCommit.stagedScriptPromptsAt = undefined;
@@ -681,7 +703,10 @@ export function handlePreInvocation(
   }
   storage.saveSession(sharedForCommit);
 
-  const combinedMessage = [sessionStartPrefix, bundle.systemMessage]
+  const scopeNote = scopeSwitched
+    ? '[Active Playthrough] Continue only from the selected save below. Ignore story details from any older save earlier in this host conversation.'
+    : '';
+  const combinedMessage = [scopeNote, sessionStartPrefix, bundle.systemMessage, formatTurnHandoff(turnId)]
     .filter((s) => s && s.trim().length > 0)
     .join('\n\n---\n\n');
 

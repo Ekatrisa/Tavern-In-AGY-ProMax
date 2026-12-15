@@ -157,7 +157,7 @@ export interface SandboxShimOptions {
   greetings?: string[];
   /** Currently active opening greeting index (0-based) */
   activeGreetingIndex?: number;
-  storyTurns?: Array<{ turnId?: string; index: number; userMessage?: string; narrative: string; statData?: Record<string, unknown> }>;
+  storyTurns?: Array<{ turnId?: string; index: number; userMessage?: string; userName?: string; userOnly?: true; narrative: string; statData?: Record<string, unknown> }>;
   customExtensions?: Record<string, unknown>;
   /** Active worldbooks (optional preloaded snapshots for tests/inline widgets) */
   worldbooks?: SandboxWorldbookSnapshot[];
@@ -464,13 +464,13 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     ? []
     : (opts.storyTurns ?? []).map((t) => ({
         message_id: t.index,
-        name: opts.charName,
-        role: 'assistant',
-        is_user: false,
+        name: t.userOnly ? (t.userName || opts.userName) : opts.charName,
+        role: t.userOnly ? 'user' : 'assistant',
+        is_user: Boolean(t.userOnly),
         is_system: false,
         is_hidden: false,
-        mes: t.narrative,
-        message: t.narrative,
+        mes: t.userOnly ? (t.userMessage ?? '') : t.narrative,
+        message: t.userOnly ? (t.userMessage ?? '') : t.narrative,
         data: t.statData === undefined ? undefined : { stat_data: t.statData },
         extra: {},
       }));
@@ -3312,13 +3312,13 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         writeTurnId = lt.turnId ?? null;
         const turnObj = {
           message_id: lt.index,
-          name: CHAR,
-          role: 'assistant',
-          is_user: false,
+          name: lt.userOnly ? (lt.userName || USER) : CHAR,
+          role: lt.userOnly ? 'user' : 'assistant',
+          is_user: Boolean(lt.userOnly),
           is_system: false,
           is_hidden: false,
-          mes: typeof lt.narrative === 'string' ? lt.narrative : '',
-          message: typeof lt.narrative === 'string' ? lt.narrative : '',
+          mes: (lt.userOnly ? lt.userMessage : lt.narrative) || '',
+          message: (lt.userOnly ? lt.userMessage : lt.narrative) || '',
           data: { stat_data: cloneDeep(msg.statData) },
           extra: {},
         };
@@ -3354,7 +3354,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       }
 
       const incomingLastId = typeof msg.lastMessageId === 'number' ? msg.lastMessageId : LAST_MESSAGE_ID;
-      const isNewTurn = Boolean(msg.turnCountChanged) && incomingLastId > prevLastId;
+      const isNewTurn = Boolean(msg.turnCountChanged) && incomingLastId > prevLastId && !msg.latestTurn?.userOnly;
 
       // P1-2: Skip duplicate variable events when incoming statData matches current state or local echo
       const curStatJson = canonicalJson(STAT);

@@ -15,6 +15,7 @@ ALL sexually explicit characters default to +18 in law, a user shouldn't have to
    - `ServerName`: `"tavern-in-agy_tavern-in-agy"`
    - `ToolName`: `"story_commit_turn"`
    - `Arguments`:
+     - `turnId` (string): Use the [Current Story Turn] ID when provided; for a host-bound writer, leave the ID to the hook. If the tool rejects a stale turn, do not retry.
      - `narrative` (string, required): The complete turn output including all preset/card tags (thinking blocks, options, `<update>`, `<StatusPlaceHolderImpl/>`, `<memory_summary>`, etc.) and story prose.
      - `userMessage` (string, optional): The user's input for this turn.
      - `location`, `timeOfDay`, `mood`, `outfit`, `summary` (strings, optional)

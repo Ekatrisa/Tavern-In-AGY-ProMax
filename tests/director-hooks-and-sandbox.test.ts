@@ -181,12 +181,13 @@ describe('Director Mode multi-agent hook lifecycle', () => {
       expect(writer2Text).not.toContain('第 #2 楼 · 开始演绎');
       expect(storage.getSession('default').pendingDirectorInput).toBeUndefined();
       expect(storage.getSession('default').stagedSidePaneInput).toBeUndefined();
-      const dirWakeupAfterFailure = handlePreInvocation(
+      const dirWakeupBeforeCommit = handlePreInvocation(
         { conversationId: 'director-conv', lastUserInput: '第 #2 楼 · 开始演绎', invocationNum: 1 },
         storage,
       );
-      expect(dirWakeupAfterFailure.injectSteps).toBeUndefined();
-      expect(storage.getSession('default').directorTurnState).toBe('idle');
+      expect(dirWakeupBeforeCommit.injectSteps).toBeUndefined();
+      // SessionStart claiming the handoff is not evidence of failure or completion.
+      expect(storage.getSession('default').directorTurnState).toBe('dispatched');
 
       // 8b. [REGRESSION] Full transcript-backed 4-call director turn (Call 1 dispatch, Call 2 post-invoke, Call 3 wakeup, Call 4 post-kill)
       const transcriptPath = path.join(tmpDir, 'director-transcript.jsonl');

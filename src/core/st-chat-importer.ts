@@ -4,6 +4,8 @@ import type { StoryTurn } from './types.js';
 export interface StChatImportOptions {
   /** Opening greetings of the target card (`[firstMessage, ...alternateGreetings]`) for #0 deduplication */
   greetings?: string[];
+  /** Name to use only when neither a message nor the file header specifies one. */
+  fallbackUserName?: string;
   /** Hard UTF-8 byte cap for raw JSONL input (default: 20 MiB) */
   maxBytes?: number;
 }
@@ -32,6 +34,11 @@ interface RawStMessage {
   user_name?: unknown;
   character_name?: unknown;
   create_date?: unknown;
+}
+
+function readUserName(value: unknown): string | undefined {
+  const name = typeof value === 'string' ? value.trim() : '';
+  return name || undefined;
 }
 
 const DEFAULT_MAX_BYTES = 20 * 1024 * 1024;
@@ -198,9 +205,8 @@ export function parseSillyTavernChatJsonl(
     if (typeof meta.character_name === 'string' && meta.character_name && meta.character_name !== 'unused') {
       characterName = meta.character_name;
     }
-    if (typeof meta.user_name === 'string' && meta.user_name && meta.user_name !== 'unused') {
-      userName = meta.user_name;
-    }
+    const headerName = readUserName(meta.user_name);
+    userName = headerName === 'unused' ? undefined : headerName;
     cursor = 1;
   }
 
@@ -239,6 +245,8 @@ export function parseSillyTavernChatJsonl(
   const fallbackBaseMs = Date.now();
   let pendingUserParts: string[] = [];
   let pendingUserDate: unknown;
+  let pendingUserName: string | undefined;
+  const defaultUserName = userName ?? readUserName(options.fallbackUserName);
 
   const commitTurn = (userMessage: string | undefined, aiMsg: RawStMessage | null) => {
     const rawNarrative = aiMsg && typeof aiMsg.mes === 'string' ? aiMsg.mes : '';
@@ -255,6 +263,8 @@ export function parseSillyTavernChatJsonl(
       turnId: `turn-${ts}-${turnIndex}`,
       index: turnIndex,
       ...(userMessage !== undefined ? { userMessage } : {}),
+      ...(pendingUserName ? { userName: pendingUserName } : {}),
+      ...(aiMsg === null ? { userOnly: true } : {}),
       narrative: persistedNarrative,
       createdAt,
     };
@@ -278,24 +288,29 @@ export function parseSillyTavernChatJsonl(
     turnIndex += 1;
   };
 
+  const flushTurn = (aiMsg: RawStMessage | null) => {
+    commitTurn(pendingUserParts.length > 0 ? pendingUserParts.join('\n\n') : undefined, aiMsg);
+    pendingUserParts = [];
+    pendingUserDate = undefined;
+    pendingUserName = undefined;
+  };
+
   for (let i = msgStart; i < messages.length; i += 1) {
     const msg = messages[i];
     if (msg.is_user === true) {
+      const name = readUserName(msg.name) ?? defaultUserName;
+      if (pendingUserParts.length > 0 && pendingUserName !== name) flushTurn(null);
+      pendingUserName = name;
       pendingUserParts.push(typeof msg.mes === 'string' ? msg.mes : '');
       if (pendingUserDate === undefined) {
         pendingUserDate = msg.send_date;
       }
     } else {
-      const userMessage = pendingUserParts.length > 0 ? pendingUserParts.join('\n\n') : undefined;
-      pendingUserParts = [];
-      commitTurn(userMessage, msg);
-      pendingUserDate = undefined;
+      flushTurn(msg);
     }
   }
 
-  if (pendingUserParts.length > 0) {
-    commitTurn(pendingUserParts.join('\n\n'), null);
-  }
+  if (pendingUserParts.length > 0) flushTurn(null);
 
   return {
     turns,

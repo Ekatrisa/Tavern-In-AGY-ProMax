@@ -8,11 +8,15 @@ import type {
   ImQueuedInboundMessage,
   ImTargetRef,
   MemoryPluginConfig,
+  PromptPaddingConfig,
   RegexScript,
+  SensitiveWordFilterConfig,
   ScriptInjectedPrompt,
   TavernHelperScript,
   TavernHelperScriptButton,
+  UserPersonaChange,
 } from '../core/types';
+import { UserPersonas, type PersonaSnapshot } from './UserPersonas';
 import { ImBridgeSettings, type ImBridgeStatusSummary } from './ImBridgeSettings';
 import {
   PeriodicAnalyzerSettings,
@@ -22,6 +26,14 @@ import {
   TableDatabaseSettings,
   type TableDatabaseStatusSummary,
 } from './TableDatabaseSettings';
+import {
+  SensitiveFilterSettings,
+  type SensitiveFilterPreviewResult,
+} from './SensitiveFilterSettings';
+import {
+  PromptPaddingSettings,
+  type PromptPaddingPreviewResult,
+} from './PromptPaddingSettings';
 import { createChatApiFetch, type SandboxApiProxy, type SandboxProxyResult } from './sandbox-api-proxy';
 import { installWindowExportBridge, type SandboxExportHandler } from './export-bridge';
 import { createWorldInfoFetch, readWorldbook, type NativeWorldInfo, type WorldbookTarget } from './world-info';
@@ -34,6 +46,8 @@ import { MvuTreeView } from './MvuTreeView';
 import { TavernFrontendHost, type CardFrontendPayload } from './TavernFrontendHost';
 import { MvuZodRuntimeHost, type MvuZodRuntimeHandle } from './MvuZodRuntimeHost';
 import { FloorRenderer } from './FloorRenderer';
+import { loadFrontendWithScriptCache, type HelperScriptCache } from './helper-script-cache';
+import { GlobalHelperManager, prepareGlobalHelperImport } from './GlobalHelperManager';
 import { RegexManager, type RegexImportMode, type RegexMutation, type RegexSummary } from './RegexManager';
 import { ExternalWorldbookEditor } from './ExternalWorldbookEditor';
 import { EmbeddedWorldbookEntryEditor } from './WorldbookEntryEditor';
@@ -154,9 +168,11 @@ interface WaveOption {
 }
 
 interface StoryTurnItem {
+  userOnly?: true;
   turnId: string;
   index: number;
   userMessage?: string;
+  userName?: string;
   narrative: string;
   displayNarrative?: string;
   memorySummary?: string;
@@ -187,6 +203,7 @@ interface TavernConfig {
   allowExternalApiProxy?: boolean;
   userName: string;
   userPersona: string;
+  legacyUserName?: string;
   activeCardId: string | null;
   activePresetId: string | null;
   activeLorebookIds: string[];
@@ -206,6 +223,8 @@ interface TavernConfig {
   authorsNoteEnabled?: boolean;
   visibleFloorLimit?: number;
   memoryPlugin?: MemoryPluginConfig;
+  sensitiveWordFilter?: SensitiveWordFilterConfig;
+  promptPadding?: PromptPaddingConfig;
   imBridge?: ImBridgeConfig;
 }
 
@@ -226,8 +245,10 @@ interface BootstrapData {
   storyTurns: StoryTurnItem[];
   chatSlots?: ChatSlotSummary[];
   activeChatSlot?: string;
+  storyRevision?: string;
   globalRegexScripts?: RegexSummary[];
   globalRegexRevision?: string;
+  globalHelperScripts?: Array<HelperScriptSummary & { id: string; contentHash: string }>;
   activeDisplayRegexScripts?: RegexScript[];
   imBridgeStatus?: ImBridgeStatusSummary;
   analyzerStatus?: AnalyzerStatusSummary;
@@ -235,7 +256,7 @@ interface BootstrapData {
   dataDir: string;
 }
 
-type TabKey = 'chat' | 'cards' | 'presets' | 'lorebooks' | 'memory' | 'state';
+type TabKey = 'chat' | 'personas' | 'cards' | 'presets' | 'lorebooks' | 'memory' | 'state';
 type RegexScope = 'global' | 'preset' | 'card';
 
 interface RegexTarget {
@@ -296,6 +317,24 @@ export function AppView() {
   const [data, setData] = useState<BootstrapData | null>(null);
   const [tab, setTab] = useState<TabKey>('chat');
   const [memorySubTab, setMemorySubTab] = useState<'window' | 'table_db' | 'plot_planner'>('window');
+  const [personaRefresh, setPersonaRefresh] = useState(0);
+  const requestPersonas = useCallback(async (change?: UserPersonaChange, revision?: string) => {
+    const app = appRef.current;
+    if (!app) throw new Error('面板尚未连接');
+    const res = await callAppTool(app, 'story_app_user_personas', change ? { change, revision } : {});
+    if (res.isError) throw new Error(res.content.find(c => c.type === 'text')?.text || '读取人设失败');
+    const snapshot = res.structuredContent as unknown as PersonaSnapshot;
+    if (!snapshot.profiles.some(p => p.id === snapshot.activeId)) throw new Error('未找到当前玩家');
+    return snapshot;
+  }, []);
+  const onPersonaSnapshot = useCallback((snapshot: PersonaSnapshot) => {
+    const active = snapshot.profiles.find(p => p.id === snapshot.activeId);
+    if (!active) return;
+    setData(prev => prev && ({
+      ...prev,
+      config: { ...prev.config, userName: active.name, userPersona: active.description, legacyUserName: snapshot.legacyUserName },
+    }));
+  }, []);
   const [statusMsg, setStatusMsg] = useState<string>('正在连接 TavernInAGY 本地引擎...');
   const [helperNotice, setHelperNotice] = useState('');
   const noticeDialog = useRef<HTMLDialogElement>(null);
@@ -320,12 +359,15 @@ export function AppView() {
   const [pendingSend, setPendingSend] = useState<string | null>(null);
   const sendingRef = useRef<boolean>(false);
   const pendingBaseLastTurnIdRef = useRef<string | null>(null);
-  const [cardFrontend, setCardFrontend] = useState<CardFrontendPayload | null>(null);
+  const [cardFrontend, setCardFrontend] = useState<{ signature: string; payload: CardFrontendPayload } | null>(null);
+  const helperScriptCache = useRef<HelperScriptCache>(new Map());
+  const [frontendRetry, setFrontendRetry] = useState(0);
   const runtimeRef = useRef<MvuZodRuntimeHandle>(null);
   const [runtimeRevision, setRuntimeRevision] = useState(0);
   const [runtimeReady, setRuntimeReady] = useState(false);
   const [rollingBack, setRollingBack] = useState(false);
   const pendingUserTextRef = useRef<string | null>(null);
+  const submissionIdRef = useRef<string | null>(null);
   const [buttonOverrides, setButtonOverrides] = useState(() => new Map<string, TavernHelperScriptButton[]>());
   const [newOrigins, setNewOrigins] = useState<string[]>([]);
   const [pendingProxySetting, setPendingProxySetting] = useState<boolean | null>(null);
@@ -414,8 +456,6 @@ export function AppView() {
   const [draftFontSize, setDraftFontSize] = useState<number | null>(null);
   const [draftLineHeight, setDraftLineHeight] = useState<number | null>(null);
   const [authorsNoteDraft, setAuthorsNoteDraft] = useState<string>('');
-  const [userNameDraft, setUserNameDraft] = useState<string>('');
-  const [userPersonaDraft, setUserPersonaDraft] = useState<string>('');
   const [memoryPromptDraft, setMemoryPromptDraft] = useState<string>('');
   const [recentFloorsDraft, setRecentFloorsDraft] = useState<string>('10');
   const [summaryLengthDraft, setSummaryLengthDraft] = useState<string>('200');
@@ -424,7 +464,7 @@ export function AppView() {
   const [editingSummaryDraft, setEditingSummaryDraft] = useState<string>('');
 
   useEffect(() => {
-    const app = new App({ name: 'TavernInAGY', version: '0.8.8' }, {}, { autoResize: false });
+    const app = new App({ name: 'TavernInAGY', version: '0.8.9' }, {}, { autoResize: false });
     appRef.current = app;
     let lastRequestedHeight: number | undefined;
     const syncHost = () => {
@@ -526,16 +566,12 @@ export function AppView() {
   useEffect(() => {
     if (!data?.config) return;
     setAuthorsNoteDraft(data.config.authorsNote ?? '');
-    setUserNameDraft(data.config.userName ?? '');
-    setUserPersonaDraft(data.config.userPersona ?? '');
     setMemoryPromptDraft(data.config.memoryPlugin?.customPrompt ?? '');
     setRecentFloorsDraft(String(data.config.memoryPlugin?.recentFullFloors ?? 10));
     setSummaryLengthDraft(String(data.config.memoryPlugin?.summaryLengthHint ?? 200));
     setVisibleFloorLimitDraft(String(data.config.visibleFloorLimit ?? 10));
   }, [
     data?.config.authorsNote,
-    data?.config.userName,
-    data?.config.userPersona,
     data?.config.memoryPlugin?.customPrompt,
     data?.config.memoryPlugin?.recentFullFloors,
     data?.config.memoryPlugin?.summaryLengthHint,
@@ -595,6 +631,7 @@ export function AppView() {
     const startedAt = Date.now();
     const MAX_POLL_MS = 20 * 60 * 1000;
     let timer = 0;
+    let knownStoryRevision = data?.storyRevision;
 
     const pollOnce = async () => {
       if (cancelled) return;
@@ -606,9 +643,10 @@ export function AppView() {
       const app = appRef.current;
       if (app) {
         try {
-          const res = await callAppTool(app, 'story_app_bootstrap', {});
+          const res = await callAppTool(app, 'story_app_bootstrap', knownStoryRevision ? { knownStoryRevision } : {});
           const sc = res?.structuredContent as BootstrapData | undefined;
           if (!cancelled && sc && sc.config) {
+            knownStoryRevision = sc.storyRevision;
             const turns = sc.storyTurns ?? [];
             const latestTurn = turns[turns.length - 1];
             const latestId = latestTurn?.turnId ?? null;
@@ -635,6 +673,8 @@ export function AppView() {
       cancelled = true;
       window.clearTimeout(timer);
     };
+    // Keep this wait's initial revision; a render or manual refresh must not reset its timeout.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingSend]);
 
   // Sidebar Relay loop: refreshes relay heartbeat and receives queued external IM inbound messages
@@ -649,6 +689,8 @@ export function AppView() {
     ((text: string, origin?: { source?: 'ui' | 'im'; imTarget?: ImTargetRef }) => Promise<void>) | null
   >(null);
 
+  const imPendingRef = useRef(pendingSend);
+  imPendingRef.current = pendingSend;
   useEffect(() => {
     if (!imRelayActive) return;
     let cancelled = false;
@@ -659,7 +701,8 @@ export function AppView() {
       const app = appRef.current;
       if (app && !sendingRef.current) {
         try {
-          const res = await callAppTool(app, 'story_app_im_poll_inbox', {});
+          // While a local turn is pending keep our heartbeat without taking off the queue.
+          const res = await callAppTool(app, 'story_app_im_poll_inbox', { takeMessage: !imPendingRef.current });
           const sc = res?.structuredContent as
             | { message?: ImQueuedInboundMessage | null; imBridgeStatus?: ImBridgeStatusSummary }
             | undefined;
@@ -667,7 +710,7 @@ export function AppView() {
             if (sc.imBridgeStatus) {
               setData((prev) => (prev ? { ...prev, imBridgeStatus: sc.imBridgeStatus } : prev));
             }
-            if (sc.message && !pendingSend && !sendingRef.current && sendTextToChatRef.current) {
+            if (sc.message && !imPendingRef.current && !sendingRef.current && sendTextToChatRef.current) {
               setStatusMsg(`收到外部 IM 指令（${sc.message.provider}），正在触发演绎...`);
               void sendTextToChatRef.current(sc.message.text, {
                 source: 'im',
@@ -685,7 +728,7 @@ export function AppView() {
         }
       }
       if (!cancelled) {
-        timer = window.setTimeout(pollInbox, pendingSend ? 5000 : 2500);
+        timer = window.setTimeout(pollInbox, imPendingRef.current ? 5000 : 2500);
       }
     };
 
@@ -694,7 +737,7 @@ export function AppView() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [imRelayActive, pendingSend]);
+  }, [imRelayActive]);
 
   async function callTool(
     name: string, args: Record<string, unknown>, options?: { throwOnError?: boolean },
@@ -794,7 +837,7 @@ export function AppView() {
     origin?: { source?: 'ui' | 'im'; imTarget?: ImTargetRef },
   ) {
     const text = rawText.trim();
-    if (!text || sendingRef.current) return;
+    if (!text || sendingRef.current || pendingSend) return;
     const app = appRef.current;
     if (!app || !canMessage) {
       setStatusMsg('左侧尚未建立对话：请先在左侧发送第一句，再重开或刷新此面板以启用直聊。');
@@ -811,8 +854,18 @@ export function AppView() {
     const currentTurns = data?.storyTurns ?? [];
     pendingBaseLastTurnIdRef.current = currentTurns[currentTurns.length - 1]?.turnId ?? null;
     pendingUserTextRef.current = text;
+    let submissionId: string | null = null;
     setPendingSend(text);
     try {
+      if (useDirector) {
+        // getRandomValues also works in restricted/non-secure iframe contexts where randomUUID is absent.
+        const bytes = window.crypto.getRandomValues(new Uint8Array(16));
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        const id = Array.from(bytes, value => value.toString(16).padStart(2, '0')).join('');
+        submissionId = `${id.slice(0, 8)}-${id.slice(8, 12)}-${id.slice(12, 16)}-${id.slice(16, 20)}-${id.slice(20)}`;
+      }
+      submissionIdRef.current = submissionId;
       let injectedPrompts: ScriptInjectedPrompt[] = [];
       if (frontend && frontend.helperScripts.length > 0 && runtimeReady && runtimeRef.current) {
         setStatusMsg('正在运行卡片战前脚本与副模型解析...');
@@ -830,30 +883,25 @@ export function AppView() {
             : '已发送，等待角色落笔回应（完成后将自动同步）...',
       );
       let outboundText = text;
-      if (useDirector) {
-        try {
-          const stageRes = await callAppTool(app, 'story_app_stage_director_input', {
-            text,
-            source: origin?.source ?? 'ui',
-            ...(origin?.imTarget ? { imTarget: origin.imTarget } : {}),
-            injectedPrompts,
-          });
-          if (!stageRes?.isError) {
-            const nextFloor = currentTurns.length + 1;
-            outboundText = `第 #${nextFloor} 楼 · 开始演绎`;
-          }
-        } catch {
-          // Fallback to sending raw text if staging fails
-        }
+      if (submissionId) {
+        const stageRes = await callAppTool(app, 'story_app_stage_director_input', {
+          text,
+          submissionId,
+          source: origin?.source ?? 'ui',
+          ...(origin?.imTarget ? { imTarget: origin.imTarget } : {}),
+          injectedPrompts,
+        });
+        if (stageRes?.isError || !stageRes?.structuredContent) throw new Error('未能准备这轮输入');
+        outboundText = `第 #${currentTurns.length + 1} 楼 · 开始演绎 [${submissionId}]`;
       } else if (injectedPrompts.length > 0 || origin?.source === 'im') {
         try {
           await callAppTool(app, 'story_app_stage_director_input', {
             promptsOnly: origin?.source !== 'im',
-            ...(origin?.source === 'im' ? { text, source: 'im', imTarget: origin.imTarget } : {}),
+            ...(origin?.source === 'im' ? { text, source:'im', imTarget: origin.imTarget } : {}),
             injectedPrompts,
           });
         } catch {
-          // Ignore non-fatal prompt staging failure
+          // Preserve the native non-director path even if helper prompt staging fails.
         }
       }
       const payload = useStateless
@@ -869,6 +917,8 @@ export function AppView() {
       const delivery = await app.sendMessage(payload);
       if (delivery.isError) throw new Error('宿主未接收消息，原指令已放回输入框');
     } catch (err) {
+      if (submissionId) await callAppTool(app, 'story_app_cancel_submission', { submissionId }).catch(() => {});
+      if (submissionIdRef.current === submissionId) submissionIdRef.current = null;
       setPendingSend(null);
       composerTextRef.current = text;
       setComposerText(text);
@@ -880,6 +930,37 @@ export function AppView() {
     }
   }
   sendTextToChatRef.current = sendTextToChat;
+
+  async function restorePendingInput() {
+    const app = appRef.current;
+    const submissionId = submissionIdRef.current;
+    if (!pendingSend || sendingRef.current) return;
+    if (!submissionId) {
+      // Ordinary host chat doesn't provide a submission handle. This clears UI waiting only.
+      setPendingSend(null);
+      setStatusMsg('已结束侧栏等待，未取消左侧生成；如果要重发，请先在左侧停止原回复。');
+      return;
+    }
+    if (!app) return;
+    sendingRef.current = true;
+    try {
+      const result = await callAppTool(app, 'story_app_cancel_submission', { submissionId });
+      if (result?.isError || !result?.structuredContent) throw new Error('取消未确认');
+      if (submissionIdRef.current !== submissionId) return;
+      submissionIdRef.current = null;
+      setPendingSend(null);
+      if (result.structuredContent.canceled && !composerTextRef.current.trim()) {
+        composerTextRef.current = pendingSend;
+        setComposerText(pendingSend);
+      }
+      setStatusMsg(result.structuredContent.canceled ? '已撤销本轮落盘资格，可编辑后重发。' : '这轮已结束或不再有效。');
+      emitHostEvent(ST_EVENT_TYPES.GENERATION_STOPPED, []);
+    } catch {
+      setStatusMsg('暂时无法取消这轮，请稍后重试。');
+    } finally {
+      sendingRef.current = false;
+    }
+  }
 
   async function prepareReplay(turn: StoryTurnItem | undefined) {
     if (!turn || !canMessage || rollingBack || pendingSend || sendingRef.current) return;
@@ -967,6 +1048,25 @@ export function AppView() {
     }
   }
 
+  async function importGlobalHelpers(file: File) {
+    let saved = false;
+    await runScriptMutation(async () => {
+      try {
+        const text = prepareGlobalHelperImport(await file.text(), file.name);
+        const staged = await stageUploadText(text, '全局助手');
+        if (!staged) return;
+        const result = await callTool('story_app_import_helper_script', { filename: file.name, mode: 'append', ...staged });
+        if (result?.config) {
+          saved = true;
+          setStatusMsg('全局助手已导入，请手动启用可信脚本。');
+        }
+      } catch (err) {
+        setStatusMsg(`导入助手脚本失败: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    });
+    return saved;
+  }
+
   function stageRegexImport(target: RegexTarget, fileName: string, jsonText: string, raw: unknown) {
     const count = parseRegexImportJson(raw).length;
     setPendingRegexImport({ ...target, fileName, jsonText, count });
@@ -988,7 +1088,7 @@ export function AppView() {
     }
   }
 
-  async function runRegexMutation(operation: () => Promise<void>) {
+  async function runScriptMutation(operation: () => Promise<void>) {
     if (regexBusyRef.current) return;
     regexBusyRef.current = true;
     setRegexBusy(true);
@@ -1038,7 +1138,7 @@ export function AppView() {
         loadRule={(index, loadedRevision) => loadRegexRule(target, index, loadedRevision)}
         saveRule={async (index, loadedRevision, patch) => {
           if (regexBusyRef.current) throw new Error('另一项正则操作正在执行，请稍后重试');
-          await runRegexMutation(async () => {
+          await runScriptMutation(async () => {
             const staged = await stageUploadText(JSON.stringify(patch), '正则修改');
             if (!staged) throw new Error('正则修改上传未完成');
             const result = await callTool('story_app_edit_regex', {
@@ -1052,7 +1152,7 @@ export function AppView() {
         onCancelImport={() => setPendingRegexImport(null)}
         onImport={(mode: RegexImportMode) => {
           if (!pending || !revision) return;
-          void runRegexMutation(async () => {
+          void runScriptMutation(async () => {
             const staged = await stageUploadText(pending.jsonText, `正则 ${pending.fileName}`);
             if (!staged) return;
             setStatusMsg(`正在导入正则 ${pending.fileName}...`);
@@ -1064,7 +1164,7 @@ export function AppView() {
         }}
         onManage={(mutation: RegexMutation) => {
           if (!revision) return;
-          void runRegexMutation(async () => {
+          void runScriptMutation(async () => {
             const ok = await callTool('story_app_manage_regex', { ...target, revision, ...mutation });
             if (!ok) return;
             const action = mutation.action === 'clear' ? '清空'
@@ -1153,10 +1253,20 @@ export function AppView() {
   }, [data]);
   completionSettingsRef.current = activePreset?.samplingMeta ?? {};
 
-  const loadedFrontend = cardFrontend?.cardId === (activeCard?.id ?? '') &&
-    (!('presetId' in cardFrontend) || (cardFrontend.presetId ?? null) === (activePreset?.id ?? null))
-    ? cardFrontend : null;
-  const frontend = loadedFrontend;
+  // Include backend content hashes so equal-length edits invalidate the stage.
+  // Disabled global imports should not restart existing card or preset scripts.
+  const enabledHelperSig = useMemo(() => JSON.stringify([
+    activeCard?.id, activePreset?.id, activeCard?.helperScripts, activePreset?.helperScripts,
+    data?.globalHelperScripts?.filter(script => script.enabled),
+  ]), [activeCard, activePreset, data?.globalHelperScripts]);
+  const needsFrontend = !data?.panelPreview && Boolean(
+    activeCard?.hasHelperScripts || activeCard?.hasFrontendHtml ||
+    activePreset?.helperScripts?.some(s => s.enabled) || data?.globalHelperScripts?.some(s => s.enabled)
+  );
+  const frontend = needsFrontend && cardFrontend?.signature === enabledHelperSig &&
+    cardFrontend.payload.cardId === (activeCard?.id ?? '') &&
+    (!('presetId' in cardFrontend.payload) || (cardFrontend.payload.presetId ?? null) === (activePreset?.id ?? null))
+    ? cardFrontend.payload : null;
   const cardKey = data?.config.activeCardId ?? '';
   const slotKey = data?.activeChatSlot ?? 'default';
   const savedSnapshots = useMemo(() => new Map<string, Record<string, unknown> | null>(), [cardKey, slotKey]);
@@ -1232,7 +1342,7 @@ export function AppView() {
   const chatView = useMemo(() => buildChatRows({
     opening,
     characterName: activeCard?.name || 'Character',
-    userName: data?.config.userName || 'User',
+    userName: data?.config.legacyUserName || data?.config.userName || 'User',
     activeGreetingIndex: activeCard?.activeGreetingIndex ?? 0,
     greetings: activeCard?.allGreetings?.length ? activeCard.allGreetings : [opening ?? ''],
     turns: data?.storyTurns ?? [],
@@ -1241,7 +1351,7 @@ export function AppView() {
     recentSnapshots,
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }), [opening, activeCard?.name, activeCard?.activeGreetingIndex, activeCard?.allGreetings,
-    data?.config.userName, data?.storyTurns, data?.statData, savedSnapshots, recentSnapshots]);
+    data?.config.legacyUserName, data?.config.userName, data?.storyTurns, data?.statData, savedSnapshots, recentSnapshots]);
   const storedChat = chatView.rows as unknown as Array<{ name: string; is_user: boolean; is_system: boolean; mes: string; message: string }>;
   const chatViewRef = useRef(chatView);
   chatViewRef.current = chatView;
@@ -1411,9 +1521,6 @@ export function AppView() {
     };
   }, [handleApiProxy, handleExportFile]);
 
-  const enabledHelperSig = useMemo(() => {
-    return JSON.stringify([activeCard?.id, activePreset?.id, activeCard?.helperScripts, activePreset?.helperScripts]);
-  }, [activeCard, activePreset]);
   const cardRegexRevision = activeCard?.regexRevision;
 
   useEffect(() => {
@@ -1439,36 +1546,45 @@ export function AppView() {
     );
   }, [frontend]);
 
-  // Auto-load card/preset helper scripts in the background so MVU Zod schemas register automatically.
-  // `hasFrontendHtml` is included because cards with only a status-bar regex still render inline
-  // widgets that need `customExtensions` (`getExtension()`) — not just cards with helper scripts.
+  // Auto-load global, preset and character helpers into the same background sandbox.
   useEffect(() => {
-    const needsFrontend =
-      Boolean(activeCard?.hasHelperScripts) ||
-      Boolean(activeCard?.hasFrontendHtml) ||
-      Boolean(activePreset?.helperScripts?.some((s) => s.enabled));
-    if (!needsFrontend || data?.panelPreview) {
-      if (!needsFrontend) setCardFrontend(current => current?.htmlTemplates.length ? null : current);
+    if (!needsFrontend) {
+      setCardFrontend(null);
       setMvuSchemaCount(0);
       return;
     }
     let cancelled = false;
     const app = appRef.current;
     if (!app) return;
-    callAppTool(app, 'story_app_get_card_frontend', { cardId: activeCard?.id })
-      .then((res) => {
-        if (cancelled || res?.isError) return;
-        const sc = res?.structuredContent as CardFrontendPayload | undefined;
-        if (sc) setCardFrontend(sc);
+    // Some transports turn an undefined field into null; omit cardId entirely
+    // when loading global/preset helpers without an active character.
+    const targetCardId = activeCard?.id;
+    const targetPresetId = activePreset?.id ?? null;
+    void loadFrontendWithScriptCache(async skipScriptHashes => {
+      const res = await callAppTool(app, 'story_app_get_card_frontend', {
+        ...(targetCardId === undefined ? {} : { cardId: targetCardId }),
+        ...(skipScriptHashes ? { skipScriptHashes } : {}),
+      });
+      const sc = res?.structuredContent as CardFrontendPayload | undefined;
+      if (res.isError || !sc || sc.cardId !== (targetCardId ?? '') ||
+          ('presetId' in sc && (sc.presetId ?? null) !== targetPresetId)) {
+        throw new Error('前端目标已切换或资源未能读取');
+      }
+      return sc;
+    }, helperScriptCache.current)
+      .then(({ payload, cache }) => {
+        if (cancelled) return;
+        helperScriptCache.current = cache;
+        setCardFrontend({ signature: enabledHelperSig, payload });
       })
       .catch(() => {
-        // ignore transient errors
+        if (!cancelled) setStatusMsg('前端资源加载失败，请在「状态与设置」重新加载。');
       });
     return () => {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enabledHelperSig, cardRegexRevision, activeCard?.hasFrontendHtml, data?.panelPreview]);
+  }, [enabledHelperSig, cardRegexRevision, activeCard?.hasFrontendHtml, needsFrontend, frontendRetry]);
 
   const statWriteQueue = useRef(Promise.resolve());
   const statWriteVersion = useRef(0);
@@ -2151,7 +2267,10 @@ export function AppView() {
           )}
           <button
             className="btn btn-xs"
-            onClick={() => callTool('story_app_bootstrap', {})}
+            onClick={() => {
+              if (tab === 'personas') setPersonaRefresh(n => n + 1);
+              void callTool('story_app_bootstrap', {});
+            }}
             title="手动同步最新楼层与状态"
           >
             刷新
@@ -2179,22 +2298,26 @@ export function AppView() {
       )}
       <div className="tabs">
         <button className={`tab-btn ${tab === 'chat' ? 'active' : ''}`} onClick={() => setTab('chat')}>
-          正文 ({data.storyTurns?.length ?? 0})
+          正文<span className="tab-extra"> ({data.storyTurns?.length ?? 0})</span>
         </button>
         <button className={`tab-btn ${tab === 'cards' ? 'active' : ''}`} onClick={() => setTab('cards')}>
-          角色 ({data.cards.length})
+          角色<span className="tab-extra"> ({data.cards.length})</span>
+        </button>
+        <button className={`tab-btn ${tab === 'personas' ? 'active' : ''}`} onClick={() => setTab('personas')}
+          title={`玩家人设：${data.config.userName || 'User'}`}>
+          玩家
         </button>
         <button className={`tab-btn ${tab === 'presets' ? 'active' : ''}`} onClick={() => setTab('presets')}>
-          预设 ({data.presets.length})
+          预设<span className="tab-extra"> ({data.presets.length})</span>
         </button>
         <button className={`tab-btn ${tab === 'lorebooks' ? 'active' : ''}`} onClick={() => setTab('lorebooks')}>
-          世界书 ({data.lorebooks.length + (activeCard?.hasEmbeddedLorebook ? 1 : 0)})
+          世界书<span className="tab-extra"> ({data.lorebooks.length + (activeCard?.hasEmbeddedLorebook ? 1 : 0)})</span>
         </button>
         <button className={`tab-btn ${tab === 'memory' ? 'active' : ''}`} onClick={() => setTab('memory')}>
-          记忆{(data.config.memoryPlugin?.enabled || data.tableDbStatus?.config.enabled || data.tableDbStatus?.plotPlannerEffectivelyActive) ? ' ●' : ''}
+          记忆<span className="tab-extra">{(data.config.memoryPlugin?.enabled || data.tableDbStatus?.config.enabled || data.tableDbStatus?.plotPlannerEffectivelyActive) ? ' ●' : ''}</span>
         </button>
         <button className={`tab-btn ${tab === 'state' ? 'active' : ''}`} onClick={() => setTab('state')}>
-          状态与设置
+          <span className="tab-extra">状态与</span>设置
         </button>
       </div>
 
@@ -2436,11 +2559,11 @@ export function AppView() {
                 <React.Fragment key={t.turnId}>
                   {includeUserFull && (
                     <div className="user-bubble">
-                      <span className="muted">{data.config.userName || 'User'}：</span>
+                      <span className="muted">{t.userName || data.config.legacyUserName || data.config.userName || 'User'}：</span>
                       {t.userMessage}
                     </div>
                   )}
-                  <div className="story-paper">
+                  {!t.userOnly && <div className="story-paper">
                     <div className="row">
                       <span className="muted">
                         #{t.index} · {activeCard?.name ?? '角色'}
@@ -2540,7 +2663,7 @@ export function AppView() {
                         memorySummary={t.memorySummary}
                         memorySummaryDisplayMode={data.config.memoryPlugin?.summaryDisplayMode ?? 'fold'}
                         charName={activeCard?.name ?? '角色'}
-                        userName={data.config.userName || 'User'}
+                        userName={t.userName || data.config.legacyUserName || data.config.userName || 'User'}
                         statData={floorStatMap.get(t.turnId) ?? data.statData ?? {}}
                         scopedVariables={activeScopedVars}
                         storyTurns={turnsWithCachedStat}
@@ -2558,7 +2681,7 @@ export function AppView() {
                         onMutateMessages={handleMutateMessages}
                       />
                     )}
-                  </div>
+                  </div>}
                 </React.Fragment>
               );
             })}
@@ -2571,6 +2694,9 @@ export function AppView() {
                 </div>
                 <div className="story-paper">
                   <div className="muted">🕯️ {activeCard?.name ?? '角色'} 正在落笔构思中……（若主界面已回复完，可点右上角「刷新」）</div>
+                  <button className="btn btn-xs" type="button" onClick={() => void restorePendingInput()}>
+                    {submissionIdRef.current ? '取消等待并恢复输入' : '结束侧栏等待'}
+                  </button>
                 </div>
               </>
             )}
@@ -2584,8 +2710,12 @@ export function AppView() {
                 if (!script.enabled || script.button?.enabled === false || !script.id) return [];
                 const id = script.id;
                 return (buttonOverrides.get(id) ?? script.button?.buttons ?? []).filter(button => button.visible).map((button, index) => (
-                  <button key={JSON.stringify([id, button.name, index])} className="btn btn-xs" title={script.name} disabled={!runtimeReady}
-                    onClick={() => runtimeRef.current?.clickButton(id, button.name)}>
+                  <button key={JSON.stringify([id, button.name, index])} className="btn btn-xs" title={script.name}
+                    disabled={!runtimeReady || Boolean(pendingSend) || sendingRef.current}
+                    onClick={() => {
+                      if (!runtimeReady || pendingSend || sendingRef.current) return;
+                      runtimeRef.current?.clickButton(id, button.name);
+                    }}>
                     {button.name}
                   </button>
                 ));
@@ -2630,7 +2760,7 @@ export function AppView() {
               <button
                 id="send_but"
                 className="btn btn-primary composer-send"
-                disabled={!canMessage}
+                disabled={!canMessage || Boolean(pendingSend)}
                 style={{ opacity: composerText.trim() ? 1 : 0.65 }}
                 onClick={() => sendTextToChat(composerRef.current?.value ?? composerTextRef.current)}
               >
@@ -2645,6 +2775,7 @@ export function AppView() {
                     className="input"
                     style={{ padding: '2px 6px', fontSize: 11, height: 24, width: 'auto', minWidth: 96 }}
                     value={data.activeChatSlot || 'default'}
+                    disabled={Boolean(pendingSend)}
                     onChange={(e) =>
                       callTool('story_app_switch_chat_slot', { slotId: e.target.value }).then(() =>
                         setStatusMsg('已切换至选定存档'),
@@ -2663,6 +2794,7 @@ export function AppView() {
                   <button
                     className="btn btn-xs"
                     style={{ whiteSpace: 'nowrap' }}
+                    disabled={Boolean(pendingSend)}
                     onClick={async () => {
                       await callTool('story_app_new_chat_slot', {});
                       setStatusMsg('已开启新存档（旧记录完好保留，随时可在下拉栏切回）');
@@ -2682,6 +2814,7 @@ export function AppView() {
                     <input
                       type="file"
                       accept=".jsonl,application/x-ndjson,text/plain"
+                      disabled={Boolean(pendingSend)}
                       style={{ display: 'none' }}
                       onChange={handleImportChatHistory}
                     />
@@ -2721,7 +2854,10 @@ export function AppView() {
         </>
       )}
 
-      {tab !== 'chat' && (
+      <UserPersonas open={tab === 'personas'} request={requestPersonas} onSnapshot={onPersonaSnapshot}
+        refresh={personaRefresh} pending={Boolean(pendingSend)} />
+
+      {tab !== 'chat' && tab !== 'personas' && (
         <div className="main-scroll">
           {tab === 'cards' && (
             <div className="card-box">
@@ -2757,7 +2893,7 @@ export function AppView() {
                       <div className="row">
                         <button
                           className={`btn ${isActive ? 'btn-primary' : ''}`}
-                          disabled={regexBusy}
+                          disabled={regexBusy || Boolean(pendingSend)}
                           onClick={() =>
                             callTool('story_app_update_config', {
                               activeCardId: isActive ? null : card.id,
@@ -2889,6 +3025,22 @@ export function AppView() {
               )}
 
               {renderRegexManager('全局正则脚本', { scope: 'global' }, data.globalRegexRevision, data.globalRegexScripts)}
+
+              {data.globalHelperScripts && (
+                <GlobalHelperManager
+                  scripts={data.globalHelperScripts}
+                  busy={regexBusy || !!data.panelPreview}
+                  onImport={importGlobalHelpers}
+                  onToggle={({ id, index }, enabled) => void runScriptMutation(async () => {
+                    if (await callTool('story_app_toggle_global_helper', { id, index, enabled })) {
+                      setStatusMsg(enabled ? '已启用全局助手。' : '已停用全局助手。');
+                    }
+                  })}
+                  onDelete={({ id, index }) => void runScriptMutation(async () => {
+                    if (await callTool('story_app_delete_global_helper', { id, index })) setStatusMsg('已移除全局助手。');
+                  })}
+                />
+              )}
 
               {activePreset && (
                 <>
@@ -3732,10 +3884,7 @@ export function AppView() {
 
           {tab === 'state' && (
             <>
-              {activeCard &&
-                (activeCard.hasFrontendHtml ||
-                  activeCard.hasHelperScripts ||
-                  Boolean(activePreset?.helperScripts?.some((s) => s.enabled))) && (
+              {needsFrontend && (
                 frontend ? (
                   <TavernFrontendHost
                     onApiProxy={handleApiProxy}
@@ -3764,35 +3913,11 @@ export function AppView() {
                   <div className="card-box">
                     <div className="row">
                       <div>
-                        <strong>✨ 检测到角色卡自带前端美化 / 助手脚本</strong>
-                        <div className="muted">
-                          可在侧边栏通过 卡片脚本垫片加载，完全不碰 AGY 主窗口。
-                        </div>
+                        <strong>正在加载前端资源与助手脚本</strong>
+                        <div className="muted">如果长时间没有响应，可重新加载。</div>
                       </div>
-                      <button
-                        className="btn btn-primary"
-                        onClick={async () => {
-                          const app = appRef.current;
-                          if (!app) return;
-                          const requestedCardId = activeCard.id;
-                          setStatusMsg('正在加载角色卡前端资源...');
-                          try {
-                            const res = await callAppTool(app, 'story_app_get_card_frontend', { cardId: requestedCardId });
-                            if (res?.isError) {
-                              setStatusMsg('加载角色卡前端资源失败');
-                              return;
-                            }
-                            const sc = res?.structuredContent as CardFrontendPayload | undefined;
-                            if (sc && sc.cardId === requestedCardId) {
-                              setCardFrontend(sc);
-                              setStatusMsg('角色卡前端资源已就绪');
-                            }
-                          } catch (err) {
-                            setStatusMsg(`加载前端资源失败: ${String(err)}`);
-                          }
-                        }}
-                      >
-                        加载美化舞台
+                      <button className="btn btn-primary" onClick={() => setFrontendRetry(n => n + 1)}>
+                        重新加载
                       </button>
                     </div>
                   </div>
@@ -3846,26 +3971,6 @@ export function AppView() {
                 {data.sessionState.summary && (
                   <div className="muted">摘要：{data.sessionState.summary}</div>
                 )}
-              </div>
-
-              <div className="card-box">
-                <strong>玩家设定（User Persona）</strong>
-                <input
-                  className="input"
-                  placeholder="玩家称呼 ({{user}})"
-                  value={userNameDraft}
-                  onChange={(e) => setUserNameDraft(e.target.value)}
-                  onBlur={() => callTool('story_app_update_config', { userName: userNameDraft })}
-                />
-                <textarea
-                  className="textarea"
-                  placeholder="玩家人设描述 ({{persona}})"
-                  value={userPersonaDraft}
-                  onChange={(e) => setUserPersonaDraft(e.target.value)}
-                  onBlur={() =>
-                    callTool('story_app_update_config', { userPersona: userPersonaDraft })
-                  }
-                />
               </div>
 
               <label className="card-box proxy-setting">
@@ -4020,6 +4125,49 @@ export function AppView() {
                     );
                   }
                   setStatusMsg('已一键开启结构化记忆数据库');
+                }}
+              />
+
+              <SensitiveFilterSettings
+                config={data.config.sensitiveWordFilter}
+                onSave={async (patch, toast) => {
+                  const ok = await callTool('story_app_update_config', {
+                    sensitiveWordFilter: patch,
+                  });
+                  if (ok && toast) {
+                    setStatusMsg(toast);
+                  }
+                }}
+                onPreview={async (text, draftConfig) => {
+                  const app = appRef.current;
+                  if (!app) return null;
+                  const res = await callAppTool(app, 'story_app_preview_sensitive_filter', {
+                    text,
+                    config: draftConfig,
+                  });
+                  const sc = res?.structuredContent as SensitiveFilterPreviewResult | undefined;
+                  return sc ?? null;
+                }}
+              />
+
+              <PromptPaddingSettings
+                config={data.config.promptPadding}
+                onSave={async (patch, toast) => {
+                  const ok = await callTool('story_app_update_config', {
+                    promptPadding: patch,
+                  });
+                  if (ok && toast) {
+                    setStatusMsg(toast);
+                  }
+                }}
+                onPreview={async (draftConfig) => {
+                  const app = appRef.current;
+                  if (!app) return null;
+                  const res = await callAppTool(app, 'story_app_preview_prompt_padding', {
+                    config: draftConfig,
+                  });
+                  const sc = res?.structuredContent as PromptPaddingPreviewResult | undefined;
+                  return sc ?? null;
                 }}
               />
 
@@ -4282,6 +4430,7 @@ export function AppView() {
                     <strong>多周目存档管理（{activeCard.name}）</strong>
                     <button
                       className="btn btn-xs btn-primary"
+                      disabled={Boolean(pendingSend)}
                       onClick={async () => {
                         await callTool('story_app_new_chat_slot', {});
                         setStatusMsg('已开启新周目（旧周目记录完好保留）');
@@ -4302,6 +4451,7 @@ export function AppView() {
                           {!isCurrent && (
                             <button
                               className="btn btn-xs"
+                              disabled={Boolean(pendingSend)}
                               onClick={() =>
                                 callTool('story_app_switch_chat_slot', { slotId: slot.slotId })
                               }

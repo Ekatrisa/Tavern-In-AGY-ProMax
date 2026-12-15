@@ -70,8 +70,17 @@ export interface ResumeBudgetOptions {
   hasOpeningGreeting?: boolean;
 }
 
+// Keep at most one recently-read archive's snapshots; large archives use the uncached path.
+const SNAPSHOT_CACHE_MAX_FILE_BYTES = 32 * 1024 * 1024;
+const SNAPSHOT_CACHE_TTL_MS = 10_000;
+
 export class StoryLogStore {
   private readonly storiesDir: string;
+  private snapshotCache?: {
+    revision: string;
+    snapshots: Map<string, StoryTurn['statData']>;
+    timer: ReturnType<typeof setTimeout>;
+  };
 
   constructor(dataDir: string) {
     this.storiesDir = path.join(dataDir, 'stories');
@@ -82,6 +91,20 @@ export class StoryLogStore {
 
   private filePath(storyKey: string): string {
     return path.join(this.storiesDir, `${safeKey(storyKey)}.jsonl`);
+  }
+
+  getFileRevision(storyKey: string): { revision: string; exists: boolean; size: number } | null {
+    try {
+      const stat = fs.statSync(this.filePath(storyKey), { bigint: true });
+      return {
+        revision: JSON.stringify([storyKey, ...[stat.dev, stat.ino, stat.size, stat.ctimeNs, stat.mtimeNs].map(String)]),
+        exists: true,
+        size: Number(stat.size),
+      };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return null;
+      return { revision: JSON.stringify([storyKey, 'missing']), exists: false, size: 0 };
+    }
   }
 
   /**
@@ -170,6 +193,32 @@ export class StoryLogStore {
       }
     }
     return turns;
+  }
+
+  readSnapshots(storyKey: string, turnIds: string[]): Map<string, StoryTurn['statData']> {
+    const stamp = this.getFileRevision(storyKey);
+    if (this.snapshotCache && this.snapshotCache.revision !== stamp?.revision) {
+      clearTimeout(this.snapshotCache.timer);
+      this.snapshotCache = undefined;
+    }
+    if (!this.snapshotCache) {
+      const wanted = new Set(turnIds);
+      const snapshots = new Map<string, StoryTurn['statData']>();
+      const cacheable = stamp?.exists && stamp.size <= SNAPSHOT_CACHE_MAX_FILE_BYTES;
+      for (const turn of this.readTurns(storyKey)) {
+        if (cacheable || wanted.has(turn.turnId)) snapshots.set(turn.turnId, turn.statData);
+      }
+      // Do not publish a cache for a file that changed during the synchronous read.
+      if (cacheable && this.getFileRevision(storyKey)?.revision === stamp.revision) {
+        const timer = setTimeout(() => { this.snapshotCache = undefined; }, SNAPSHOT_CACHE_TTL_MS);
+        timer.unref();
+        this.snapshotCache = { revision: stamp.revision, snapshots, timer };
+      } else {
+        return new Map(turnIds.map(id => [id, snapshots.get(id)]));
+      }
+    }
+    const snapshots = this.snapshotCache.snapshots;
+    return new Map(turnIds.map(id => [id, snapshots.get(id)]));
   }
 
   appendTurn(
@@ -330,13 +379,13 @@ export class StoryLogStore {
       opts.maxTurns && opts.maxTurns > 0 ? turns.slice(-opts.maxTurns) : turns;
 
     const memCfg = resolveMemoryPluginConfig(opts.memoryPlugin);
-    const resumeMacroCtx = {
+    const resumeMacroCtx = (turn: StoryTurn) => ({
       char: charName,
-      user: userName,
+      user: turn.userName || userName,
       persona: '',
       scenario: '',
       vars: {} as Record<string, string>,
-    };
+    });
 
     // Memory plugin mode: older floors are compressed to per-turn summaries, latest N floors stay in full prose.
     if (memCfg.enabled) {
@@ -350,7 +399,8 @@ export class StoryLogStore {
 
       for (let i = split.fullEntries.length - 1; i >= 0; i--) {
         const { turn: t, includeUserFull } = split.fullEntries[i];
-        const aiDepth = msgDepth++;
+        const aiDepth = msgDepth;
+        if (!t.userOnly) msgDepth++;
         const userDepth = t.userMessage && includeUserFull ? msgDepth++ : aiDepth + 1;
         const parts: string[] = [];
         if (t.userMessage && includeUserFull) {
@@ -360,22 +410,24 @@ export class StoryLogStore {
                   placement: 1,
                   target: 'prompt',
                   depth: userDepth,
-                  macroCtx: resumeMacroCtx,
+                  macroCtx: resumeMacroCtx(t),
                 })
               : t.userMessage;
-          parts.push(`\n### Turn ${t.index} (${userName})\n${userText}`);
+          parts.push(`\n### Turn ${t.index} (${t.userName || userName})\n${userText}`);
         }
-        const strippedNarrative = stripMemorySummaryTags(t.narrative);
-        const aiText =
-          regexScripts.length > 0
-            ? applyRegexScripts(strippedNarrative, regexScripts, {
-                placement: 2,
-                target: 'prompt',
-                depth: aiDepth,
-                macroCtx: resumeMacroCtx,
-              })
-            : strippedNarrative;
-        parts.push(`\n### Turn ${t.index} (${charName})\n${aiText}`);
+        if (!t.userOnly) {
+          const strippedNarrative = stripMemorySummaryTags(t.narrative);
+          const aiText =
+            regexScripts.length > 0
+              ? applyRegexScripts(strippedNarrative, regexScripts, {
+                  placement: 2,
+                  target: 'prompt',
+                  depth: aiDepth,
+                  macroCtx: resumeMacroCtx(t),
+                })
+              : strippedNarrative;
+          parts.push(`\n### Turn ${t.index} (${charName})\n${aiText}`);
+        }
 
         const block = parts.join('\n');
         const blockTokens = estimateContextTokens(block);
@@ -398,7 +450,7 @@ export class StoryLogStore {
       const boundaryEntry = split.fullEntries[0];
       const boundaryUserLine =
         boundaryEntry && !boundaryEntry.includeUserFull && boundaryEntry.turn.userMessage?.trim()
-          ? `- [Turn #${boundaryEntry.turn.index} · ${userName}] ${boundaryEntry.turn.userMessage.trim()}`
+          ? `- [Turn #${boundaryEntry.turn.index} · ${boundaryEntry.turn.userName || userName}] ${boundaryEntry.turn.userMessage.trim()}`
           : '';
 
       const summaryLines: string[] = [];
@@ -432,7 +484,7 @@ export class StoryLogStore {
           (t.memorySummary && t.memorySummary.trim()) ||
           extractMemorySummary(t.narrative).summary ||
           buildFallbackSummary(t, Math.max(160, memCfg.summaryLengthHint));
-        const line = `- [Turn #${t.index}] ${text}`;
+        const line = `- [Turn #${t.index}${t.userOnly ? ` · ${t.userName || userName}` : ''}] ${text}`;
         const lineTokens = estimateContextTokens(line);
         const lineBytes = Buffer.byteLength(line, 'utf8');
         if (usedTokens + lineTokens > maxContextTokens || usedBytes + lineBytes > maxContextBytes) {
@@ -483,7 +535,8 @@ export class StoryLogStore {
 
     for (let i = candidateTurns.length - 1; i >= 0; i--) {
       const t = candidateTurns[i];
-      const aiDepth = msgDepth++;
+      const aiDepth = msgDepth;
+      if (!t.userOnly) msgDepth++;
       const userDepth = t.userMessage ? msgDepth++ : aiDepth + 1;
       const parts: string[] = [];
       if (t.userMessage) {
@@ -493,21 +546,23 @@ export class StoryLogStore {
                 placement: 1,
                 target: 'prompt',
                 depth: userDepth,
-                macroCtx: resumeMacroCtx,
+                macroCtx: resumeMacroCtx(t),
               })
             : t.userMessage;
-        parts.push(`\n### Turn ${t.index} (${userName})\n${userText}`);
+        parts.push(`\n### Turn ${t.index} (${t.userName || userName})\n${userText}`);
       }
-      const aiText =
-        regexScripts.length > 0
-          ? applyRegexScripts(t.narrative, regexScripts, {
-              placement: 2,
-              target: 'prompt',
-              depth: aiDepth,
-              macroCtx: resumeMacroCtx,
-            })
-          : t.narrative;
-      parts.push(`\n### Turn ${t.index} (${charName})\n${aiText}`);
+      if (!t.userOnly) {
+        const aiText =
+          regexScripts.length > 0
+            ? applyRegexScripts(t.narrative, regexScripts, {
+                placement: 2,
+                target: 'prompt',
+                depth: aiDepth,
+                macroCtx: resumeMacroCtx(t),
+              })
+            : t.narrative;
+        parts.push(`\n### Turn ${t.index} (${charName})\n${aiText}`);
+      }
 
       const block = parts.join('\n');
       const blockTokens = estimateContextTokens(block);

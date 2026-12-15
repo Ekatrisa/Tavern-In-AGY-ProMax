@@ -96,8 +96,9 @@ export function isRelayAlive(runtime: ImBridgeRuntimeState, now = Date.now()): b
 
 export function isDirectorBusy(storage: TavernStorage, now = Date.now()): boolean {
   const shared = storage.getSession('default');
-  if (shared.directorTurnState !== 'dispatched') return false;
-  const startedAt = shared.pendingDirectorInputAt ?? shared.stagedSidePaneInputAt ?? 0;
+  const startedAt = shared.lastTurnPersona?.startedAt ??
+    (shared.directorTurnState === 'dispatched' ? shared.pendingDirectorInputAt : undefined) ??
+    shared.stagedSidePaneInputAt ?? 0;
   if (!startedAt) return false;
   return now - startedAt < DIRECTOR_DISPATCH_STALE_MS;
 }
@@ -156,6 +157,7 @@ export function stageImInboundTurn(
   const now = Date.now();
   shared.stagedSidePaneInput = msg.text.trim();
   shared.stagedSidePaneInputAt = now;
+  shared.stagedSubmissionId = undefined;
   shared.lastTurnSource = 'im';
   shared.lastTurnImTarget = {
     provider: msg.provider,

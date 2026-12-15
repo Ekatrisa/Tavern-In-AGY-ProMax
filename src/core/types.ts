@@ -151,9 +151,13 @@ export interface LiveCharacterState {
 }
 
 export interface StoryTurn {
+  /** Imported player input not followed by an assistant message. */
+  userOnly?: true;
   turnId: string;
   index: number;
   userMessage?: string;
+  /** Speaker at the time of the turn. Older logs use the pre-migration name. */
+  userName?: string;
   narrative: string;
   /** Original floor text for display regexes that consume MVU markup. */
   displayNarrative?: string;
@@ -162,13 +166,8 @@ export interface StoryTurn {
   thought?: string;
   /** Per-turn concise plot summary (~200 chars) used when this floor falls outside the full-prose window */
   memorySummary?: string;
-  statsSnapshot?: {
-    location?: string;
-    timeOfDay?: string;
-    mood?: string;
-    outfit?: string;
-    affection?: number;
-  };
+  /** Optional fields keep existing JSONL snapshots readable after a plugin upgrade. */
+  statsSnapshot?: Partial<LiveCharacterState>;
   /** Per-floor MVU stat_data snapshot for exact rollback on Swipe/Re-roll */
   statData?: Record<string, unknown>;
   /** Explicit message-variable replacement, including intentionally removed or empty data. */
@@ -197,6 +196,34 @@ export interface MemoryPluginConfig {
   summaryDisplayMode?: 'fold' | 'hide';
   /** Long-term memory strategy for floors outside recentFullFloors */
   longTermMode?: MemoryLongTermMode;
+}
+
+export interface SensitiveWordFilterConfig {
+  /** Master toggle for pre-prompt sensitive-word to Taiwan Bopomofo (注音符号) filtering */
+  enabled: boolean;
+  /** Whether to include the built-in common single-char & two-char sensitive word list (default true) */
+  useBuiltInWords: boolean;
+  /** User custom rules, one per line: `词` (auto Bopomofo) or `词=自定义注音` (`#` lines are comments) */
+  customWordsText: string;
+  /** Whitelist of words exempted from replacement, one per line */
+  excludeWordsText: string;
+  /** Whether to inject a brief system hint so the model naturally understands Bopomofo terms (default true) */
+  injectHint: boolean;
+}
+
+export interface PromptPaddingConfig {
+  /** Master toggle for prepending a calibration corpus entry to assembled prompts */
+  enabled: boolean;
+  /** Selection mode: 'random' picks a random entry each turn; 'fixed' pins one entry for KV-Cache prefix stability */
+  mode?: 'random' | 'fixed';
+  /** Entry ID pinned when mode === 'fixed' (e.g. 'builtin-1' or 'custom-1') */
+  fixedEntryId?: string;
+  /** Whether to include the built-in corpus pool (default true) */
+  useBuiltInPool: boolean;
+  /** Optional user custom corpus entries separated by a standalone `---` line */
+  customCorpusText: string;
+  /** Optional custom ignore directive placed at the top of the isolation tag (blank = built-in directive) */
+  customIgnoreInstruction?: string;
 }
 
 export interface PendingForkContext {
@@ -238,7 +265,12 @@ export interface SessionRuntime {
   lastUserInputHash: string;
   /** Tracks which card & preset had SessionStart injected into this conversation */
   sessionStartCardId?: string;
+  sessionStartStoryKey?: string;
+  sessionStartContextEpoch?: number;
+  /** Changes when the active save or its history is replaced. */
+  storyContextEpoch?: number;
   sessionStartPresetId?: string;
+  sessionStartPersonaSignature?: string;
   /** Lorebook entry key (`${bookId}:${uid}`) -> last turn injected */
   injectedLorebookTurns: Record<string, number>;
   lastStateInjectedHash: string;
@@ -257,6 +289,8 @@ export interface SessionRuntime {
   /** Real user input staged by the side-pane reader so the main chat only receives a minimal floor-trigger signal */
   stagedSidePaneInput?: string;
   stagedSidePaneInputAt?: number;
+  stagedSubmissionId?: string;
+  activeSubmissionId?: string;
   /** Prompt blocks injected by helper scripts (e.g. `injectPrompts`) during side-pane pre-generation hooks */
   stagedScriptPrompts?: ScriptInjectedPrompt[];
   stagedScriptPromptsAt?: number;
@@ -264,6 +298,19 @@ export interface SessionRuntime {
   pendingDirectorScriptPrompts?: ScriptInjectedPrompt[];
   /** Fallback user message captured by PreInvocation in case story_commit_turn omits userMessage */
   lastUserInputForCommit?: string;
+  /** Last issued handoff ID, retained after consumption so untagged/delayed writes cannot bypass it. */
+  lastIssuedCommitId?: string;
+  /** Assigned by the RP origin hook, not provided by the writer. */
+  directorOriginConversationId?: string;
+  /** An immutable, per-child binding after seeing the parent's dispatch marker in host metadata. */
+  writerTurnBinding?: { turnId: string; rootConversationId: string };
+  /** Persona that was active when lastUserInputForCommit entered the RP hooks. */
+  lastTurnPersona?: {
+    storyKey: string;
+    userName: string;
+    userPersona: string;
+    startedAt: number;
+  };
   /** Tracks whether [Memory Summary Contract] has already been injected in this session */
   memoryContractInjected?: boolean;
   /**
@@ -558,6 +605,22 @@ export interface ChatSlotSummary {
   updatedAt: string;
 }
 
+export interface UserPersona {
+  id: string;
+  name: string;
+  description: string;
+}
+
+export interface UserPersonaLibrary {
+  activeId: string;
+  profiles: UserPersona[];
+}
+
+export type UserPersonaChange =
+  | { type: 'create'; name: string; description: string }
+  | { type: 'edit'; id: string; name: string; description: string }
+  | { type: 'activate' | 'delete'; id: string };
+
 export interface TavernConfig {
   enabled: boolean;
   allowExternalApiProxy?: boolean;
@@ -565,6 +628,8 @@ export interface TavernConfig {
   allowHostDomHelperMount?: boolean;
   userName: string;
   userPersona: string;
+  userPersonas?: UserPersonaLibrary;
+  legacyUserName?: string;
   activeCardId: string | null;
   activePresetId: string | null;
   activeLorebookIds: string[];
@@ -601,6 +666,10 @@ export interface TavernConfig {
   visibleFloorLimit?: number;
   /** Memory & sliding-window summary plugin configuration */
   memoryPlugin?: MemoryPluginConfig;
+  /** Pre-prompt sensitive-word to Taiwan Bopomofo (注音符号) filter configuration */
+  sensitiveWordFilter?: SensitiveWordFilterConfig;
+  /** Optional random prefix calibration corpus injection configuration */
+  promptPadding?: PromptPaddingConfig;
   /** External IM two-way bridge configuration (non-secret settings; secrets live in im-secrets.json) */
   imBridge?: ImBridgeConfig;
   /** Periodic character/worldbook background analyzer configuration (compatible with card-embedded RUBY configs) */
