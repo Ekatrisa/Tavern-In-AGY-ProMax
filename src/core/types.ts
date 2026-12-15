@@ -861,7 +861,7 @@ export function resolveImBridgeConfig(partial?: Partial<ImBridgeConfig>): ImBrid
 
 export function createDefaultPeriodicAnalyzerConfig(): PeriodicAnalyzerConfig {
   return {
-    enabled: true,
+    enabled: false,
     executor: 'subagent',
     subagentModel: 'flash',
     externalApi: {
