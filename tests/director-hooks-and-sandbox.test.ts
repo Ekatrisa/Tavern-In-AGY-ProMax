@@ -806,10 +806,20 @@ describe('sandbox-shim inline script escape safety', () => {
       );
       expect(defaultDispatch.injectSteps?.[0].systemMessage.systemMessage).toContain('TypeName="story-writer"');
 
-      // Switch to enhanced suite (routes both writer and QRF/analyzer to -enhanced)
+      // Switch to enhanced suite (routes both writer and QRF/analyzer to -enhanced, and includes post-commit note when TableDB is ON)
       storage.saveConfig({
         directorSubagentType: 'story-writer-enhanced',
         enhancedSubagentAcknowledged: true,
+        tableDatabase: {
+          enabled: true,
+          autoUpdateFrequency: 1,
+          autoUpdateThreshold: 3,
+          updateBatchSize: 3,
+          skipUpdateFloors: 0,
+          recentChronicleBlueLightCount: 3,
+          specialIndexLockEnabled: true,
+          worldbookTokenBudget: 16384,
+        },
         plotPlanner: { enabled: true, contextTurns: 6, includeTableDbContext: false, enableChronicleRecall: false, customPrompt: '' },
       });
       const enhancedDispatch = handlePreInvocation(
@@ -819,25 +829,59 @@ describe('sandbox-shim inline script escape safety', () => {
       const enhancedMsg = enhancedDispatch.injectSteps?.[0].systemMessage.systemMessage ?? '';
       expect(enhancedMsg).toContain('TypeName="story-analyzer-enhanced"');
       expect(enhancedMsg).toContain('TypeName="story-writer-enhanced"');
+      expect(enhancedMsg).toContain('[PENDING_ANALYSIS:');
 
-      // Switch to optional built-in self
+      // Unrelated window subagent MUST NOT hijack queued background analyzer jobs
+      const foreignSubagent = handleSessionStart(
+        { conversationId: 'foreign-child', rootConversationId: 'unrelated-coding-win', lastUserInput: 'Run code search' },
+        storage,
+      );
+      expect(foreignSubagent.injectSteps).toBeUndefined();
+
+      // Empty-queue manual trigger placeholder stays silent and never leaks into story-writer
+      const sharedForEmpty = storage.getSession('default');
+      sharedForEmpty.pendingAnalyzerQueue = undefined;
+      sharedForEmpty.activeAnalyzerJob = undefined;
+      sharedForEmpty.pendingDirectorInput = undefined;
+      storage.saveSession(sharedForEmpty);
+      const emptyTrigger = handlePreInvocation(
+        { conversationId: 'dir-switch', lastUserInput: '第 #记忆库 · 执行结构化记忆填表', invocationNum: 4 },
+        storage,
+      );
+      expect(emptyTrigger.injectSteps).toBeUndefined();
+      expect(storage.getSession('default').pendingDirectorInput).toBeUndefined();
+
+      // Switch to optional built-in self with background engines OFF (zero extra analysis note)
       storage.saveConfig({
         directorSubagentType: 'self',
+        tableDatabase: {
+          enabled: false,
+          autoUpdateFrequency: 1,
+          autoUpdateThreshold: 3,
+          updateBatchSize: 3,
+          skipUpdateFloors: 0,
+          recentChronicleBlueLightCount: 3,
+          specialIndexLockEnabled: true,
+          worldbookTokenBudget: 16384,
+        },
         plotPlanner: { enabled: false, contextTurns: 6, includeTableDbContext: false, enableChronicleRecall: false, customPrompt: '' },
       });
       const selfDispatch = handlePreInvocation(
-        { conversationId: 'dir-switch', lastUserInput: '坐下喝茶', invocationNum: 4 },
+        { conversationId: 'dir-switch', lastUserInput: '坐下喝茶', invocationNum: 5 },
         storage,
       );
-      expect(selfDispatch.injectSteps?.[0].systemMessage.systemMessage).toContain('TypeName="self"');
+      const selfMsg = selfDispatch.injectSteps?.[0].systemMessage.systemMessage ?? '';
+      expect(selfMsg).toContain('TypeName="self"');
+      expect(selfMsg).not.toContain('[PENDING_ANALYSIS:');
 
-      // Verify pure vs enhanced agent manifests
+      // Verify pure vs enhanced agent manifests (and no main-agent enhanced bypass)
       const agentsDir = path.resolve(process.cwd(), 'plugin', 'agents');
+      expect(fs.existsSync(path.join(agentsDir, 'story-director-enhanced.md'))).toBe(false);
       for (const pureFile of ['story-director.md', 'story-writer.md', 'story-analyzer.md']) {
         const text = fs.readFileSync(path.join(agentsDir, pureFile), 'utf8');
         expect(text).not.toContain('系统安全边界');
       }
-      for (const enhancedFile of ['story-director-enhanced.md', 'story-writer-enhanced.md', 'story-analyzer-enhanced.md']) {
+      for (const enhancedFile of ['story-writer-enhanced.md', 'story-analyzer-enhanced.md']) {
         const text = fs.readFileSync(path.join(agentsDir, enhancedFile), 'utf8');
         expect(text).toContain('1011');
         expect(text).not.toContain('l0-1i');

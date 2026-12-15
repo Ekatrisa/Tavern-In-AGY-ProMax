@@ -2235,6 +2235,9 @@ export function AppView() {
           ref={enhancedConfirmDialog}
           aria-label="加强版子智能体风险提示"
           className="card-box helper-notice"
+          onCancel={(e) => {
+            if (enhancedConfirmBusy) e.preventDefault();
+          }}
           onClose={() => {
             if (!enhancedConfirmBusy) setEnhancedConfirmOpen(false);
           }}
@@ -3556,6 +3559,10 @@ export function AppView() {
                     status={data.tableDbStatus}
                     onSaveConfig={(payload) => updateTableDbConfig(payload)}
                     onRunFill={async (targetSheetKeys) => {
+                      if (pendingSend) {
+                        setStatusMsg('当前正在落笔生成正文，请等本轮完成后再手动触发填表');
+                        return;
+                      }
                       const app = appRef.current;
                       if (!app) return;
                       const res = await callAppTool(
@@ -4072,6 +4079,10 @@ export function AppView() {
                   setStatusMsg(res?.isError ? '周期分析配置保存失败' : '周期分析配置已保存');
                 }}
                 onRunTasks={async (params) => {
+                  if (pendingSend) {
+                    setStatusMsg('当前正在落笔生成正文，请等本轮完成后再手动触发后台分析');
+                    return;
+                  }
                   const app = appRef.current;
                   if (!app) return;
                   const res = await callAppTool(

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   resolvePlotPlannerConfig,
   resolveTableDatabaseConfig,
@@ -69,7 +69,31 @@ export function TableDatabaseSettings({
   const [showImportBox, setShowImportBox] = useState(false);
   const [importDraft, setImportDraft] = useState('');
   const [importNameDraft, setImportNameDraft] = useState('');
+  const [applyTemplateToCurrent, setApplyTemplateToCurrent] = useState(false);
+  const [pendingOverwriteConfirm, setPendingOverwriteConfirm] = useState<{
+    kind: 'import' | 'reset';
+    payload: Record<string, unknown>;
+  } | null>(null);
+  const overwriteConfirmDialog = useRef<HTMLDialogElement>(null);
   const [showConfigBox, setShowConfigBox] = useState(false);
+
+  const existingDataRowCount = sheets.reduce((acc, s) => acc + Math.max(0, s.content.length - 1), 0);
+  const existingLockCount = Object.values(status?.lockedRowsBySheet ?? {}).reduce(
+    (acc, list) => acc + (Array.isArray(list) ? list.length : 0),
+    0,
+  );
+  const existingSnapshotCount = status?.snapshotOrdinals?.length ?? 0;
+  const hasExistingTableMemory =
+    Boolean(status?.hasDataRows) ||
+    existingDataRowCount > 0 ||
+    existingLockCount > 0 ||
+    existingSnapshotCount > 0;
+
+  useEffect(() => {
+    if (pendingOverwriteConfirm && overwriteConfirmDialog.current && !overwriteConfirmDialog.current.open) {
+      overwriteConfirmDialog.current.showModal();
+    }
+  }, [pendingOverwriteConfirm]);
   const [plotPromptDraft, setPlotPromptDraft] = useState(plotCfg.customPrompt);
   const [dbModelOverrideDraft, setDbModelOverrideDraft] = useState(dbCfg.externalModelOverride ?? '');
   const [plotModelOverrideDraft, setPlotModelOverrideDraft] = useState(plotCfg.externalModelOverride ?? '');
@@ -109,6 +133,24 @@ export function TableDatabaseSettings({
     } finally {
       setBusy(false);
     }
+  };
+
+  const executeTemplateAction = async (kind: 'import' | 'reset', payload: Record<string, unknown>) => {
+    await runAction(async () => {
+      const ok = await onImportTemplate(payload);
+      if (ok) {
+        setShowImportBox(false);
+        if (kind === 'import') setImportDraft('');
+      }
+    });
+  };
+
+  const requestTemplateAction = (kind: 'import' | 'reset', payload: Record<string, unknown>) => {
+    if (payload.applyToCurrentStory !== false && hasExistingTableMemory) {
+      setPendingOverwriteConfirm({ kind, payload });
+      return;
+    }
+    void executeTemplateAction(kind, payload);
   };
 
   const executorLabel =
@@ -364,7 +406,13 @@ export function TableDatabaseSettings({
           <button
             className="btn btn-xs"
             disabled={busy}
-            onClick={() => setShowImportBox((v) => !v)}
+            onClick={() => {
+              setShowImportBox((v) => {
+                const next = !v;
+                if (next) setApplyTemplateToCurrent(!hasExistingTableMemory);
+                return next;
+              });
+            }}
           >
             📥 导入 shujuku 模板
           </button>
@@ -583,42 +631,107 @@ export function TableDatabaseSettings({
               value={importDraft}
               onChange={(e) => setImportDraft(e.currentTarget.value)}
             />
+            <label
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 6,
+                fontSize: 12,
+                cursor: 'pointer',
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={applyTemplateToCurrent}
+                onChange={(e) => setApplyTemplateToCurrent(e.currentTarget.checked)}
+              />
+              <span>
+                同时应用并重置当前存档的表格
+                {hasExistingTableMemory
+                  ? `（⚠️ 会清空当前 ${existingDataRowCount} 行记忆、${existingLockCount} 条行锁与 ${existingSnapshotCount} 个快照）`
+                  : '（当前存档尚无表格记忆）'}
+              </span>
+            </label>
             <div className="row-actions" style={{ gap: 6 }}>
               <button
                 className="btn btn-xs btn-primary"
                 disabled={busy || !importDraft.trim()}
                 onClick={() =>
-                  void runAction(async () => {
-                    const ok = await onImportTemplate({
-                      templateJson: importDraft,
-                      templateName: importNameDraft.trim() || undefined,
-                      applyToCurrentStory: true,
-                    });
-                    if (ok) {
-                      setShowImportBox(false);
-                      setImportDraft('');
-                    }
+                  requestTemplateAction('import', {
+                    templateJson: importDraft,
+                    templateName: importNameDraft.trim() || undefined,
+                    applyToCurrentStory: applyTemplateToCurrent,
                   })
                 }
               >
-                导入并应用到当前存档
+                {applyTemplateToCurrent ? '导入并覆盖当前存档' : '仅导入为新存档默认模板'}
               </button>
               <button
                 className="btn btn-xs"
                 disabled={busy}
                 onClick={() =>
-                  void runAction(async () => {
-                    const ok = await onImportTemplate({ resetToDefault: true, applyToCurrentStory: true });
-                    if (ok) setShowImportBox(false);
+                  requestTemplateAction('reset', {
+                    resetToDefault: true,
+                    applyToCurrentStory: applyTemplateToCurrent,
                   })
                 }
               >
-                恢复内置默认 8 表
+                {applyTemplateToCurrent ? '恢复默认 8 表并清空当前表格' : '仅恢复新存档默认 8 表'}
               </button>
             </div>
           </div>
         )}
       </div>
+
+      {pendingOverwriteConfirm && (
+        <dialog
+          ref={overwriteConfirmDialog}
+          aria-label="确认覆盖当前存档表格记忆"
+          className="card-box helper-notice"
+          onCancel={(e) => {
+            if (busy) e.preventDefault();
+          }}
+          onClose={() => {
+            if (!busy) setPendingOverwriteConfirm(null);
+          }}
+        >
+          <strong style={{ display: 'block', marginBottom: 8 }}>⚠️ 确认覆盖当前存档表格记忆</strong>
+          <p style={{ margin: '0 0 14px', lineHeight: 1.6 }}>
+            当前存档已积累 {existingDataRowCount} 行表格记忆
+            {existingLockCount > 0 ? `、${existingLockCount} 条行锁` : ''}
+            {existingSnapshotCount > 0 ? `、${existingSnapshotCount} 个回滚快照` : ''}。
+            {pendingOverwriteConfirm.kind === 'reset'
+              ? '恢复内置默认 8 表并应用到当前存档'
+              : '导入新模板并应用到当前存档'}
+            将清空这些表格记忆且无法撤销（不会删除正文楼层）。确定继续吗？
+          </p>
+          <div className="row" style={{ justifyContent: 'flex-end', gap: 8 }}>
+            <button
+              className="btn"
+              disabled={busy}
+              onClick={() => {
+                overwriteConfirmDialog.current?.close();
+                setPendingOverwriteConfirm(null);
+              }}
+            >
+              取消
+            </button>
+            <button
+              className="btn btn-danger"
+              disabled={busy}
+              onClick={async () => {
+                const pending = pendingOverwriteConfirm;
+                if (!pending) return;
+                await executeTemplateAction(pending.kind, pending.payload);
+                overwriteConfirmDialog.current?.close();
+                setPendingOverwriteConfirm(null);
+              }}
+            >
+              {busy ? '正在应用...' : '确认清空并应用'}
+            </button>
+          </div>
+        </dialog>
+      )}
 
       {/* Multi-sheet tabs & interactive table editor */}
       {sheets.length > 0 && activeSheet && (

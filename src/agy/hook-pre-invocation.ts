@@ -415,6 +415,10 @@ export function handlePreInvocation(
       storage.saveSession(session);
     }
     const { writerType, analyzerType } = resolveDirectorSubagentTypes(config.directorSubagentType);
+    const postCommitAnalysisNote =
+      (analyzerEnabled || tableDbEnabled) && analyzerCfg.executor === 'subagent'
+        ? ` If the writer reply includes [PENDING_ANALYSIS:<count> model=<tier>...] (optional type=<agent>), dispatch \`${analyzerType}\` (or the specified type) via invoke_subagent(TypeName="${analyzerType}", Role="Story Background Analyzer", Model="<tier>", Prompt="${ANALYZER_PROMPT_MARKER} 执行当前待处理的后台档案分析任务，并通过 story_update_state 提交结果。"), wait for completion, kill it, repeat while [REMAINING:N] > 0 (max 6 tasks), then strip the tag and reply with only the 1-line floor index.`
+        : '';
     if (plotPlannerActive && shared.pendingDirectorInput) {
       const activeSlotForPlot = config.activeChatSlots?.[card.id] || 'default';
       const storyKeyForPlot = resolveStoryKey(card.id, activeSlotForPlot);
@@ -441,7 +445,7 @@ export function handlePreInvocation(
           {
             systemMessage: {
               systemMessage:
-                `[Story Director · Two-Stage Plot + Turn Router] Step 1: Dispatch \`${analyzerType}\` via invoke_subagent(TypeName="${analyzerType}", Role="Story Plot Planner", Model="${analyzerCfg.subagentModel}", Prompt="${ANALYZER_PROMPT_MARKER} 执行前置剧情规划并通过 story_update_state 提交结果。"), wait for completion, and immediately kill that subagent. Step 2: Immediately delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer", Prompt=${JSON.stringify(formatWriterDispatch(turnId))}), wait for completion, clean up the subagent, and reply with only the 1-line floor index.`,
+                `[Story Director · Two-Stage Plot + Turn Router] Step 1: Dispatch \`${analyzerType}\` via invoke_subagent(TypeName="${analyzerType}", Role="Story Plot Planner", Model="${analyzerCfg.subagentModel}", Prompt="${ANALYZER_PROMPT_MARKER} 执行前置剧情规划并通过 story_update_state 提交结果。"), wait for completion, and immediately kill that subagent. Step 2: Immediately delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer", Prompt=${JSON.stringify(formatWriterDispatch(turnId))}), wait for completion, clean up the subagent, and reply with only the 1-line floor index.${postCommitAnalysisNote}`,
             },
           },
         ],
@@ -452,7 +456,7 @@ export function handlePreInvocation(
         {
           systemMessage: {
             systemMessage:
-              `[Story Director · Turn Router] Delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer", Prompt=${JSON.stringify(formatWriterDispatch(turnId))}), wait for completion, clean up the subagent, and reply with only the 1-line floor index.`,
+              `[Story Director · Turn Router] Delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer", Prompt=${JSON.stringify(formatWriterDispatch(turnId))}), wait for completion, clean up the subagent, and reply with only the 1-line floor index.${postCommitAnalysisNote}`,
           },
         },
       ],

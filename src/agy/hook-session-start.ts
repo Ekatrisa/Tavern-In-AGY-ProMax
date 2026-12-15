@@ -105,10 +105,17 @@ export function handleSessionStart(
       ? getFreshAnalyzerQueueInfo(storage)
       : { count: 0, newestCreatedAt: 0, oldestCreatedAt: 0 };
 
+  const analyzerRootId = payload.rootConversationId;
+  const analyzerOriginId = shared.directorOriginConversationId;
+  const analyzerRootMismatch = Boolean(
+    analyzerRootId && analyzerOriginId && (analyzerRootId !== analyzerOriginId || convId === analyzerRootId),
+  );
+
   if (
     (anyBackgroundJobEnabled || analyzerQueueInfo.count > 0) &&
     !session.rpModeActive &&
     !hasMatchingPendingFork &&
+    !analyzerRootMismatch &&
     analyzerQueueInfo.count > 0
   ) {
     const recentBootTexts = payload.transcriptPath
@@ -119,7 +126,11 @@ export function handleSessionStart(
       recentBootTexts.some((t) => isAnalyzerSubagentPromptText(t));
     // Never hijack an explicit story-writer boot even if a queued backlog job happens to have a newer timestamp!
     const isWriterBootText = (t?: string) =>
-      Boolean(t && t.includes('story_commit_turn') && !isAnalyzerSubagentPromptText(t));
+      Boolean(
+        t &&
+          (t.startsWith('[Tavern RP dispatch:') || t.includes('story_commit_turn')) &&
+          !isAnalyzerSubagentPromptText(t),
+      );
     const explicitWriterBoot =
       !explicitAnalyzerBoot &&
       (isWriterBootText(payload.lastUserInput) || recentBootTexts.some((t) => isWriterBootText(t)));
