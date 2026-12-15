@@ -601,7 +601,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
 
 export const server = new McpServer({
   name: 'tavern-in-agy',
-  version: '0.8.9',
+  version: '0.9.0',
 });
 
 // Static allowlist of trusted read-only public CDNs for CSP `connectDomains`.
