@@ -61,6 +61,19 @@ describe('turn and save integrity across the host hooks', () => {
     fs.rmSync(dataDir, {recursive: true, force: true});
   });
 
+  it('commits three-argument MVU updates through the real tool and persists new values', async () => {
+    await call('story_commit_turn', { narrative: '学徒初到。<UpdateVariable>_.set("hp", 8);</UpdateVariable>' });
+    const turnId = hookTurnId(pre('请学徒继续练习'));
+    expect(turnId).toBeDefined();
+    const committed = await call('story_commit_turn', {
+      turnId, narrative: '学徒进步了。<UpdateVariable>_.set("hp", 8, 11);</UpdateVariable>',
+    });
+    expect(committed.committedTurn.narrative).toBe('学徒进步了。');
+    expect(storage.getSession('default').statData).toMatchObject({ hp: 11 });
+    expect(log.readTurns('hero').at(-1)?.statData).toMatchObject({ hp: 11 });
+    expect((await call('story_app_bootstrap')).statData).toMatchObject({ hp: 11 });
+  });
+
   it('rejects stale, duplicate and untagged replies without disturbing a newer turn', async () => {
     const stale = hookTurnId(pre('请求A'));
     expect(stale).toBeDefined();
