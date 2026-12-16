@@ -17,6 +17,7 @@ import type {
   UserPersonaChange,
 } from '../core/types';
 import { UserPersonas, type PersonaSnapshot } from './UserPersonas';
+import { CharacterCardLibrary } from './CharacterCardLibrary';
 import { ImBridgeSettings, type ImBridgeStatusSummary } from './ImBridgeSettings';
 import {
   PeriodicAnalyzerSettings,
@@ -107,6 +108,8 @@ interface CardSummary {
   /** Full card fields for the ACTIVE card only, consumed by in-floor sandbox widgets. */
   charData?: CardFrontendPayload['charData'];
   avatarDataUrl?: string;
+  avatarSize?: number;
+  importedAt?: string;
   avatar?: string;
   hasEmbeddedLorebook: boolean;
   embeddedLorebookName?: string;
@@ -323,6 +326,15 @@ export function AppView() {
   const composerTextRef = useRef<string>('');
   const [data, setData] = useState<BootstrapData | null>(null);
   const [tab, setTab] = useState<TabKey>('chat');
+  const [cardLibraryEpoch, setCardLibraryEpoch] = useState(0);
+  const [cardAvatarRefresh, setCardAvatarRefresh] = useState(0);
+  const loadCardAvatars = useCallback(async (ids: string[], signal: AbortSignal) => {
+    const app = appRef.current;
+    if (!app) return [];
+    const response = await callAppTool(app, 'story_app_card_avatars', { ids }, { signal });
+    const result = response.structuredContent as { avatars?: Array<{ id: string; dataUrl: string }> } | undefined;
+    return response.isError ? [] : result?.avatars ?? [];
+  }, []);
   const [memorySubTab, setMemorySubTab] = useState<'window' | 'table_db' | 'plot_planner'>('window');
   const [personaRefresh, setPersonaRefresh] = useState(0);
   const requestPersonas = useCallback(async (change?: UserPersonaChange, revision?: string) => {
@@ -551,7 +563,7 @@ export function AppView() {
             const old = prev?.cards.find((x) => x.id === c.id);
             return {
               ...c,
-              avatarDataUrl: c.avatarDataUrl ?? old?.avatarDataUrl,
+              avatarDataUrl: c.avatarDataUrl ?? (c.id === sc.config.activeCardId ? old?.avatarDataUrl : undefined),
               embeddedLorebookEntries: c.embeddedLorebookEntries ?? old?.embeddedLorebookEntries,
             };
           }),
@@ -787,6 +799,7 @@ export function AppView() {
         }
         setData(sc);
         if (name === 'story_app_bootstrap') {
+          setCardAvatarRefresh((rev) => rev + 1);
           setStatusMsg((prev) => (prev === '正在连接 TavernInAGY 本地引擎...' ? '正文与 MVU 状态已同步' : prev));
         }
         if (sc.addedResourceOrigins?.length) {
@@ -1068,6 +1081,7 @@ export function AppView() {
         setActive: true,
       });
       if (ok) {
+        setCardLibraryEpoch((rev) => rev + 1);
         setStatusMsg(`已导入并启用角色卡: ${file.name}`);
       }
     } catch (err) {
@@ -3029,48 +3043,17 @@ export function AppView() {
                 <strong>story-director</strong>
                 ），在此一键切卡即刻生效。
               </div>
-              {data.cards.length === 0 && (
-                <div className="muted">暂未导入角色卡，点击右上角导入标准 PNG/JSON 角色卡。</div>
-              )}
-              {data.cards.map((card) => {
-                const isActive = data.config.activeCardId === card.id;
-                return (
-                  <div key={card.id} className="card-box" style={{ background: 'var(--ink-header)' }}>
-                    <div className="row">
-                      <div className="row" style={{ justifyContent: 'flex-start' }}>
-                        {card.avatarDataUrl && <img className="avatar" src={card.avatarDataUrl} alt={card.name} />}
-                        <div>
-                          <strong>{card.name}</strong>
-                          <div className="muted">
-                            {card.hasEmbeddedLorebook ? `内嵌世界书 ${card.embeddedLorebookCount} 条` : '无内嵌世界书'}
-                          </div>
-                        </div>
-                      </div>
-                      <div className="row">
-                        <button
-                          className={`btn ${isActive ? 'btn-primary' : ''}`}
-                          disabled={regexBusy || Boolean(pendingSend)}
-                          onClick={() =>
-                            callTool('story_app_update_config', {
-                              activeCardId: isActive ? null : card.id,
-                            })
-                          }
-                        >
-                          {isActive ? '已激活' : '启用'}
-                        </button>
-                        <button
-                          className="btn btn-danger"
-                          disabled={regexBusy}
-                          onClick={() => callTool('story_app_delete_asset', { kind: 'card', id: card.id })}
-                        >
-                          删
-                        </button>
-                      </div>
-                    </div>
-                    {card.scenario && <div className="muted">场景：{card.scenario.slice(0, 100)}</div>}
-                  </div>
-                );
-              })}
+              <CharacterCardLibrary
+                key={cardLibraryEpoch}
+                cards={data.cards}
+                avatarRefresh={cardAvatarRefresh}
+                activeId={data.config.activeCardId}
+                activateDisabled={regexBusy || Boolean(pendingSend)}
+                deleteDisabled={regexBusy}
+                loadAvatars={loadCardAvatars}
+                onSelect={(id) => void callTool('story_app_update_config', { activeCardId: id })}
+                onDelete={(id) => void callTool('story_app_delete_asset', { kind: 'card', id })}
+              />
 
               {activeCard && renderRegexManager(
                 `角色卡正则脚本（${activeCard.name}）`,

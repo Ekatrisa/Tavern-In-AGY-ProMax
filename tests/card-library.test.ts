@@ -1,0 +1,69 @@
+import { describe, expect, it } from 'vitest';
+import { CardAvatarCache, batchCardAvatars, getCardLibraryPage, indexCardLibrary } from '../src/core/card-library.js';
+
+const cards = Array.from({ length: 100 }, (_, i) => ({
+  id: String(i),
+  name: i % 2 ? `云岚 ${i}` : `Evelyn ${i}`,
+  tags: [i % 5 === 0 ? 'Sword' : '灵药'],
+  importedAt: new Date(i * 1000).toISOString(),
+}));
+const index = indexCardLibrary(cards);
+
+describe('character card library', () => {
+  it('shows at most 12 cards and reaches all 100 exactly once without mutating the source order', () => {
+    const pages = Array.from({ length: 9 }, (_, page) => getCardLibraryPage(index, '', page));
+    expect(pages.map((p) => p.cards.length)).toEqual([12, 12, 12, 12, 12, 12, 12, 12, 4]);
+    expect(new Set(pages.flatMap((p) => p.cards.map((c) => c.id))).size).toBe(100);
+    expect(pages[0].cards[0].id).toBe('99');
+    expect(cards[0].id).toBe('0');
+  });
+
+  it('finds Chinese, English, full-width input and combinations of name and tags', () => {
+    expect(getCardLibraryPage(index, '云岚 ９９', 0).cards.map((c) => c.id)).toEqual(['99']);
+    expect(getCardLibraryPage(index, '  ＥＶＥＬＹＮ sword ', 0).count).toBe(10);
+    expect(getCardLibraryPage(index, '不存在', 0).count).toBe(0);
+    expect(getCardLibraryPage(index, '   ', 0).count).toBe(100);
+  });
+
+  it('clamps the page after the final page empties or a search narrows the list', () => {
+    const newIndex = indexCardLibrary(cards.slice(0, 96));
+    expect(getCardLibraryPage(newIndex, '', 8)).toMatchObject({ count: 96, pageCount: 8, page: 7 });
+    expect(getCardLibraryPage(index, '云岚 99', 8)).toMatchObject({ count: 1, pageCount: 1, page: 0 });
+    expect(getCardLibraryPage(index, '不存在', 8)).toMatchObject({ count: 0, page: 0, cards: [] });
+  });
+
+  it('batches only valid-sized thumbnails within the app response budget and page size', () => {
+    expect(batchCardAvatars([
+      { id: 'a', size: 800_000 },
+      { id: 'b', size: 300_000 },
+      { id: 'c', size: 400_000 },
+      { id: 'd', size: 1_200_001 },
+      { id: 'e', size: 0 },
+    ])).toEqual([['a', 'b'], ['c']]);
+    expect(batchCardAvatars(Array.from({ length: 13 }, (_, i) => ({ id: String(i), size: 40 }))).map((batch) => batch.length)).toEqual([12, 1]);
+  });
+
+  it('keeps only recent valid covers, invalidates size changes and honors deletion/refresh', () => {
+    const cache = new CardAvatarCache();
+    const cover = 'x'.repeat(900_000);
+    cache.set('a', cover);
+    cache.set('b', cover);
+    for (let i = 0; i < 8; i++) cache.set('filler-' + i, cover);
+    expect(cache.get('a', cover.length)).toBe(cover);
+    cache.set('c', cover);
+    expect(cache.get('b', cover.length)).toBeUndefined();
+    expect(cache.get('c', cover.length + 1)).toBeUndefined();
+    cache.retain(new Set(['c']));
+    expect(cache.get('a', cover.length)).toBeUndefined();
+    cache.clear();
+    expect(cache.get('c', cover.length)).toBeUndefined();
+    for (let i = 0; i < 121; i++) cache.set(String(i), 'x');
+    expect(cache.get('0', 1)).toBeUndefined();
+    expect(cache.get('120', 1)).toBe('x');
+  });
+
+  it('lists older saved cards even if they have no tags', () => {
+    const legacy = indexCardLibrary([{ id: 'old', name: '白鹭' }]);
+    expect(getCardLibraryPage(legacy, '白鹭', 0).count).toBe(1);
+  });
+});

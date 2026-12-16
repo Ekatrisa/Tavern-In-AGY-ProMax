@@ -1,0 +1,98 @@
+export const CARD_LIBRARY_PAGE_SIZE = 12;
+export const CARD_AVATAR_RESPONSE_BUDGET = 1_200_000;
+
+export interface CardLibraryEntry {
+  id: string;
+  name: string;
+  tags?: string[];
+  importedAt?: string;
+}
+
+function normalizeSearchText(value: string) {
+  return value.normalize('NFKC').toLowerCase();
+}
+
+export function indexCardLibrary<T extends CardLibraryEntry>(cards: readonly T[]) {
+  return [...cards]
+    .sort((a, b) => (b.importedAt ?? '').localeCompare(a.importedAt ?? ''))
+    .map((card) => ({ card, searchText: normalizeSearchText([card.name, ...(Array.isArray(card.tags) ? card.tags : [])].join(' ')) }));
+}
+
+export function getCardLibraryPage<T extends CardLibraryEntry>(
+  index: ReadonlyArray<{ card: T; searchText: string }>,
+  query: string,
+  requestedPage: number,
+) {
+  const terms = normalizeSearchText(query).trim().split(/\s+/).filter(Boolean);
+  const filtered = terms.length ? index.filter(({ searchText }) => terms.every((term) => searchText.includes(term))) : index;
+  const pageCount = Math.max(1, Math.ceil(filtered.length / CARD_LIBRARY_PAGE_SIZE));
+  const page = Math.min(Math.max(requestedPage, 0), pageCount - 1);
+  const start = page * CARD_LIBRARY_PAGE_SIZE;
+  return {
+    cards: filtered.slice(start, start + CARD_LIBRARY_PAGE_SIZE).map(({ card }) => card),
+    count: filtered.length,
+    page,
+    pageCount,
+  };
+}
+
+export function batchCardAvatars(entries: ReadonlyArray<{ id: string; size: number }>): string[][] {
+  const batches: string[][] = [];
+  let batch: string[] = [];
+  let size = 0;
+  for (const entry of entries) {
+    if (entry.size <= 0 || entry.size > CARD_AVATAR_RESPONSE_BUDGET) continue;
+    if (size + entry.size > CARD_AVATAR_RESPONSE_BUDGET || batch.length >= CARD_LIBRARY_PAGE_SIZE) {
+      batches.push(batch);
+      batch = [];
+      size = 0;
+    }
+    batch.push(entry.id);
+    size += entry.size;
+  }
+  if (batch.length) batches.push(batch);
+  return batches;
+}
+
+// Keep previously viewed covers within a hard memory budget. A ~100-card library
+// with normal thumbnails fits, so flipping across it repeatedly does not re-fetch everything.
+const AVATAR_CACHE_COUNT = CARD_LIBRARY_PAGE_SIZE * 10;
+const AVATAR_CACHE_BUDGET = CARD_AVATAR_RESPONSE_BUDGET * 8;
+
+export class CardAvatarCache {
+  private readonly entries = new Map<string, string>();
+  private chars = 0;
+
+  get(id: string, size: number): string | undefined {
+    const value = this.entries.get(id);
+    if (!value || value.length !== size) return undefined;
+    this.entries.delete(id);
+    this.entries.set(id, value);
+    return value;
+  }
+
+  set(id: string, value: string) {
+    this.delete(id);
+    if (value.length > AVATAR_CACHE_BUDGET) return;
+    this.entries.set(id, value);
+    this.chars += value.length;
+    for (const oldest of this.entries.keys()) {
+      if (this.chars <= AVATAR_CACHE_BUDGET && this.entries.size <= AVATAR_CACHE_COUNT) break;
+      this.delete(oldest);
+    }
+  }
+
+  retain(ids: ReadonlySet<string>) {
+    for (const id of this.entries.keys()) if (!ids.has(id)) this.delete(id);
+  }
+
+  clear() {
+    this.entries.clear();
+    this.chars = 0;
+  }
+
+  private delete(id: string) {
+    this.chars -= this.entries.get(id)?.length ?? 0;
+    this.entries.delete(id);
+  }
+}

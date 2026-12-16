@@ -1,3 +1,4 @@
+import { CARD_AVATAR_RESPONSE_BUDGET, CARD_LIBRARY_PAGE_SIZE } from '../core/card-library.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -463,18 +464,14 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
     : resolveRegexScripts(globalScripts, activePresetObj, activeCardObj)
         .filter((r) => !r.disabled && !isRegexSection(r) && (r.markdownOnly || !r.promptOnly));
 
-  let remainingAvatarBudget = 1_200_000;
   return {
     config,
     cards: cards.map((c) => {
       const isActiveCard = c.id === config.activeCardId;
-      let avatarDataUrl: string | undefined;
-      if (!opts?.omitAvatars && c.avatarDataUrl) {
-        if (c.avatarDataUrl.length <= remainingAvatarBudget || (isActiveCard && c.avatarDataUrl.length <= 256_000)) {
-          avatarDataUrl = c.avatarDataUrl;
-          remainingAvatarBudget = Math.max(0, remainingAvatarBudget - c.avatarDataUrl.length);
-        }
-      }
+      const avatarSize = c.avatarDataUrl?.length ?? 0;
+      const avatarDataUrl = !opts?.omitAvatars && isActiveCard && avatarSize <= CARD_AVATAR_RESPONSE_BUDGET
+        ? c.avatarDataUrl
+        : undefined;
       const allGreetings = isActiveCard ? [c.firstMessage, ...(c.alternateGreetings ?? [])] : undefined;
       const rawGreetingIdx = isActiveCard ? (config.activeGreetingIndices?.[storyKey] ?? 0) : 0;
       const activeGreetingIndex = allGreetings
@@ -506,6 +503,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
             }
           : undefined,
         avatarDataUrl,
+        avatarSize,
         hasEmbeddedLorebook: Boolean(c.embeddedLorebook),
         embeddedLorebookName: c.embeddedLorebook?.name,
         charWorldbookName: (typeof c.customExtensions?.world === 'string' && c.customExtensions.world) || c.embeddedLorebook?.name,
@@ -1303,6 +1301,29 @@ registerAppAction(
       content: [{ type: 'text', text: 'ok' }],
       structuredContent: buildBootstrapPayload(),
     };
+  },
+);
+
+registerAppAction(
+  'story_app_card_avatars',
+  {
+    title: 'Get Character Card Thumbnails',
+    description: 'Fetch bounded thumbnails for the character cards visible on the current library page.',
+    inputSchema: { ids: z.array(z.string().max(256)).max(CARD_LIBRARY_PAGE_SIZE) },
+    _meta: APP_ONLY_META,
+  },
+  ({ ids }) => {
+    const avatars: Array<{ id: string; dataUrl: string }> = [];
+    let remainingBudget = CARD_AVATAR_RESPONSE_BUDGET;
+    for (const id of new Set(ids)) {
+      const card = storage.getCard(id);
+      const dataUrl = card?.avatarDataUrl;
+      if (card?.id !== id || !dataUrl || dataUrl.length > remainingBudget ||
+          !/^data:image\/(?:jpeg|png|webp|gif);base64,/i.test(dataUrl)) continue;
+      avatars.push({ id, dataUrl });
+      remainingBudget -= dataUrl.length;
+    }
+    return { content: [], structuredContent: { avatars } };
   },
 );
 
