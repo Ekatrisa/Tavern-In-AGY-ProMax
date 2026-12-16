@@ -604,6 +604,25 @@ body {
 .character-library-actions .btn { white-space: nowrap; padding-inline: 6px; }
 .character-library-empty { padding: 10px 0; }
 
+.character-library-tabs, .character-library-favorite-error {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.character-library-tabs .btn[aria-pressed="true"] {
+  border-color: var(--ink-accent);
+  background: var(--ink-toggle-on);
+  color: var(--ink-text-bright);
+}
+.character-library-actions .character-library-star {
+  font-family: system-ui, sans-serif;
+  font-size: 14px;
+  padding-inline: 4px;
+  min-width: 24px;
+}
+.character-library-star[aria-pressed="true"] { color: #dbb97e; }
+
+
 .character-library-input input::-webkit-search-cancel-button { display: none; }
 
 

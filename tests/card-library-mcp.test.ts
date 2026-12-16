@@ -46,8 +46,26 @@ it('bootstraps 100 cards without bulk thumbnails and loads the requested page th
     expect(missing.structuredContent?.avatars).toEqual([{ id: ids[99], dataUrl }]);
     expect((await client.callTool({ name: 'story_app_card_avatars', arguments: { ids: ids.slice(0, 13) } })).isError).toBe(true);
 
+
+    const favoritesCall = (change?: { id: string; favorite: boolean }) => client.callTool({
+      name: 'story_app_card_favorites', arguments: change ? { change } : {},
+    });
+    const configFile = path.join(dir, 'config.json');
+    const configBefore = fs.readFileSync(configFile, 'utf8');
+    expect((await favoritesCall()).structuredContent?.favoriteIds).toEqual([]);
+    expect(fs.existsSync(path.join(dir, 'card-favorites.json'))).toBe(false);
+    expect((await favoritesCall({ id: ids[94], favorite: true })).structuredContent?.favoriteIds).toEqual([ids[94]]);
+    expect((await favoritesCall({ id: ids[94], favorite: true })).structuredContent?.favoriteIds).toEqual([ids[94]]);
+    expect((await favoritesCall({ id: 'missing', favorite: true })).isError).toBe(true);
+    await Promise.all([favoritesCall({ id: ids[99], favorite: true }), favoritesCall({ id: ids[95], favorite: true })]);
+    expect(new Set(new TavernStorage(dir).listCardFavoriteIds())).toEqual(new Set([ids[94], ids[95], ids[99]]));
+    expect(fs.readFileSync(configFile, 'utf8')).toBe(configBefore);
+    await favoritesCall({ id: ids[95], favorite: false });
+
     const removed = await client.callTool({ name: 'story_app_delete_asset', arguments: { kind: 'card', id: ids[99] } });
     expect(removed.structuredContent?.cards).toHaveLength(99);
+    expect((await favoritesCall()).structuredContent?.favoriteIds).toEqual([ids[94]]);
+    expect(new TavernStorage(dir).listCardFavoriteIds()).toEqual([ids[94]]);
     const deletedAvatar = await client.callTool({ name: 'story_app_card_avatars', arguments: { ids: [ids[99]] } });
     expect(deletedAvatar.structuredContent?.avatars).toEqual([]);
   } finally {

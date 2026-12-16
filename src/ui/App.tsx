@@ -335,6 +335,24 @@ export function AppView() {
     const result = response.structuredContent as { avatars?: Array<{ id: string; dataUrl: string }> } | undefined;
     return response.isError ? [] : result?.avatars ?? [];
   }, []);
+  // A player can leave the card tab before a star write returns. Make the
+  // reopened shelf wait for that write rather than displaying an old snapshot.
+  const favoriteWriteTail = useRef<Promise<void>>(Promise.resolve());
+  const requestCardFavorites = useCallback((change?: { id: string; favorite: boolean }, signal?: AbortSignal) => {
+    const work = favoriteWriteTail.current.then(async () => {
+      signal?.throwIfAborted();
+      const app = appRef.current;
+      if (!app) throw new Error('插件尚未连接');
+      const response = await callAppTool(app, 'story_app_card_favorites', change ? { change } : {}, { signal });
+      const data = response.structuredContent as { favoriteIds?: string[] } | undefined;
+      if (response.isError || !Array.isArray(data?.favoriteIds)) {
+        throw new Error(response.content.find((item) => item.type === 'text')?.text || '无法读取角色卡收藏');
+      }
+      return data.favoriteIds;
+    });
+    if (change) favoriteWriteTail.current = work.then(() => undefined, () => undefined);
+    return work;
+  }, []);
   const [memorySubTab, setMemorySubTab] = useState<'window' | 'table_db' | 'plot_planner'>('window');
   const [personaRefresh, setPersonaRefresh] = useState(0);
   const requestPersonas = useCallback(async (change?: UserPersonaChange, revision?: string) => {
@@ -3051,6 +3069,7 @@ export function AppView() {
                 activateDisabled={regexBusy || Boolean(pendingSend)}
                 deleteDisabled={regexBusy}
                 loadAvatars={loadCardAvatars}
+                requestFavorites={requestCardFavorites}
                 onSelect={(id) => void callTool('story_app_update_config', { activeCardId: id })}
                 onDelete={(id) => void callTool('story_app_delete_asset', { kind: 'card', id })}
               />

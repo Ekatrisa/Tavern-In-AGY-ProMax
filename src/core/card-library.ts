@@ -12,9 +12,10 @@ function normalizeSearchText(value: string) {
   return value.normalize('NFKC').toLowerCase();
 }
 
-export function indexCardLibrary<T extends CardLibraryEntry>(cards: readonly T[]) {
+export function indexCardLibrary<T extends CardLibraryEntry>(cards: readonly T[], activeId?: string | null) {
   return [...cards]
-    .sort((a, b) => (b.importedAt ?? '').localeCompare(a.importedAt ?? ''))
+    .sort((a, b) => Number(b.id === activeId) - Number(a.id === activeId)
+      || (b.importedAt ?? '').localeCompare(a.importedAt ?? ''))
     .map((card) => ({ card, searchText: normalizeSearchText([card.name, ...(Array.isArray(card.tags) ? card.tags : [])].join(' ')) }));
 }
 
@@ -22,15 +23,21 @@ export function getCardLibraryPage<T extends CardLibraryEntry>(
   index: ReadonlyArray<{ card: T; searchText: string }>,
   query: string,
   requestedPage: number,
+  favoriteIds?: ReadonlySet<string>,
 ) {
   const terms = normalizeSearchText(query).trim().split(/\s+/).filter(Boolean);
-  const filtered = terms.length ? index.filter(({ searchText }) => terms.every((term) => searchText.includes(term))) : index;
-  const pageCount = Math.max(1, Math.ceil(filtered.length / CARD_LIBRARY_PAGE_SIZE));
+  const matches = favoriteIds || terms.length
+    ? index.filter(({ card, searchText }) =>
+        (!favoriteIds || favoriteIds.has(card.id)) && terms.every((term) => searchText.includes(term)),
+      )
+    : index;
+  const pageCount = Math.max(1, Math.ceil(matches.length / CARD_LIBRARY_PAGE_SIZE));
   const page = Math.min(Math.max(requestedPage, 0), pageCount - 1);
   const start = page * CARD_LIBRARY_PAGE_SIZE;
   return {
-    cards: filtered.slice(start, start + CARD_LIBRARY_PAGE_SIZE).map(({ card }) => card),
-    count: filtered.length,
+    cards: matches.slice(start, start + CARD_LIBRARY_PAGE_SIZE).map(({ card }) => card),
+    count: matches.length,
+    firstId: matches[0]?.card.id,
     page,
     pageCount,
   };

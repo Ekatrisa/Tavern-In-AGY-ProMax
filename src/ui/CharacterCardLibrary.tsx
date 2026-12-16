@@ -17,12 +17,21 @@ interface Props {
   deleteDisabled: boolean;
   onSelect: (id: string | null) => void;
   onDelete: (id: string) => void;
+  requestFavorites: (change?: { id: string; favorite: boolean }, signal?: AbortSignal) => Promise<string[]>;
   loadAvatars: (ids: string[], signal: AbortSignal) => Promise<Array<{ id: string; dataUrl: string }>>;
 }
 
-export function CharacterCardLibrary({ cards, activeId, avatarRefresh, activateDisabled, deleteDisabled, onSelect, onDelete, loadAvatars }: Props) {
+export function CharacterCardLibrary({ cards, activeId, avatarRefresh, activateDisabled, deleteDisabled, onSelect, onDelete, loadAvatars, requestFavorites }: Props) {
   const [input, setInput] = useState('');
   const [query, setQuery] = useState('');
+  const [favoriteIds, setFavoriteIds] = useState<ReadonlySet<string> | null>(null);
+  const [onlyFavorites, setOnlyFavorites] = useState(false);
+  const [favoriteBusy, setFavoriteBusy] = useState(false);
+  const [favoriteError, setFavoriteError] = useState<'read' | 'write' | null>(null);
+  const [favoriteRetry, setFavoriteRetry] = useState(0);
+  const favoriteWriting = useRef(false);
+  const favoriteSequence = useRef(0);
+  const previousActive = useRef(activeId);
   const [requestedPage, setRequestedPage] = useState(0);
   const [avatars, setAvatars] = useState<ReadonlyMap<string, string>>(() => new Map());
   const avatarCache = useRef(new CardAvatarCache());
@@ -31,11 +40,43 @@ export function CharacterCardLibrary({ cards, activeId, avatarRefresh, activateD
   const isComposing = useRef(false);
   const search = useRef<HTMLInputElement>(null);
   const searchId = useId();
-  const index = useMemo(() => indexCardLibrary(cards), [cards]);
-  const { cards: visibleCards, count, page, pageCount } = useMemo(
-    () => getCardLibraryPage(index, query, requestedPage),
-    [index, query, requestedPage],
+  const index = useMemo(() => indexCardLibrary(cards, activeId), [cards, activeId]);
+  const favoriteCount = useMemo(
+    () => cards.reduce((count, card) => count + (favoriteIds?.has(card.id) ? 1 : 0), 0),
+    [cards, favoriteIds],
   );
+  const { cards: visibleCards, count, page, pageCount, firstId } = useMemo(
+    () => getCardLibraryPage(index, query, requestedPage, onlyFavorites ? favoriteIds ?? undefined : undefined),
+    [index, query, requestedPage, onlyFavorites, favoriteIds],
+  );
+  const hasCards = cards.length > 0;
+
+  useEffect(() => {
+    if (!hasCards || favoriteWriting.current) return;
+    const controller = new AbortController();
+    let settled = false;
+    const seq = ++favoriteSequence.current;
+    void requestFavorites(undefined, controller.signal).then((ids) => {
+      if (!controller.signal.aborted && seq === favoriteSequence.current) {
+        setFavoriteIds(new Set(ids));
+        setFavoriteError(null);
+      }
+    }).catch(() => {
+      if (!controller.signal.aborted && seq === favoriteSequence.current) setFavoriteError('read');
+    }).finally(() => {
+      settled = true;
+    });
+    return () => { if (!settled) controller.abort(); };
+  }, [hasCards, avatarRefresh, favoriteRetry, requestFavorites]);
+
+  // Activating on a later page moves the card to page one. Keep the current
+  // page if a change from elsewhere is not in the current search/filter.
+  useEffect(() => {
+    const changed = previousActive.current !== activeId;
+    previousActive.current = activeId;
+    if (changed && activeId && activeId === firstId) setRequestedPage(0);
+  }, [activeId, firstId]);
+
   // Survives unrelated app refreshes; only reruns when the visible subset changes.
   const avatarKey = JSON.stringify(visibleCards
     .filter((card) => !card.avatarDataUrl && Boolean(card.avatarSize))
@@ -109,6 +150,27 @@ export function CharacterCardLibrary({ cards, activeId, avatarRefresh, activateD
     setRequestedPage(0);
   }
 
+  function setFavoriteFilter(next: boolean) {
+    setOnlyFavorites(next);
+    setRequestedPage(0);
+  }
+
+  async function toggleFavorite(id: string) {
+    if (favoriteWriting.current || !favoriteIds) return;
+    favoriteWriting.current = true;
+    favoriteSequence.current++;
+    setFavoriteBusy(true);
+    setFavoriteError(null);
+    try {
+      setFavoriteIds(new Set(await requestFavorites({ id, favorite: !favoriteIds.has(id) })));
+    } catch {
+      setFavoriteError('write');
+    } finally {
+      favoriteWriting.current = false;
+      setFavoriteBusy(false);
+    }
+  }
+
   if (!cards.length) return <div className="muted">暂未导入角色卡，点击右上角导入标准 PNG/JSON 角色卡。</div>;
 
   return (
@@ -141,9 +203,22 @@ export function CharacterCardLibrary({ cards, activeId, avatarRefresh, activateD
         </div>
       </div>
 
+      <div className="character-library-tabs" role="group" aria-label="角色卡收藏筛选">
+        <button type="button" className="btn" aria-pressed={!onlyFavorites} onClick={() => setFavoriteFilter(false)}>全部</button>
+        <button type="button" className="btn" disabled={favoriteIds === null} aria-pressed={onlyFavorites}
+          onClick={() => setFavoriteFilter(true)}>收藏{favoriteIds && ` · ${favoriteCount}`}</button>
+      </div>
+      {favoriteError && (
+        <div className="character-library-favorite-error" role="status">
+          <span className="muted">{favoriteError === 'read' ? '没能读取收藏。' : '收藏没保存，再点一次星标。'}</span>
+          {favoriteError === 'read' && <button type="button" className="btn" onClick={() => setFavoriteRetry((n) => n + 1)}>重试</button>}
+        </div>
+      )}
+
       <div className="character-library-nav">
         <span className="muted" role="status">
-          {query.trim() ? `找到 ${count} / ${cards.length} 张` : `共 ${cards.length} 张`}
+          {query.trim() ? `找到 ${count} / ${onlyFavorites ? favoriteCount : cards.length} 张`
+            : onlyFavorites ? `已收藏 ${favoriteCount} 张` : `共 ${cards.length} 张`}
         </span>
         {pageCount > 1 && (
           <nav aria-label="角色卡分页">
@@ -158,6 +233,7 @@ export function CharacterCardLibrary({ cards, activeId, avatarRefresh, activateD
         <ul className="character-library-list">
           {visibleCards.map((card) => {
             const isActive = activeId === card.id;
+            const isFavorite = favoriteIds?.has(card.id) ?? false;
             const avatar = card.avatarDataUrl ?? avatars.get(card.id);
             return (
               <li key={card.id} className="character-library-card" aria-current={isActive || undefined}>
@@ -173,18 +249,28 @@ export function CharacterCardLibrary({ cards, activeId, avatarRefresh, activateD
                   </div>
                 </div>
                 <div className="character-library-actions">
+                  <button type="button" className="btn character-library-star"
+                    disabled={favoriteBusy || favoriteIds === null} aria-pressed={isFavorite}
+                    aria-label={`${isFavorite ? '取消收藏' : '收藏'} ${card.name}`}
+                    title={isFavorite ? '取消收藏' : '收藏角色卡'} onClick={() => void toggleFavorite(card.id)}>
+                    {isFavorite ? '★' : '☆'}
+                  </button>
                   <button type="button" className={`btn ${isActive ? 'btn-primary' : ''}`}
                     disabled={activateDisabled} aria-pressed={isActive} onClick={() => onSelect(isActive ? null : card.id)}>
                     {isActive ? '已激活' : '激活'}
                   </button>
-                  <button type="button" className="btn btn-danger" disabled={deleteDisabled}
+                  <button type="button" className="btn btn-danger" disabled={deleteDisabled || favoriteBusy}
                     aria-label={`删除 ${card.name}`} onClick={() => onDelete(card.id)}>删</button>
                 </div>
               </li>
             );
           })}
         </ul>
-      ) : <div className="muted character-library-empty">没有匹配的角色卡，试试其他角色名或标签。</div>}
+      ) : (
+        <div className="muted character-library-empty">
+          {onlyFavorites && !query.trim() ? '还没有收藏的角色卡，回到「全部」点 ☆ 收藏。' : '没有匹配的角色卡，试试其他角色名或标签。'}
+        </div>
+      )}
     </section>
   );
 }

@@ -250,6 +250,35 @@ export class TavernStorage {
     return card;
   }
 
+  private readCardFavoriteIds(): string[] {
+    const stored = this.readJsonCached<unknown>(this.subPath('card-favorites.json'));
+    return Array.isArray(stored)
+      ? [...new Set(stored.filter((item): item is string => typeof item === 'string'))]
+      : [];
+  }
+
+  private writeCardFavoriteIds(ids: string[]): void {
+    const p = this.subPath('card-favorites.json');
+    try {
+      writeJsonAtomic(p, ids);
+    } finally {
+      this.invalidateCache(p);
+    }
+  }
+
+  listCardFavoriteIds(): string[] {
+    return this.readCardFavoriteIds().filter((id) => this.getCard(id)?.id === id);
+  }
+
+  setCardFavorite(id: string, favorite: boolean): string[] {
+    if (this.getCard(id)?.id !== id) throw new Error('该角色卡已不存在');
+    const ids = this.listCardFavoriteIds();
+    if (ids.includes(id) === favorite) return ids;
+    const next = favorite ? [...ids, id] : ids.filter((entry) => entry !== id);
+    this.writeCardFavoriteIds(next);
+    return next;
+  }
+
   deleteCard(id: string): boolean {
     const p = this.subPath('cards', `${safeId(id)}.json`);
     if (!fs.existsSync(p)) return false;
@@ -261,6 +290,14 @@ export class TavernStorage {
     const cfg = this.getConfig();
     if (cfg.activeCardId === id) {
       this.saveConfig({ activeCardId: null });
+    }
+    const favorites = this.readCardFavoriteIds();
+    if (favorites.includes(id)) {
+      try {
+        this.writeCardFavoriteIds(favorites.filter((entry) => entry !== id));
+      } catch {
+        // A deleted card is excluded from the shelf even if its preference cannot be cleared yet.
+      }
     }
     return true;
   }

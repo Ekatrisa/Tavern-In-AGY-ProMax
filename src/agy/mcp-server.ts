@@ -1327,6 +1327,24 @@ registerAppAction(
   },
 );
 
+registerAppAction(
+  'story_app_card_favorites',
+  {
+    title: 'Read or Update Character Card Favorites',
+    description: 'Read the favorites shelf, or set the favorite flag for one character card.',
+    inputSchema: { change: z.object({ id: z.string().max(256), favorite: z.boolean() }).optional() },
+    _meta: APP_ONLY_META,
+  },
+  ({ change }) => ({
+    content: [],
+    structuredContent: {
+      favoriteIds: change
+        ? storage.setCardFavorite(change.id, change.favorite)
+        : storage.listCardFavoriteIds(),
+    },
+  }),
+);
+
 function serializeWorldbookEntryForSandbox(e: Lorebook['entries'][number]) {
   return {
     uid: /^(0|[1-9]\d*)$/.test(e.uid) && Number.isSafeInteger(Number(e.uid)) ? Number(e.uid) : e.uid,

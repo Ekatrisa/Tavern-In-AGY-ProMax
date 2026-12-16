@@ -66,4 +66,24 @@ describe('character card library', () => {
     const legacy = indexCardLibrary([{ id: 'old', name: '白鹭' }]);
     expect(getCardLibraryPage(legacy, '白鹭', 0).count).toBe(1);
   });
+
+  it('pins the active card once before pagination, but never bypasses search or favorites', () => {
+    const pinned = indexCardLibrary(cards, '0');
+    expect(getCardLibraryPage(pinned, '', 0).cards.map((c) => c.id)).toEqual([
+      '0', '99', '98', '97', '96', '95', '94', '93', '92', '91', '90', '89',
+    ]);
+    expect(getCardLibraryPage(pinned, '', 8).cards.map((c) => c.id)).not.toContain('0');
+    expect(getCardLibraryPage(pinned, '云岚', 0).firstId).toBe('99');
+    expect(getCardLibraryPage(pinned, '', 0, new Set(['99', '4'])).cards.map((c) => c.id)).toEqual(['99', '4']);
+    expect(getCardLibraryPage(pinned, '云岚', 0, new Set(['99', '0'])).cards.map((c) => c.id)).toEqual(['99']);
+    expect(getCardLibraryPage(pinned, '', 0, new Set(['99', '0'])).firstId).toBe('0');
+  });
+
+  it('clamps a favorites page after removing its last item, and supports an empty shelf', () => {
+    const favorites = new Set(cards.slice(0, 13).map((c) => c.id));
+    expect(getCardLibraryPage(index, '', 1, favorites)).toMatchObject({ count: 13, page: 1, pageCount: 2 });
+    favorites.delete('0');
+    expect(getCardLibraryPage(index, '', 1, favorites)).toMatchObject({ count: 12, page: 0, pageCount: 1 });
+    expect(getCardLibraryPage(index, '', 1, new Set())).toMatchObject({ count: 0, page: 0, pageCount: 1 });
+  });
 });
