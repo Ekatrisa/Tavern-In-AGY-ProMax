@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { batchCardAvatars, getCardLibraryPage, indexCardLibrary, CardAvatarCache, type CardLibraryEntry } from '../core/card-library';
+import { batchCardAvatars, getCardLibraryPage, indexCardLibrary, parseCardLibraryPageInput, CardAvatarCache, type CardLibraryEntry } from '../core/card-library';
 
 interface LibraryCard extends CardLibraryEntry {
   avatarDataUrl?: string;
@@ -33,12 +33,14 @@ export function CharacterCardLibrary({ cards, activeId, avatarRefresh, activateD
   const favoriteSequence = useRef(0);
   const previousActive = useRef(activeId);
   const [requestedPage, setRequestedPage] = useState(0);
+  const [pageInput, setPageInput] = useState('1');
   const [avatars, setAvatars] = useState<ReadonlyMap<string, string>>(() => new Map());
   const avatarCache = useRef(new CardAvatarCache());
   const refreshedAt = useRef(avatarRefresh);
   const previousQuery = useRef(query);
   const isComposing = useRef(false);
   const search = useRef<HTMLInputElement>(null);
+  const libraryRef = useRef<HTMLElement>(null);
   const searchId = useId();
   const index = useMemo(() => indexCardLibrary(cards, activeId), [cards, activeId]);
   const favoriteCount = useMemo(
@@ -86,6 +88,10 @@ export function CharacterCardLibrary({ cards, activeId, avatarRefresh, activateD
   useEffect(() => {
     if (page !== requestedPage) setRequestedPage(page);
   }, [page, requestedPage]);
+
+  useEffect(() => {
+    setPageInput(String(page + 1));
+  }, [page]);
 
   useEffect(() => {
     avatarCache.current.retain(new Set(cards.map(({ id }) => id)));
@@ -155,6 +161,51 @@ export function CharacterCardLibrary({ cards, activeId, avatarRefresh, activateD
     setRequestedPage(0);
   }
 
+  function goToPage(nextPage: number, fromBottom: boolean) {
+    setRequestedPage(nextPage);
+    setPageInput(String(nextPage + 1));
+    if (fromBottom) libraryRef.current?.scrollIntoView({ block: 'nearest' });
+  }
+
+  function commitPageJump(fromBottom: boolean) {
+    const parsed = parseCardLibraryPageInput(pageInput, pageCount);
+    if (parsed === null) {
+      setPageInput(String(page + 1));
+      return;
+    }
+    goToPage(parsed, fromBottom);
+  }
+
+  function renderPagination(position: 'top' | 'bottom') {
+    const fromBottom = position === 'bottom';
+    return (
+      <nav aria-label={fromBottom ? '角色卡底部分页' : '角色卡分页'}>
+        <button type="button" className="btn" disabled={page === 0} onClick={() => goToPage(page - 1, fromBottom)}>上一页</button>
+        <form
+          className="character-library-jump"
+          onSubmit={(e) => {
+            e.preventDefault();
+            commitPageJump(fromBottom);
+          }}
+        >
+          <span className="muted">第</span>
+          <input
+            type="text"
+            inputMode="numeric"
+            className="input character-library-page-input"
+            value={pageInput}
+            aria-label={fromBottom ? '底部跳转页码' : '跳转页码'}
+            onFocus={(e) => e.currentTarget.select()}
+            onChange={(e) => setPageInput(e.currentTarget.value)}
+          />
+          <span className="muted" aria-live="polite">/ {pageCount} 页</span>
+          <button type="submit" className="btn">跳转</button>
+        </form>
+        <button type="button" className="btn" disabled={page + 1 === pageCount} onClick={() => goToPage(page + 1, fromBottom)}>下一页</button>
+      </nav>
+    );
+  }
+
   async function toggleFavorite(id: string) {
     if (favoriteWriting.current || !favoriteIds) return;
     favoriteWriting.current = true;
@@ -174,7 +225,7 @@ export function CharacterCardLibrary({ cards, activeId, avatarRefresh, activateD
   if (!cards.length) return <div className="muted">暂未导入角色卡，点击右上角导入标准 PNG/JSON 角色卡。</div>;
 
   return (
-    <section className="character-library" aria-label="角色卡列表">
+    <section ref={libraryRef} className="character-library" aria-label="角色卡列表">
       <div className="character-library-search" role="search">
         <label htmlFor={searchId}>搜索角色卡</label>
         <div className="character-library-input">
@@ -220,52 +271,53 @@ export function CharacterCardLibrary({ cards, activeId, avatarRefresh, activateD
           {query.trim() ? `找到 ${count} / ${onlyFavorites ? favoriteCount : cards.length} 张`
             : onlyFavorites ? `已收藏 ${favoriteCount} 张` : `共 ${cards.length} 张`}
         </span>
-        {pageCount > 1 && (
-          <nav aria-label="角色卡分页">
-            <button type="button" className="btn" disabled={page === 0} onClick={() => setRequestedPage(page - 1)}>上一页</button>
-            <span className="muted" aria-live="polite">第 {page + 1} / {pageCount} 页</span>
-            <button type="button" className="btn" disabled={page + 1 === pageCount} onClick={() => setRequestedPage(page + 1)}>下一页</button>
-          </nav>
-        )}
+        {pageCount > 1 && renderPagination('top')}
       </div>
 
       {count ? (
-        <ul className="character-library-list">
-          {visibleCards.map((card) => {
-            const isActive = activeId === card.id;
-            const isFavorite = favoriteIds?.has(card.id) ?? false;
-            const avatar = card.avatarDataUrl ?? avatars.get(card.id);
-            return (
-              <li key={card.id} className="character-library-card" aria-current={isActive || undefined}>
-                <div className="character-library-cover" aria-hidden="true">
-                  <span>{Array.from(card.name.trim())[0] || '·'}</span>
-                  {avatar && <img className="avatar" src={avatar} alt="" decoding="async" />}
-                </div>
-                <div className="character-library-info">
-                  <strong title={card.name}>{card.name}</strong>
-                  {card.scenario && <div className="muted character-library-scenario" title={card.scenario}>情境：{card.scenario}</div>}
-                  <div className="muted">
-                    {card.hasEmbeddedLorebook ? `内嵌世界书 ${card.embeddedLorebookCount} 条` : '无内嵌世界书'}
+        <>
+          <ul className="character-library-list">
+            {visibleCards.map((card) => {
+              const isActive = activeId === card.id;
+              const isFavorite = favoriteIds?.has(card.id) ?? false;
+              const avatar = card.avatarDataUrl ?? avatars.get(card.id);
+              return (
+                <li key={card.id} className="character-library-card" aria-current={isActive || undefined}>
+                  <div className="character-library-cover" aria-hidden="true">
+                    <span>{Array.from(card.name.trim())[0] || '·'}</span>
+                    {avatar && <img className="avatar" src={avatar} alt="" decoding="async" />}
                   </div>
-                </div>
-                <div className="character-library-actions">
-                  <button type="button" className="btn character-library-star"
-                    disabled={favoriteBusy || favoriteIds === null} aria-pressed={isFavorite}
-                    aria-label={`${isFavorite ? '取消收藏' : '收藏'} ${card.name}`}
-                    title={isFavorite ? '取消收藏' : '收藏角色卡'} onClick={() => void toggleFavorite(card.id)}>
-                    {isFavorite ? '★' : '☆'}
-                  </button>
-                  <button type="button" className={`btn ${isActive ? 'btn-primary' : ''}`}
-                    disabled={activateDisabled} aria-pressed={isActive} onClick={() => onSelect(isActive ? null : card.id)}>
-                    {isActive ? '已激活' : '激活'}
-                  </button>
-                  <button type="button" className="btn btn-danger" disabled={deleteDisabled || favoriteBusy}
-                    aria-label={`删除 ${card.name}`} onClick={() => onDelete(card.id)}>删</button>
-                </div>
-              </li>
-            );
-          })}
-        </ul>
+                  <div className="character-library-info">
+                    <strong title={card.name}>{card.name}</strong>
+                    {card.scenario && <div className="muted character-library-scenario" title={card.scenario}>情境：{card.scenario}</div>}
+                    <div className="muted">
+                      {card.hasEmbeddedLorebook ? `内嵌世界书 ${card.embeddedLorebookCount} 条` : '无内嵌世界书'}
+                    </div>
+                  </div>
+                  <div className="character-library-actions">
+                    <button type="button" className="btn character-library-star"
+                      disabled={favoriteBusy || favoriteIds === null} aria-pressed={isFavorite}
+                      aria-label={`${isFavorite ? '取消收藏' : '收藏'} ${card.name}`}
+                      title={isFavorite ? '取消收藏' : '收藏角色卡'} onClick={() => void toggleFavorite(card.id)}>
+                      {isFavorite ? '★' : '☆'}
+                    </button>
+                    <button type="button" className={`btn ${isActive ? 'btn-primary' : ''}`}
+                      disabled={activateDisabled} aria-pressed={isActive} onClick={() => onSelect(isActive ? null : card.id)}>
+                      {isActive ? '已激活' : '激活'}
+                    </button>
+                    <button type="button" className="btn btn-danger" disabled={deleteDisabled || favoriteBusy}
+                      aria-label={`删除 ${card.name}`} onClick={() => onDelete(card.id)}>删</button>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+          {pageCount > 1 && (
+            <div className="character-library-nav character-library-nav-bottom">
+              {renderPagination('bottom')}
+            </div>
+          )}
+        </>
       ) : (
         <div className="muted character-library-empty">
           {onlyFavorites && !query.trim() ? '还没有收藏的角色卡，回到「全部」点 ☆ 收藏。' : '没有匹配的角色卡，试试其他角色名或标签。'}

@@ -1,5 +1,14 @@
-export const CARD_LIBRARY_PAGE_SIZE = 12;
+export const CARD_LIBRARY_PAGE_SIZE = 20;
 export const CARD_AVATAR_RESPONSE_BUDGET = 1_200_000;
+
+export function parseCardLibraryPageInput(raw: string, pageCount: number): number | null {
+  const normalized = raw.normalize('NFKC').trim();
+  if (!/^-?\d+$/.test(normalized)) return null;
+  const parsed = Number.parseInt(normalized, 10);
+  if (!Number.isSafeInteger(parsed)) return null;
+  const maxPage = Math.max(1, Math.trunc(pageCount));
+  return Math.min(Math.max(parsed, 1), maxPage) - 1;
+}
 
 export interface CardLibraryEntry {
   id: string;

@@ -39,12 +39,12 @@ it('bootstraps 100 cards without bulk thumbnails and loads the requested page th
     expect(summaries.filter((card) => card.avatarDataUrl).map((card) => card.id)).toEqual([ids[0]]);
     expect(summaries.every((card) => card.avatarSize === dataUrl.length)).toBe(true);
 
-    const page = ids.slice(88);
+    const page = ids.slice(80);
     const thumbnails = await client.callTool({ name: 'story_app_card_avatars', arguments: { ids: page } });
     expect(thumbnails.structuredContent?.avatars).toEqual(page.map((id) => ({ id, dataUrl })));
     const missing = await client.callTool({ name: 'story_app_card_avatars', arguments: { ids: ['missing', ids[99], ids[99]] } });
     expect(missing.structuredContent?.avatars).toEqual([{ id: ids[99], dataUrl }]);
-    expect((await client.callTool({ name: 'story_app_card_avatars', arguments: { ids: ids.slice(0, 13) } })).isError).toBe(true);
+    expect((await client.callTool({ name: 'story_app_card_avatars', arguments: { ids: ids.slice(0, 21) } })).isError).toBe(true);
 
 
     const favoritesCall = (change?: { id: string; favorite: boolean }) => client.callTool({

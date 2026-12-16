@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { CardAvatarCache, batchCardAvatars, getCardLibraryPage, indexCardLibrary } from '../src/core/card-library.js';
+import { CardAvatarCache, batchCardAvatars, getCardLibraryPage, indexCardLibrary, parseCardLibraryPageInput } from '../src/core/card-library.js';
 
 const cards = Array.from({ length: 100 }, (_, i) => ({
   id: String(i),
@@ -10,9 +10,9 @@ const cards = Array.from({ length: 100 }, (_, i) => ({
 const index = indexCardLibrary(cards);
 
 describe('character card library', () => {
-  it('shows at most 12 cards and reaches all 100 exactly once without mutating the source order', () => {
-    const pages = Array.from({ length: 9 }, (_, page) => getCardLibraryPage(index, '', page));
-    expect(pages.map((p) => p.cards.length)).toEqual([12, 12, 12, 12, 12, 12, 12, 12, 4]);
+  it('shows at most 20 cards and reaches all 100 exactly once without mutating the source order', () => {
+    const pages = Array.from({ length: 5 }, (_, page) => getCardLibraryPage(index, '', page));
+    expect(pages.map((p) => p.cards.length)).toEqual([20, 20, 20, 20, 20]);
     expect(new Set(pages.flatMap((p) => p.cards.map((c) => c.id))).size).toBe(100);
     expect(pages[0].cards[0].id).toBe('99');
     expect(cards[0].id).toBe('0');
@@ -26,10 +26,21 @@ describe('character card library', () => {
   });
 
   it('clamps the page after the final page empties or a search narrows the list', () => {
-    const newIndex = indexCardLibrary(cards.slice(0, 96));
-    expect(getCardLibraryPage(newIndex, '', 8)).toMatchObject({ count: 96, pageCount: 8, page: 7 });
-    expect(getCardLibraryPage(index, '云岚 99', 8)).toMatchObject({ count: 1, pageCount: 1, page: 0 });
-    expect(getCardLibraryPage(index, '不存在', 8)).toMatchObject({ count: 0, page: 0, cards: [] });
+    const newIndex = indexCardLibrary(cards.slice(0, 80));
+    expect(getCardLibraryPage(newIndex, '', 4)).toMatchObject({ count: 80, pageCount: 4, page: 3 });
+    expect(getCardLibraryPage(index, '云岚 99', 4)).toMatchObject({ count: 1, pageCount: 1, page: 0 });
+    expect(getCardLibraryPage(index, '不存在', 4)).toMatchObject({ count: 0, page: 0, cards: [] });
+  });
+
+  it('parses and clamps direct page jump input including full-width digits', () => {
+    expect(parseCardLibraryPageInput('3', 5)).toBe(2);
+    expect(parseCardLibraryPageInput('  ３ ', 5)).toBe(2);
+    expect(parseCardLibraryPageInput('99', 5)).toBe(4);
+    expect(parseCardLibraryPageInput('0', 5)).toBe(0);
+    expect(parseCardLibraryPageInput('-2', 5)).toBe(0);
+    expect(parseCardLibraryPageInput('', 5)).toBeNull();
+    expect(parseCardLibraryPageInput('abc', 5)).toBeNull();
+    expect(parseCardLibraryPageInput('2.5', 5)).toBeNull();
   });
 
   it('batches only valid-sized thumbnails within the app response budget and page size', () => {
@@ -40,7 +51,7 @@ describe('character card library', () => {
       { id: 'd', size: 1_200_001 },
       { id: 'e', size: 0 },
     ])).toEqual([['a', 'b'], ['c']]);
-    expect(batchCardAvatars(Array.from({ length: 13 }, (_, i) => ({ id: String(i), size: 40 }))).map((batch) => batch.length)).toEqual([12, 1]);
+    expect(batchCardAvatars(Array.from({ length: 21 }, (_, i) => ({ id: String(i), size: 40 }))).map((batch) => batch.length)).toEqual([20, 1]);
   });
 
   it('keeps only recent valid covers, invalidates size changes and honors deletion/refresh', () => {
@@ -57,9 +68,9 @@ describe('character card library', () => {
     expect(cache.get('a', cover.length)).toBeUndefined();
     cache.clear();
     expect(cache.get('c', cover.length)).toBeUndefined();
-    for (let i = 0; i < 121; i++) cache.set(String(i), 'x');
+    for (let i = 0; i < 201; i++) cache.set(String(i), 'x');
     expect(cache.get('0', 1)).toBeUndefined();
-    expect(cache.get('120', 1)).toBe('x');
+    expect(cache.get('200', 1)).toBe('x');
   });
 
   it('lists older saved cards even if they have no tags', () => {
@@ -70,9 +81,10 @@ describe('character card library', () => {
   it('pins the active card once before pagination, but never bypasses search or favorites', () => {
     const pinned = indexCardLibrary(cards, '0');
     expect(getCardLibraryPage(pinned, '', 0).cards.map((c) => c.id)).toEqual([
-      '0', '99', '98', '97', '96', '95', '94', '93', '92', '91', '90', '89',
+      '0', '99', '98', '97', '96', '95', '94', '93', '92', '91',
+      '90', '89', '88', '87', '86', '85', '84', '83', '82', '81',
     ]);
-    expect(getCardLibraryPage(pinned, '', 8).cards.map((c) => c.id)).not.toContain('0');
+    expect(getCardLibraryPage(pinned, '', 4).cards.map((c) => c.id)).not.toContain('0');
     expect(getCardLibraryPage(pinned, '云岚', 0).firstId).toBe('99');
     expect(getCardLibraryPage(pinned, '', 0, new Set(['99', '4'])).cards.map((c) => c.id)).toEqual(['99', '4']);
     expect(getCardLibraryPage(pinned, '云岚', 0, new Set(['99', '0'])).cards.map((c) => c.id)).toEqual(['99']);
@@ -80,10 +92,10 @@ describe('character card library', () => {
   });
 
   it('clamps a favorites page after removing its last item, and supports an empty shelf', () => {
-    const favorites = new Set(cards.slice(0, 13).map((c) => c.id));
-    expect(getCardLibraryPage(index, '', 1, favorites)).toMatchObject({ count: 13, page: 1, pageCount: 2 });
+    const favorites = new Set(cards.slice(0, 21).map((c) => c.id));
+    expect(getCardLibraryPage(index, '', 1, favorites)).toMatchObject({ count: 21, page: 1, pageCount: 2 });
     favorites.delete('0');
-    expect(getCardLibraryPage(index, '', 1, favorites)).toMatchObject({ count: 12, page: 0, pageCount: 1 });
+    expect(getCardLibraryPage(index, '', 1, favorites)).toMatchObject({ count: 20, page: 0, pageCount: 1 });
     expect(getCardLibraryPage(index, '', 1, new Set())).toMatchObject({ count: 0, page: 0, pageCount: 1 });
   });
 });
