@@ -1,12 +1,82 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const projectRoot = path.resolve(__dirname, '..');
 const pluginTarget = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'tavern-in-agy');
+const skipBuild = process.argv.includes('--skip-build');
+
+function getLatestMtimeMs(targetPath) {
+  if (!fs.existsSync(targetPath)) return 0;
+  const stat = fs.statSync(targetPath);
+  if (!stat.isDirectory()) return stat.mtimeMs;
+  let latest = stat.mtimeMs;
+  for (const entry of fs.readdirSync(targetPath)) {
+    const childMtime = getLatestMtimeMs(path.join(targetPath, entry));
+    if (childMtime > latest) latest = childMtime;
+  }
+  return latest;
+}
+
+function getStaleBuildReason() {
+  const requiredOutputs = [
+    path.join(projectRoot, 'dist', 'agy', 'mcp-server.js'),
+    path.join(projectRoot, 'dist', 'ui', 'index.html'),
+  ];
+  let oldestOutputMtime = Infinity;
+  for (const outPath of requiredOutputs) {
+    if (!fs.existsSync(outPath)) {
+      return `missing build artifact (${path.relative(projectRoot, outPath)})`;
+    }
+    const mtime = fs.statSync(outPath).mtimeMs;
+    if (mtime < oldestOutputMtime) oldestOutputMtime = mtime;
+  }
+
+  const sourceInputs = [
+    path.join(projectRoot, 'src'),
+    path.join(projectRoot, 'package.json'),
+    path.join(projectRoot, 'tsconfig.json'),
+    path.join(projectRoot, 'vite.config.ts'),
+    path.join(projectRoot, 'plugin', 'plugin.json'),
+  ];
+  for (const inputPath of sourceInputs) {
+    const latestInputMtime = getLatestMtimeMs(inputPath);
+    if (latestInputMtime > oldestOutputMtime + 500) {
+      return `source newer than dist/ (${path.relative(projectRoot, inputPath)})`;
+    }
+  }
+  return null;
+}
+
+if (!skipBuild) {
+  const staleReason = getStaleBuildReason();
+  if (staleReason) {
+    console.log(`Detected ${staleReason}; running \`npm run build\` before installing...`);
+    const npmExecPath = process.env.npm_execpath;
+    const buildResult = npmExecPath
+      ? spawnSync(process.execPath, [npmExecPath, 'run', 'build'], {
+          cwd: projectRoot,
+          stdio: 'inherit',
+        })
+      : spawnSync('npm run build', {
+          cwd: projectRoot,
+          stdio: 'inherit',
+          shell: true,
+        });
+    if (buildResult.error) {
+      console.error(`Failed to start \`npm run build\`: ${buildResult.error.message}`);
+      process.exit(1);
+    }
+    if (typeof buildResult.status === 'number' && buildResult.status !== 0) {
+      console.error(`\`npm run build\` exited with code ${buildResult.status}; aborting plugin install.`);
+      process.exit(buildResult.status);
+    }
+  }
+}
 
 function copyRecursive(src, dest) {
   if (!fs.existsSync(src)) {
@@ -129,4 +199,9 @@ if ((!fs.existsSync(nodeModulesTarget) || needsRealDirResync) && nodeModulesSrc 
   }
 }
 
-console.log('Done! TavernInAGY plugin is installed and ready for Antigravity.');
+const uiBuiltAt = fs.existsSync(path.join(distSrc, 'ui', 'index.html'))
+  ? new Date(fs.statSync(path.join(distSrc, 'ui', 'index.html')).mtimeMs).toISOString()
+  : 'unknown';
+console.log(
+  `Done! TavernInAGY v${nextPkg.version || 'unknown'} (dist built at ${uiBuiltAt}) is installed and ready for Antigravity.`,
+);

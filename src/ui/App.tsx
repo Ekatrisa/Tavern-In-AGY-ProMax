@@ -255,7 +255,13 @@ interface BootstrapData {
   analyzerStatus?: AnalyzerStatusSummary;
   tableDbStatus?: TableDatabaseStatusSummary;
   dataDir: string;
+  versionInfo?: {
+    runtimeVersion: string;
+    manifestVersion?: string;
+  };
 }
+
+const UI_VERSION = '0.9.0';
 
 type TabKey = 'chat' | 'personas' | 'cards' | 'presets' | 'lorebooks' | 'memory' | 'state';
 type RegexScope = 'global' | 'preset' | 'card';
@@ -472,9 +478,10 @@ export function AppView() {
   const [visibleFloorLimitDraft, setVisibleFloorLimitDraft] = useState<string>('10');
   const [editingSummaryTurnId, setEditingSummaryTurnId] = useState<string | null>(null);
   const [editingSummaryDraft, setEditingSummaryDraft] = useState<string>('');
+  const [dismissedVersionWarning, setDismissedVersionWarning] = useState<boolean>(false);
 
   useEffect(() => {
-    const app = new App({ name: 'TavernInAGY', version: '0.9.0' }, {}, { autoResize: false });
+    const app = new App({ name: 'TavernInAGY', version: UI_VERSION }, {}, { autoResize: false });
     appRef.current = app;
     let lastRequestedHeight: number | undefined;
     const syncHost = () => {
@@ -2393,6 +2400,42 @@ export function AppView() {
           </button>
         </div>
       </div>
+
+      {(() => {
+        if (dismissedVersionWarning) return null;
+        const manifestVersion = data.versionInfo?.manifestVersion;
+        const runtimeVersion = data.versionInfo?.runtimeVersion;
+        const hasMismatch = Boolean(
+          (manifestVersion && manifestVersion !== UI_VERSION) ||
+          (manifestVersion && runtimeVersion && manifestVersion !== runtimeVersion) ||
+          (runtimeVersion && runtimeVersion !== UI_VERSION),
+        );
+        if (!hasMismatch) return null;
+        const builtLabel =
+          runtimeVersion && runtimeVersion !== UI_VERSION
+            ? `后端 v${runtimeVersion} / 前端 v${UI_VERSION}`
+            : `v${runtimeVersion || UI_VERSION}`;
+        return (
+          <aside className="resource-notice" role="status">
+            <div>
+              <strong>检测到插件配置与已编译产物版本不一致</strong>
+              <div>
+                {manifestVersion
+                  ? `plugin.json 为 v${manifestVersion}，但当前运行的 dist/ 仍为 ${builtLabel}（通常是更新时漏掉了重新构建）。`
+                  : `当前运行的构建产物版本不一致（${builtLabel}）。`}
+                请在仓库目录运行 <code>npm run update</code>（或 <code>npm run build &amp;&amp; npm run install:plugin</code>），然后刷新 MCP 并重开侧栏。
+              </div>
+            </div>
+            <button
+              className="btn btn-xs"
+              onClick={() => setDismissedVersionWarning(true)}
+              aria-label="关闭版本不一致提示"
+            >
+              关闭
+            </button>
+          </aside>
+        );
+      })()}
 
       {newOrigins.length > 0 && (
         <aside className="resource-notice" role="status">

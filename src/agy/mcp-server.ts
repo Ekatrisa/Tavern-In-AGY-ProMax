@@ -596,12 +596,37 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
       ? {}
       : { tableDbStatus: getTableDatabaseStatusSnapshot(storage, { skipDiskIfDisabled: true }) }),
     dataDir: storage.rootDir,
+    versionInfo: readInstalledVersionInfo(),
   };
+}
+
+export const RUNTIME_VERSION = '0.9.0';
+
+export interface InstalledVersionInfo {
+  runtimeVersion: string;
+  manifestVersion?: string;
+}
+
+export function readInstalledVersionInfo(
+  manifestPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../plugin.json'),
+): InstalledVersionInfo {
+  try {
+    if (!fs.existsSync(manifestPath)) {
+      return { runtimeVersion: RUNTIME_VERSION };
+    }
+    const raw = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as { version?: unknown };
+    const manifestVersion = typeof raw?.version === 'string' ? raw.version.trim() : '';
+    return manifestVersion
+      ? { runtimeVersion: RUNTIME_VERSION, manifestVersion }
+      : { runtimeVersion: RUNTIME_VERSION };
+  } catch {
+    return { runtimeVersion: RUNTIME_VERSION };
+  }
 }
 
 export const server = new McpServer({
   name: 'tavern-in-agy',
-  version: '0.9.0',
+  version: RUNTIME_VERSION,
 });
 
 // Static allowlist of trusted read-only public CDNs for CSP `connectDomains`.

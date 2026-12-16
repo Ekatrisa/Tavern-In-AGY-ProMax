@@ -46,8 +46,9 @@
 
 ## 🚀 快速安装（适用于所有 Antigravity 用户）
 
-> **给 AI 助手（Antigravity Agent）的安装说明**：  
-> 本插件是标准的本地目录插件（非 Marketplace 远端包）。请直接克隆到固定目录（建议 `~/Tavern-In-AGY`）并顺序执行下方 3 步命令。`npm run install:plugin` 会将编译产物放入 `~/.gemini/config/plugins/tavern-in-agy`，Antigravity 会**自动发现并默认启用**该本地插件，**无需调用任何受限的 Language Server RPC（如 `InstallCustomization` / `JetboxWriteState`），也无需修改 `~/.gemini/config/config.json`**。
+> **给 AI 助手（Antigravity Agent）的安装与更新说明**：  
+> 本插件是标准的本地目录插件（非 Marketplace 远端包）。请直接克隆到固定目录（建议 `~/Tavern-In-AGY`）并顺序执行下方命令。`npm run install:plugin` 会自动检测并在需要时重建 `dist/`，再将编译产物与配置一并放入 `~/.gemini/config/plugins/tavern-in-agy`（Antigravity 会**自动发现并默认启用**该本地插件，**无需调用任何受限的 Language Server RPC，也无需修改 `~/.gemini/config/config.json`**）。  
+> **⚠️ 更新防坑必读**：GitHub 仓库中的 `plugin/` 仅包含配置清单，**不包含编译产物 `dist/`**。帮用户更新时**严禁只拷贝 `plugin/` 目录**，必须执行 `npm run update`（或 `git pull` + `npm install` + `npm run build` + `npm run install:plugin`），否则会出现 `plugin.json` 版本号已升级但界面与后端仍停留在旧版的问题。
 
 ### 前置要求
 - 已安装 **Node.js 18+**（推荐 20+）与 **Git**
@@ -81,11 +82,10 @@ npm run install:plugin
 
 ```bash
 cd Tavern-In-AGY
-git pull
-npm install
-npm run build
-npm run install:plugin
+npm run update
 ```
+
+（等价于依次执行 `git pull`、`npm install`、`npm run build`、`npm run install:plugin`；该命令**不会覆盖**插件目录下的用户存档 `data/`。）
 
 更新后在 Antigravity 的 **MCP Servers** 设置中点一下刷新 `tavern-in-agy`，并重开右侧边栏即可生效。
 
