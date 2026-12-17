@@ -304,6 +304,10 @@ export interface SessionRuntime {
   directorOriginConversationId?: string;
   /** An immutable, per-child binding after seeing the parent's dispatch marker in host metadata. */
   writerTurnBinding?: { turnId: string; rootConversationId: string };
+  /** Bound turnId for plain-text Stop hook auto-commit (works with or without rootConversationId). */
+  stopHookTurnId?: string;
+  /** Turn ID already auto-committed by the Stop hook so the 2nd-round receipt turn never double-commits or loops. */
+  stopHookCommittedTurnId?: string;
   /** Persona that was active when lastUserInputForCommit entered the RP hooks. */
   lastTurnPersona?: {
     storyKey: string;
@@ -643,6 +647,8 @@ export interface TavernConfig {
   directorMode?: boolean;
   /** Which subagent type Director Mode dispatches per turn: pure `story-writer` (default), enhanced `story-writer-enhanced`, or built-in `self` */
   directorSubagentType?: DirectorSubagentType;
+  /** How the writer subagent delivers story output: 'mcp_tool' (default, story_commit_turn) or 'plain_text_stop_hook' (zero tool calls, Stop hook auto-commit + 2nd-round short receipt) */
+  writerCommitMode?: WriterCommitMode;
   /** Whether the user has acknowledged the one-time risk notice for the enhanced subagent suite */
   enhancedSubagentAcknowledged?: boolean;
   /** UI visual scale percentage (80 - 130, default 100) */
@@ -957,6 +963,7 @@ export function createDefaultState(): LiveCharacterState {
 }
 
 export type DirectorSubagentType = 'story-writer' | 'story-writer-enhanced' | 'self';
+export type WriterCommitMode = 'mcp_tool' | 'plain_text_stop_hook';
 
 export function resolveDirectorSubagentTypes(
   type?: DirectorSubagentType | string,
@@ -990,6 +997,7 @@ export function createDefaultConfig(): TavernConfig {
     statelessPerTurn: false,
     directorMode: true,
     directorSubagentType: 'story-writer',
+    writerCommitMode: 'plain_text_stop_hook',
     enhancedSubagentAcknowledged: false,
     uiScale: 100,
     proseFontSize: 14,

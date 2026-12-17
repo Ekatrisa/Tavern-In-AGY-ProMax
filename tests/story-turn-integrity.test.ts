@@ -171,7 +171,7 @@ describe('turn and save integrity across the host hooks', () => {
   });
 
   it('leaves the second IM message queued while the director writer owns its first turn', async () => {
-    storage.saveConfig({directorMode:true, imBridge:{
+    storage.saveConfig({directorMode:true, writerCommitMode:'mcp_tool', imBridge:{
       enabled:true, inboundEnabled:true, inboundMode:'relay', outboundEnabled:false,
     }});
     pre('导演中的一轮');

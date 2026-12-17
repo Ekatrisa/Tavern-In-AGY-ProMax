@@ -176,7 +176,7 @@ describe('player personas through the side-pane MCP bridge', () => {
 
   it.each(['host', 'im'])('hands the frozen persona to a director writer from %s and commits it exactly once', async source => {
     const conversationId = 'director';
-    storage.saveConfig({ directorMode: true });
+    storage.saveConfig({ directorMode: true, writerCommitMode: 'mcp_tool' });
     handlePreInvocation({ conversationId, lastUserInput: '/rp', invocationNum: 1 }, storage);
     const lastUserInput = source === 'host' ? '走近柜台' : stageImInboundTurn(storage, {
       id: 'local-fixture', provider: 'telegram', chatId: 'fixture-chat', messageId: '1',

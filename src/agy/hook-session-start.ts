@@ -185,13 +185,23 @@ export function handleSessionStart(
     // Real modern host metadata must match this dispatch's root and distinguish the child.
     // A marked call from an earlier round is rejected, never retagged with the current ID.
     if (rootId && originId && (rootId !== originId || convId === rootId)) return {};
-    if (hasMarker && (!id || payload.lastUserInput?.trim() !== formatWriterDispatch(id))) return {};
+    const trimmedInput = payload.lastUserInput?.trim();
+    const matchesCurrentDispatch =
+      typeof id === 'string' &&
+      id.length > 0 &&
+      (trimmedInput === formatWriterDispatch(id, 'mcp_tool') ||
+        trimmedInput === formatWriterDispatch(id, 'plain_text_stop_hook'));
+    if (hasMarker && !matchesCurrentDispatch) return {};
     if (session.isWriterSubagent) return {};
     pendingDirectorInput = shared.pendingDirectorInput!;
     const dispatchedPersona = pendingDirectorInput === shared.lastUserInputForCommit
       ? readTurnPersona(shared, resolveStoryKey(card.id, config.activeChatSlots?.[card.id])) : undefined;
     if (dispatchedPersona) {
       turnId = shared.lastIssuedCommitId;
+      if (turnId) {
+        session.stopHookTurnId = turnId;
+        session.stopHookCommittedTurnId = undefined;
+      }
       if (turnId && rootId && rootId === originId && convId !== rootId && hasMarker) {
         session.writerTurnBinding = { turnId, rootConversationId: rootId };
         hostBoundWriter = true;
@@ -388,11 +398,16 @@ export function handleSessionStart(
     }
   }
 
-  const handoff = turnId
-    ? hostBoundWriter
-      ? `The host normally attaches this turn ID. Omit it on the first tool call. Only if the hook was unavailable and this exact turn is still active, use its fixed fallback: ${turnId}. Do not retry a stale reply.`
-      : formatTurnHandoff(turnId)
-    : '';
+  const plainTextStopMode =
+    (config.writerCommitMode ?? 'plain_text_stop_hook') === 'plain_text_stop_hook' &&
+    Boolean(session.isWriterSubagent);
+  const handoff = plainTextStopMode
+    ? '[Plain-Text Stop-Hook Delivery Mode Active] Override any default instruction to call `story_commit_turn`. Do NOT call `story_commit_turn` or any other tool in this turn. Keep internal thinking brief (key outline only) and output the complete story turn—including all preset/card tags, `<update>`, `<StatusPlaceHolderImpl/>`, `<memory_summary>`, and prose—directly as normal plain-text assistant output. A local Stop hook will automatically commit your reply to the side-pane and prompt you for a 1-line receipt.'
+    : turnId
+      ? hostBoundWriter
+        ? `The host normally attaches this turn ID. Omit it on the first tool call. Only if the hook was unavailable and this exact turn is still active, use its fixed fallback: ${turnId}. Do not retry a stale reply.`
+        : formatTurnHandoff(turnId)
+      : '';
   const systemMessage = [bundle.systemMessage, handoff].filter(Boolean).join('\n\n');
   const chunks = splitIntoInjectChunks(systemMessage, 20480);
   if (chunks.length === 0) {

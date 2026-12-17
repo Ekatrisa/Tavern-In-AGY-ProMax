@@ -31,6 +31,7 @@ import {
   syncTableDbAfterRollback,
 } from './table-db-runner.js';
 import { createEmptyChatAnalysisLorebook } from '../core/analyzer-engine.js';
+import { commitStoryTurn } from './commit-turn.js';
 import { proxyChatApi } from './external-api-proxy.js';
 import {
   buildSanitizedImBridgeStatus,
@@ -598,7 +599,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
   };
 }
 
-export const RUNTIME_VERSION = '0.9.1';
+export const RUNTIME_VERSION = '0.10.0';
 
 export interface InstalledVersionInfo {
   runtimeVersion: string;
@@ -831,167 +832,30 @@ server.registerTool(
     },
   },
   async (args) => {
-    const config = storage.getConfig();
-    // Always use the shared canonical session store ('default') so UI, hooks, and subagents never split-brain
-    const session = storage.getSession(DEFAULT_SESSION_ID);
-    const st = session.state;
-    const storyKey = getActiveStoryKey(config);
-    const turnPersona = readTurnPersona(session, storyKey);
-    if (
-      (session.lastIssuedCommitId || args.turnId) &&
-      (!turnPersona || !args.turnId || args.turnId !== session.lastIssuedCommitId || !config.enabled)
-    ) {
+    const committed = await commitStoryTurn(args, storage, storyLog);
+    if (!committed.ok) {
       return {
         isError: true,
-        content: [{ type: 'text', text: !args.turnId && turnPersona && config.enabled
-          ? 'Missing story turn ID. Submit only with the fixed ID originally bound to this reply; never read or reuse a newer ID.'
-          : 'Stale story turn ID. The active turn or save has changed; do not retry this reply.' }],
+        content: [{ type: 'text', text: committed.errorMessage }],
       };
     }
-    const userName = turnPersona?.userName ?? (config.userName || 'User');
-
-    const toNum = (v: number | string | null | undefined): number | undefined => {
-      if (v === null || v === undefined || v === '') return undefined;
-      const n = typeof v === 'number' ? v : Number(v);
-      return Number.isFinite(n) ? n : undefined;
-    };
-
-    if (args.location != null) st.location = args.location;
-    if (args.timeOfDay != null) st.timeOfDay = args.timeOfDay;
-    if (args.mood != null) st.mood = args.mood;
-    if (args.outfit != null) st.outfit = args.outfit;
-    const affectionNum = toNum(args.affection);
-    if (affectionNum !== undefined) st.affection = affectionNum;
-    const deltaNum = toNum(args.affectionDelta);
-    if (deltaNum !== undefined) st.affection += deltaNum;
-    if (args.inventory != null) st.inventory = args.inventory.map(String);
-    if (args.activeGoals != null) st.activeGoals = args.activeGoals.map(String);
-    if (args.summary != null) st.summary = args.summary;
-    if (args.customFields != null) {
-      const normalizedCustom: Record<string, string> = {};
-      for (const [k, v] of Object.entries(args.customFields)) {
-        if (v !== null && v !== undefined) {
-          normalizedCustom[k] = typeof v === 'string' ? v : JSON.stringify(v);
-        }
-      }
-      st.customFields = { ...st.customFields, ...normalizedCustom };
-    }
-    st.updatedAt = new Date().toISOString();
-
-    // Close any dangling CoT tags before MVU/memory extraction so mentions inside CoT never bridge across prose
-    const healedNarrativeInput = closeDanglingCotTags(args.narrative);
-    // Apply generic MVU JSONPatch / _.set / _.add / _.insert / _.remove updates if present in narrative
-    const activeCardForMvu = config.activeCardId ? storage.getCard(config.activeCardId) : null;
-    const mvuCommands: MvuCommand[] = [];
-    const mvuRes = applyMvuUpdates(session.statData ?? {}, healedNarrativeInput, {
-      userName,
-      charName: activeCardForMvu?.name,
-      onCommand: command => mvuCommands.push(command),
-    });
-    session.statData = mvuRes.statData;
-    // Record what was applied so PreInvocation never re-applies the same non-idempotent
-    // `_.add` / `_.insert` payload it later reads back out of the transcript.
-    // Scoped by `cardId#slotId`: two cards (or two playthroughs) may emit byte-identical payloads.
-    session.lastCommittedMvuSignature = `${activeCardForMvu?.id ?? 'none'}#${
-      config.activeChatSlots?.[config.activeCardId ?? ''] || 'default'
-    }|${computeMvuBlockSignature(healedNarrativeInput)}`;
-
-    const normalizedOptions = (args.options ?? [])
-      .map((o, idx) => {
-        if (typeof o === 'string') {
-          return { label: `选项 ${idx + 1}`, category: '行动', text: o };
-        }
-        const text = (o.text ?? o.label ?? '').trim();
-        const label = (o.label ?? o.category ?? `选项 ${idx + 1}`).trim();
-        return { label, category: (o.category ?? label).trim(), text };
-      })
-      .filter((o) => o.text.length > 0);
-    const resolvedUserMessage =
-      (args.userMessage && args.userMessage.trim()) ||
-      ((!session.lastTurnPersona || turnPersona) && session.lastUserInputForCommit?.trim()) ||
-      undefined;
-    const turnSource = session.lastTurnSource ?? 'chat';
-    const turnImTarget = session.lastTurnImTarget;
-    const text = storyTurnText(mvuRes.cleanedText, mvuRes.displayText);
-    const turn = storyLog.appendTurn(storyKey, {
-      userMessage: resolvedUserMessage,
-      userName,
-      ...text,
-      ...(mvuCommands.length ? { mvuCommands } : {}),
-      thought: args.thought ?? undefined,
-      memorySummary: text.memorySummary || args.summary?.trim() || undefined,
-      statsSnapshot: { ...st },
-      statData: session.statData,
-      options: normalizedOptions.length > 0 ? normalizedOptions : undefined,
-    });
-
-    // Consume the pending input and its persona only once the floor is on disk.
-    clearTurnHandoff(session);
-    session.latestOptions = normalizedOptions;
-    session.directorTurnState = 'committed';
-    session.directorCommittedAt = Date.now();
-    storage.saveSession(session);
-    if (session.conversationId !== DEFAULT_SESSION_ID) {
-      const shared = storage.getSession(DEFAULT_SESSION_ID);
-      shared.directorTurnState = 'committed';
-      shared.directorCommittedAt = session.directorCommittedAt;
-      shared.lastUserInputForCommit = undefined;
-      shared.lastTurnPersona = undefined;
-      shared.lastTurnSource = undefined;
-      shared.lastTurnImTarget = undefined;
-      shared.statData = session.statData;
-      shared.lastCommittedMvuSignature = session.lastCommittedMvuSignature;
-      storage.saveSession(shared);
-    }
-
-    // Non-blocking outbound IM delivery (never delays turn commit or side-pane refresh)
-    void dispatchImTurnOutput(storage, {
-      turn,
-      charName: activeCardForMvu?.name,
-      userName: config.userName,
-      avatarDataUrl: activeCardForMvu?.avatarDataUrl,
-      turnSource,
-      turnImTarget,
-    }).catch((err) => {
-      console.error('[TavernIM] Outbound dispatch error:', err);
-    });
-
-    // Unified post-commit background work (strict TableDB -> RUBY ordering, supports both external_api & flash subagent)
-    const analyzerEval = evaluatePostCommitBackgroundWork(storage, {
-      card: activeCardForMvu,
-      storyKey,
-      turns: storyLog.readTurns(storyKey),
-    });
-    const analyzerSubagentType =
-      config.directorSubagentType === 'story-writer-enhanced'
-        ? 'story-analyzer-enhanced'
-        : 'story-analyzer';
-    const analyzerTypeSuffix =
-      analyzerSubagentType === 'story-analyzer-enhanced' ? ` type=${analyzerSubagentType}` : '';
-    const analyzerNotice =
-      analyzerEval.mode === 'subagent' && analyzerEval.queuedCount > 0
-        ? ` [PENDING_ANALYSIS:${analyzerEval.queuedCount} model=${analyzerEval.subagentModel ?? 'flash'}${analyzerTypeSuffix}]`
-        : analyzerEval.mode === 'external_api' && analyzerEval.queuedCount > 0
-          ? ` (后台记忆库/档案同步已启动: ${analyzerEval.queuedCount} 项)`
-          : '';
 
     // Return a slim delta payload (~1 KB instead of full bootstrap) to keep conversation trajectory lean;
     // omit per-turn statData snapshot from wire payload (already persisted to JSONL for rollback and returned once at top-level).
-    const { statData: _omitTurnStat, ...slimCommittedTurn } = turn;
     return {
       content: [
         {
           type: 'text',
-          text: `Committed turn #${turn.index} (${turn.turnId}). MVU patches applied: ${mvuRes.appliedCount}.${analyzerNotice}`,
+          text: committed.summaryText,
         },
       ],
       structuredContent: {
         delta: true,
-        committedTurn: slimCommittedTurn,
-        sessionState: session.state,
-        statData: readableMvuData(session.statData ?? {}),
-        latestOptions: session.latestOptions,
-        ...(analyzerEval.queuedCount > 0 ? { pendingAnalysis: analyzerEval } : {}),
+        committedTurn: committed.slimCommittedTurn,
+        sessionState: committed.sessionState,
+        statData: committed.statData,
+        latestOptions: committed.latestOptions,
+        ...(committed.analyzerEval.queuedCount > 0 ? { pendingAnalysis: committed.analyzerEval } : {}),
       },
     };
   },
@@ -3058,6 +2922,7 @@ registerAppAction(
       statelessPerTurn: z.boolean().optional(),
       directorMode: z.boolean().optional(),
       directorSubagentType: z.enum(['self', 'story-writer', 'story-writer-enhanced']).optional(),
+      writerCommitMode: z.enum(['mcp_tool', 'plain_text_stop_hook']).optional(),
       enhancedSubagentAcknowledged: z.boolean().optional(),
       uiScale: z.number().min(80).max(130).optional(),
       proseFontSize: z.number().min(12).max(22).optional(),

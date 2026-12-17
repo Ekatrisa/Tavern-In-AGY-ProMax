@@ -216,6 +216,7 @@ interface TavernConfig {
   statelessPerTurn?: boolean;
   directorMode?: boolean;
   directorSubagentType?: 'self' | 'story-writer' | 'story-writer-enhanced';
+  writerCommitMode?: 'mcp_tool' | 'plain_text_stop_hook';
   enhancedSubagentAcknowledged?: boolean;
   uiScale?: number;
   proseFontSize?: number;
@@ -264,7 +265,7 @@ interface BootstrapData {
   };
 }
 
-const UI_VERSION = '0.9.1';
+const UI_VERSION = '0.10.0';
 
 type TabKey = 'chat' | 'personas' | 'cards' | 'presets' | 'lorebooks' | 'memory' | 'state';
 type RegexScope = 'global' | 'preset' | 'card';
@@ -4678,6 +4679,39 @@ export function AppView() {
                     <option value="story-writer">插件 story-writer（默认 · 纯净隔离）</option>
                     <option value="story-writer-enhanced">插件 加强版子智能体（内置破甲词）</option>
                     <option value="self">内置 self（可选备选）</option>
+                  </select>
+                </div>
+                <div className="row" style={{ marginTop: 8 }}>
+                  <div>
+                    <div>子智能体落盘方式</div>
+                    <div className="muted">
+                      默认使用「纯文本直出 + Stop 钩子自动落盘」：子智能体全程零工具调用，直接流式输出纯文本正文，由本地 Stop 钩子自动落盘至侧边栏再返回极简 1 行回执；也可随时切回经典 <code>story_commit_turn</code> 工具提交。
+                    </div>
+                  </div>
+                  <select
+                    className="input"
+                    style={{ width: 'auto', minWidth: 210, flexShrink: 0 }}
+                    value={data.config.writerCommitMode ?? 'plain_text_stop_hook'}
+                    disabled={Boolean(pendingSend)}
+                    onChange={async (e) => {
+                      const nextMode =
+                        e.target.value === 'mcp_tool'
+                          ? 'mcp_tool'
+                          : 'plain_text_stop_hook';
+                      const ok = await callTool('story_app_update_config', {
+                        writerCommitMode: nextMode,
+                      });
+                      setStatusMsg(
+                        ok
+                          ? nextMode === 'plain_text_stop_hook'
+                            ? '已切换为「纯文本直出 + Stop 钩子自动落盘」（默认 · 零工具调用）'
+                            : '已切换为「MCP 工具提交（story_commit_turn）」'
+                          : '切换子智能体落盘方式失败',
+                      );
+                    }}
+                  >
+                    <option value="plain_text_stop_hook">纯文本直出 + Stop 钩子自动落盘（默认 · 零工具调用）</option>
+                    <option value="mcp_tool">MCP 工具提交（经典 · story_commit_turn）</option>
                   </select>
                 </div>
               </div>
