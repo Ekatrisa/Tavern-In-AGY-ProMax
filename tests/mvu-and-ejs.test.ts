@@ -68,6 +68,30 @@ describe('MVU engine (generic stat_data + RFC 6902 JSON Patch)', () => {
     expect(bag._secret).toBeUndefined();
   });
 
+  it('uses the new value in MVU three-argument sets without changing legacy two-argument sets', () => {
+    const before = { hp: 8, mana: 3, target: 'npc', values: [1], _fixed: 4 };
+    const reply = [
+      '正文。',
+      '<UpdateVariable>',
+      "_.set('hp', 8, 11);",
+      "_.add('hp', 1);",
+      "_.set('mana', 5);",
+      "_.set('target', 'npc', null);",
+      "_.set('values', [1], [2, {\"k\":\"a,b\"}]);",
+      "_.set('_fixed', 4, 9);",
+      "_.set('mana', 99, unrecognizedLiteral);",
+      '</UpdateVariable>',
+    ].join('\n');
+    const commands: unknown[] = [];
+    const result = applyMvuUpdates(before, reply, { onCommand: cmd => commands.push(cmd) });
+    expect(result.statData).toEqual({ hp: 12, mana: 5, target: null, values: [2, { k: 'a,b' }], _fixed: 4 });
+    expect(result.appliedCount).toBe(5);
+    expect(result.rejectedPaths).toEqual(['_fixed']);
+    expect(result.cleanedText).toBe('正文。');
+    expect(before.hp).toBe(8);
+    expect(commands[0]).toMatchObject({ type: 'set', args: ['hp', '8', '11'] });
+  });
+
   it('provides authentic Zod v4 APIs (looseObject, strictObject, prettifyError) for MVU Zod schemas', () => {
     const schema = zod4
       .looseObject({

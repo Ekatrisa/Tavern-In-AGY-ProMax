@@ -6,6 +6,8 @@ import { channel } from 'node:diagnostics_channel';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import * as lodash from 'lodash-es';
+import { z as zod4 } from 'zod4';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { routeAppToolCalls } from './helpers/mcp-client.js';
 import { parseCharacterCardJson } from '../src/core/card-parser.js';
@@ -30,6 +32,8 @@ function runStage(scripts: Parameters<typeof buildHelperScriptsStageHtml>[0] = [
   const documentEvents = new EventTarget();
   const eventSource = createContextEventSource();
   const parent = {
+    __TAVERN_ZOD4__: zod4,
+    __TAVERN_LODASH__: lodash,
     postMessage: (msg: Record<string, unknown>) => posted.push(structuredClone(msg)),
     SillyTavern: { getContext: () => ({ eventSource }) },
   };
@@ -108,6 +112,41 @@ describe('classic helper script stages', () => {
     }
     const code = sanitizeHelperScriptForInlineStage('const __tavernDefaultExport = 3;\nexport default { value: 4 };');
     expect(new vm.Script(`(() => { ${code}\n return __tavernDefaultExport; })()`).runInNewContext()).toBe(3);
+  });
+
+  it('runs aliased builtin imports in the real helper stage and preserves script-local jQuery ownership', () => {
+    const stage = runStage([
+      { id: 'builtin', name: '变量结构', content: [
+        'const __tavernImport = 9; window.moduleProbe = [schemaZ.number().parse(5), Z.number().parse(6), zLib.z.number().parse(7), takeFirst([8])];',
+        "import Z, { /* named export */ z as schemaZ, } from 'https://cdn.jsdelivr.net/npm/zod@4/+esm';",
+        "import * as zLib from 'zod/v4'; import { first as takeFirst } from 'https://esm.sh/lodash-es';",
+        "import { registerMvuSchema as init } from 'https://testingcf.jsdelivr.net/gh/StageDog/tavern_resource/dist/util/mvu_zod.js';",
+        "import jq from 'jquery'; export const Schema = Z.object({ hp: Z.number().transform(n => n + 1) });",
+        "init(Schema); jq(() => { window.jqueryOwner = window.getScriptId(); });",
+      ].join('\n') },
+      { id: 'legacy', name: '旧脚本', content: [
+        "import 'https://imports.example/legacy.js';",
+        'window.legacyOk = z.number().parse(3);',
+      ].join('\n') },
+    ]);
+    stage.ready();
+    expect(stage.errors()).toEqual([]);
+    expect(stage.frame.moduleProbe).toEqual([5, 6, 7, 8]);
+    expect(stage.frame.jqueryOwner).toBe('builtin');
+    expect(stage.frame.legacyOk).toBe(3);
+    expect(stage.frame.Mvu.getMvuData().stat_data.hp).toBe(6);
+    expect(stage.nativeFetch).not.toHaveBeenCalled();
+  });
+
+  it('reports an unsupported builtin export by script name without blocking the next script or loading the URL', () => {
+    const stage = runStage([
+      { id: 'unsupported', name: '缺少依赖', content: "import { unrecognisedExport as x } from 'zod'; window.unexpected = x;" },
+      { id: 'next', name: '正常脚本', content: 'window.followingScript = true;' },
+    ]);
+    expect(stage.errors()).toEqual([['缺少依赖', 'Tavern Helper: zod does not provide export unrecognisedExport']]);
+    expect(stage.frame.followingScript).toBe(true);
+    expect(stage.frame.unexpected).toBeUndefined();
+    expect(stage.nativeFetch).not.toHaveBeenCalled();
   });
 
   it('attributes a parse error before the body runs and clears both owner fields afterwards', () => {
