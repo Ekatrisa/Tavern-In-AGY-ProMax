@@ -11,6 +11,71 @@ import { buildSandboxExportBridgeScript } from './export-bridge';
 
 const licensedJQuery = '/*' + jqueryLicense + '*/\n' + jquerySource;
 
+interface HostJQueryLike {
+  (obj: Window | Document): { off(): void };
+  noConflict(deep: boolean): void;
+  valHooks?: {
+    textarea?: {
+      get?: (elem: HTMLTextAreaElement) => unknown;
+      set?: (elem: HTMLTextAreaElement, value: unknown) => unknown;
+    };
+  };
+  __tavernHostOwned?: boolean;
+  __tavernComposerValHookInstalled?: boolean;
+}
+
+function installComposerValHookOnJQuery(jquery: HostJQueryLike | undefined): void {
+  if (!jquery || typeof jquery !== 'function' || !jquery.valHooks || jquery.__tavernComposerValHookInstalled) {
+    return;
+  }
+  const prevHook = jquery.valHooks.textarea;
+  const prevSet = prevHook && typeof prevHook.set === 'function' ? prevHook.set : null;
+  jquery.valHooks.textarea = {
+    ...prevHook,
+    set(elem: HTMLTextAreaElement, value: unknown) {
+      if (!elem || elem.id !== 'send_textarea') {
+        return prevSet ? prevSet.call(this, elem, value) : undefined;
+      }
+      const res = prevSet ? prevSet.call(this, elem, value) : undefined;
+      if (res === undefined) {
+        elem.value = value == null ? '' : String(value);
+      }
+      if (typeof elem.dispatchEvent === 'function') {
+        try {
+          const EventCtor = elem.ownerDocument?.defaultView?.Event ?? Event;
+          elem.dispatchEvent(new EventCtor('input', { bubbles: true }));
+        } catch {
+          // ignore dispatch error in mock environments
+        }
+      }
+      return elem;
+    },
+  };
+  Object.defineProperty(jquery, '__tavernComposerValHookInstalled', {
+    value: true,
+    configurable: true,
+  });
+}
+
+/**
+ * Ensure bundled jQuery is available on the host panel window so same-origin
+ * regex/card widgets without helper scripts can still run parent.$('#send_textarea').
+ */
+export function ensureHostJQuery(): void {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  const host = window as unknown as Record<string, unknown>;
+  if ('$' in host || 'jQuery' in host) return;
+  const script = document.createElement('script');
+  script.textContent = licensedJQuery;
+  document.head.appendChild(script);
+  script.remove();
+  const jquery = host.jQuery as HostJQueryLike | undefined;
+  if (typeof jquery === 'function') {
+    Object.defineProperty(jquery, '__tavernHostOwned', { value: true, configurable: true });
+    installComposerValHookOnJQuery(jquery);
+  }
+}
+
 /** Only installed for a trusted helper stage. Never replace a host-owned library. */
 export function installPanelBridge(frame: HTMLIFrameElement) {
   const host = window as unknown as Record<string, unknown>;
@@ -20,18 +85,28 @@ export function installPanelBridge(frame: HTMLIFrameElement) {
     script.textContent = licensedJQuery;
     document.head.appendChild(script);
     script.remove();
-    const jquery = host.jQuery as undefined | {
-      (obj: Window | Document): { off(): void };
-      noConflict(deep: boolean): void;
-    };
-    if (typeof jquery === 'function') cleanup.push(() => {
-      // Only detach listeners from the private jQuery instance installed for this stage.
-      jquery(window).off();
-      jquery(document).off();
-      jquery.noConflict(true);
-      // noConflict restores undefined, but a later mount checks property ownership.
-      for (const key of ['$', 'jQuery']) if (host[key] === undefined) delete host[key];
-    });
+    const jquery = host.jQuery as HostJQueryLike | undefined;
+    if (typeof jquery === 'function') {
+      installComposerValHookOnJQuery(jquery);
+      cleanup.push(() => {
+        // Only detach listeners from the private jQuery instance installed for this stage.
+        jquery(window).off();
+        jquery(document).off();
+        jquery.noConflict(true);
+        // noConflict restores undefined, but a later mount checks property ownership.
+        for (const key of ['$', 'jQuery']) if (host[key] === undefined) delete host[key];
+      });
+    }
+  } else {
+    const existing = host.jQuery as HostJQueryLike | undefined;
+    if (typeof existing === 'function' && existing.__tavernHostOwned) {
+      installComposerValHookOnJQuery(existing);
+      cleanup.push(() => {
+        // Detach card-attached host listeners on stage teardown while keeping host jQuery mounted.
+        existing(window).off();
+        existing(document).off();
+      });
+    }
   }
   for (const name of [
     'Mvu', 'z', '_', 'YAML',
@@ -2169,8 +2244,22 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         continue;
       } else if (/^\\/trigger\\b/i.test(part)) {
         // SillyTavern's /trigger sends whatever is currently in the composer. Card scripts almost
-        // always reach here right after createChatMessages() or /setinput, so replay that text.
-        const staged = String(STAGED_INPUT || '');
+        // always reach here right after createChatMessages(), /setinput, or #send_textarea.value = ...
+        let staged = String(STAGED_INPUT || '');
+        if (!staged.trim()) {
+          try {
+            const hostInput =
+              window.parent &&
+              window.parent !== window &&
+              window.parent.document &&
+              typeof window.parent.document.getElementById === 'function'
+                ? window.parent.document.getElementById('send_textarea')
+                : null;
+            if (hostInput && typeof hostInput.value === 'string' && hostInput.value.trim()) {
+              staged = hostInput.value;
+            }
+          } catch {}
+        }
         if (!staged.trim()) {
           console.warn('[TavernSlash] /trigger 需要先用 createChatMessages 或 /setinput 提供输入文本。');
           continue;
@@ -3289,10 +3378,209 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     return jQ;
   }
 
-  const jQueryShim = typeof window.jQuery === 'function' ? window.jQuery : createJQueryShim();
-  if (jQueryShim.fn?.jquery) {
-    const nativeReady = jQueryShim.fn.ready;
-    jQueryShim.fn.ready = function(fn){
+  // --- Composer DOM bridge (#send_textarea / #send_but) ---
+  // Bridge direct #send_textarea / #send_but lookups (via document or jQuery) to the real
+  // host composer when same-origin, or to an off-DOM proxy backed by STAGED_INPUT + /setinput
+  // + /trigger when running inside an opaque iframe or while off the chat tab.
+  const COMPOSER_TEXTAREA_RE = /^(?:textarea)?#send_textarea$/i;
+  const COMPOSER_SEND_BTN_RE = /^(?:button|div|span)?#send_but(?:_sheld)?$/i;
+  let virtualComposerInput = null;
+  let virtualComposerSendBtn = null;
+
+  function matchComposerBridgeKind(sel) {
+    if (typeof sel !== 'string') return null;
+    const trimmed = sel.trim();
+    if (COMPOSER_TEXTAREA_RE.test(trimmed)) return 'textarea';
+    if (COMPOSER_SEND_BTN_RE.test(trimmed)) return 'button';
+    return null;
+  }
+
+  function syncStagedInputToHost(text) {
+    const str = String(text == null ? '' : text);
+    STAGED_INPUT = str;
+    if (str.length > 0) {
+      try {
+        window.parent.postMessage({ widgetId: WID, type: 'tavern:slash', cmd: '/setinput ' + str }, '*');
+      } catch {}
+    }
+  }
+
+  function createFallbackListenerTarget(base) {
+    const listeners = new Map();
+    return Object.assign(base, {
+      addEventListener(type, fn) {
+        if (typeof fn !== 'function') return;
+        const key = String(type || '');
+        if (!listeners.has(key)) listeners.set(key, []);
+        listeners.get(key).push(fn);
+      },
+      removeEventListener(type, fn) {
+        const list = listeners.get(String(type || ''));
+        if (!list) return;
+        const idx = list.indexOf(fn);
+        if (idx >= 0) list.splice(idx, 1);
+      },
+      dispatchEvent(evt) {
+        const key = String(evt && evt.type ? evt.type : evt || '');
+        const list = listeners.get(key);
+        if (list) list.slice().forEach((fn) => { try { fn.call(base, evt); } catch {} });
+        return true;
+      },
+      focus() {},
+      setAttribute() {},
+      getAttribute() { return null; },
+    });
+  }
+
+  function getOrCreateVirtualComposerInput() {
+    if (virtualComposerInput) return virtualComposerInput;
+    const hasDomFactory = typeof document !== 'undefined' && typeof document.createElement === 'function';
+    const el = hasDomFactory
+      ? document.createElement('textarea')
+      : createFallbackListenerTarget({ id: 'send_textarea', tagName: 'TEXTAREA', nodeType: 1, disabled: false });
+    el.id = 'send_textarea';
+    if (typeof el.setAttribute === 'function') el.setAttribute('data-tavern-virtual-composer', '1');
+    const protoDesc = typeof HTMLTextAreaElement !== 'undefined'
+      ? Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')
+      : null;
+    const readNative = () => (protoDesc && protoDesc.get && hasDomFactory ? String(protoDesc.get.call(el) ?? '') : String(STAGED_INPUT ?? ''));
+    const writeNative = (v) => {
+      if (protoDesc && protoDesc.set && hasDomFactory) {
+        try { protoDesc.set.call(el, v); } catch {}
+      }
+    };
+    try {
+      Object.defineProperty(el, 'value', {
+        configurable: true,
+        enumerable: true,
+        get() { return STAGED_INPUT; },
+        set(v) {
+          const str = String(v == null ? '' : v);
+          writeNative(str);
+          syncStagedInputToHost(str);
+        },
+      });
+    } catch {}
+    const onInputOrChange = () => {
+      const nativeVal = readNative();
+      if (nativeVal !== STAGED_INPUT) syncStagedInputToHost(nativeVal);
+    };
+    if (typeof el.addEventListener === 'function') {
+      el.addEventListener('input', onInputOrChange);
+      el.addEventListener('change', onInputOrChange);
+    }
+    virtualComposerInput = el;
+    return el;
+  }
+
+  function getOrCreateVirtualComposerSendBtn() {
+    if (virtualComposerSendBtn) return virtualComposerSendBtn;
+    const hasDomFactory = typeof document !== 'undefined' && typeof document.createElement === 'function';
+    const btn = hasDomFactory
+      ? document.createElement('button')
+      : createFallbackListenerTarget({ id: 'send_but', tagName: 'BUTTON', nodeType: 1, disabled: false });
+    btn.id = 'send_but';
+    if ('type' in btn) btn.type = 'button';
+    if (typeof btn.setAttribute === 'function') btn.setAttribute('data-tavern-virtual-send', '1');
+    const triggerComposerSend = () => {
+      if (virtualComposerInput && typeof HTMLTextAreaElement !== 'undefined') {
+        try {
+          const protoDesc = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
+          const nativeVal = protoDesc && protoDesc.get ? String(protoDesc.get.call(virtualComposerInput) ?? '') : '';
+          if (nativeVal && nativeVal !== STAGED_INPUT) STAGED_INPUT = nativeVal;
+        } catch {}
+      }
+      if (String(STAGED_INPUT || '').trim()) {
+        void triggerSlash('/trigger');
+      }
+    };
+    btn.click = function() {
+      triggerComposerSend();
+    };
+    if (typeof btn.addEventListener === 'function') {
+      btn.addEventListener('click', triggerComposerSend);
+    }
+    virtualComposerSendBtn = btn;
+    return btn;
+  }
+
+  function resolveHostComposerElement(kind) {
+    const targetId = kind === 'textarea' ? 'send_textarea' : 'send_but';
+    try {
+      if (window.parent && window.parent !== window && window.parent.document && typeof window.parent.document.getElementById === 'function') {
+        const hostEl = window.parent.document.getElementById(targetId);
+        if (hostEl) return hostEl;
+      }
+    } catch {
+      // Opaque iframe cannot inspect parent.document; fall back to off-DOM virtual bridge.
+    }
+    return kind === 'textarea' ? getOrCreateVirtualComposerInput() : getOrCreateVirtualComposerSendBtn();
+  }
+
+  if (typeof document !== 'undefined' && document) {
+    if (typeof document.getElementById === 'function') {
+      const nativeGetById = document.getElementById.bind(document);
+      document.getElementById = function(id) {
+        const found = nativeGetById(id);
+        if (found) return found;
+        const kind = id === 'send_textarea' ? 'textarea' : (id === 'send_but' || id === 'send_but_sheld' ? 'button' : null);
+        return kind ? resolveHostComposerElement(kind) : null;
+      };
+    }
+    if (typeof document.querySelector === 'function') {
+      const nativeQuerySelector = document.querySelector.bind(document);
+      document.querySelector = function(sel) {
+        const found = nativeQuerySelector(sel);
+        if (found) return found;
+        const kind = matchComposerBridgeKind(sel);
+        return kind ? resolveHostComposerElement(kind) : null;
+      };
+    }
+  }
+
+  const baseJQuery = typeof window.jQuery === 'function' ? window.jQuery : createJQueryShim();
+  if (baseJQuery.valHooks) {
+    const prevTextareaHook = baseJQuery.valHooks.textarea;
+    const prevSet = prevTextareaHook && typeof prevTextareaHook.set === 'function' ? prevTextareaHook.set : null;
+    baseJQuery.valHooks.textarea = Object.assign({}, prevTextareaHook, {
+      set(elem, value) {
+        if (!elem || elem.id !== 'send_textarea') {
+          return prevSet ? prevSet.call(this, elem, value) : undefined;
+        }
+        const res = prevSet ? prevSet.call(this, elem, value) : undefined;
+        if (res === undefined) {
+          elem.value = value == null ? '' : String(value);
+        }
+        if (typeof elem.dispatchEvent === 'function') {
+          try {
+            const EventCtor = (elem.ownerDocument && elem.ownerDocument.defaultView && elem.ownerDocument.defaultView.Event) || Event;
+            elem.dispatchEvent(new EventCtor('input', { bubbles: true }));
+          } catch {}
+        }
+        return elem;
+      },
+    });
+  }
+  const jQueryShim = new Proxy(baseJQuery, {
+    apply(target, receiver, args){
+      const result = Reflect.apply(target, receiver, args);
+      if (
+        result &&
+        result.length === 0 &&
+        typeof args[0] === 'string' &&
+        (args.length === 1 || args[1] === undefined || args[1] === document)
+      ) {
+        const kind = matchComposerBridgeKind(args[0]);
+        if (kind) {
+          return Reflect.apply(target, receiver, [resolveHostComposerElement(kind)]);
+        }
+      }
+      return result;
+    },
+  });
+  if (baseJQuery.fn?.jquery) {
+    const nativeReady = baseJQuery.fn.ready;
+    baseJQuery.fn.ready = function(fn){
       const targetDocument = this[0];
       if (typeof fn !== 'function' || targetDocument?.nodeType !== 9 || targetDocument === document) {
         return nativeReady.apply(this, arguments);

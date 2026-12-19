@@ -57,6 +57,7 @@ import { StoryFloor } from './StoryFloor';
 import { preferredPanelHeight } from './panel-height';
 import { buildChatRows, type ChatRowTarget } from './chat-rows';
 import {
+  ensureHostJQuery,
   isProseBeautifierScript,
   type SandboxMessageMutator,
   type SandboxMessageOp,
@@ -283,7 +284,7 @@ interface BootstrapData {
   };
 }
 
-const UI_VERSION = '0.10.0';
+const UI_VERSION = '0.10.1';
 
 type TabKey = 'chat' | 'personas' | 'cards' | 'presets' | 'lorebooks' | 'memory' | 'state';
 type RegexScope = 'global' | 'preset' | 'card';
@@ -659,6 +660,10 @@ export function AppView() {
   }, [composerText]);
 
   useEffect(() => {
+    ensureHostJQuery();
+  }, []);
+
+  useEffect(() => {
     const el = composerRef.current;
     if (!el) return;
     const onNativeInput = () => {
@@ -666,7 +671,11 @@ export function AppView() {
       setComposerText(el.value);
     };
     el.addEventListener('input', onNativeInput);
-    return () => el.removeEventListener('input', onNativeInput);
+    el.addEventListener('change', onNativeInput);
+    return () => {
+      el.removeEventListener('input', onNativeInput);
+      el.removeEventListener('change', onNativeInput);
+    };
   }, [tab, Boolean(data)]);
 
   // Reset pagination when switching active card or chat slot
@@ -2992,7 +3001,7 @@ export function AppView() {
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                     e.preventDefault();
-                    sendTextToChat(composerTextRef.current);
+                    sendTextToChat(composerRef.current?.value ?? composerTextRef.current);
                   }
                 }}
               />

@@ -1,7 +1,10 @@
 import crypto from 'node:crypto';
 import type { Preset, PresetPromptItem, RegexScript } from './types.js';
 import { evaluateMacros, type MacroContext } from './macro-engine.js';
-import { extractOriginsFromText, extractTavernHelperScripts } from './card-parser.js';
+import {
+  extractExtensionTavernHelperScripts,
+  extractOriginsFromText,
+} from './card-parser.js';
 import { isRegexImportJson } from './regex-parser.js';
 import { isHelperScriptImportJson, parseRegexPlacement } from './tavern-helper-compat.js';
 
@@ -203,17 +206,20 @@ export function parsePresetJson(
     }
   }
 
-  const tavernHelperScripts = extractTavernHelperScripts(
-    ext?.tavern_helper ?? ext?.TavernHelper,
-    origins,
-  );
+  const tavernHelperScripts = extractExtensionTavernHelperScripts(ext, origins);
 
   // Preserve arbitrary custom extensions keys (and tavern_helper.variables) without duplicating scripts/regex_scripts
   let preservedExtensions: Record<string, unknown> | undefined;
   if (ext && typeof ext === 'object' && !Array.isArray(ext)) {
     const extraExt: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(ext)) {
-      if (k === 'regex_scripts' || k === 'tavern_helper' || k === 'TavernHelper') continue;
+      if (
+        k === 'regex_scripts' ||
+        k === 'tavern_helper' ||
+        k === 'TavernHelper' ||
+        k === 'TavernHelper_scripts' ||
+        k === 'tavern_helper_scripts'
+      ) continue;
       extraExt[k] = v;
     }
     const rawTh = ext.tavern_helper ?? ext.TavernHelper;

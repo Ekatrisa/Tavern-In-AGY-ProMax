@@ -615,7 +615,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
   };
 }
 
-export const RUNTIME_VERSION = '0.10.0';
+export const RUNTIME_VERSION = '0.10.1';
 
 export interface InstalledVersionInfo {
   runtimeVersion: string;

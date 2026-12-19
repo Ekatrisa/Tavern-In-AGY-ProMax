@@ -57,6 +57,12 @@ export function extractTavernHelperScripts(
     ) as [string, unknown[]] | undefined;
     if (scriptsTuple) {
       rawList = scriptsTuple[1];
+    } else if (
+      rawHelper.length > 0 &&
+      !rawHelper.every((entry) => Array.isArray(entry) && typeof entry[0] === 'string')
+    ) {
+      // Support direct script-array format used by extensions.TavernHelper_scripts
+      rawList = rawHelper;
     }
   } else if (rawHelper && typeof rawHelper === 'object') {
     const obj = rawHelper as Record<string, unknown>;
@@ -99,11 +105,18 @@ export function extractTavernHelperScripts(
       if (origins) extractOriginsFromText(content, origins);
       const id = [payload.id, rec.id].find((v): v is string => typeof v === 'string' && !!v.trim());
       const rawButton = payload.button as Record<string, unknown> | undefined;
+      const rawButtons = Array.isArray(payload.buttons) ? payload.buttons : undefined;
       const info = typeof payload.info === 'string' ? payload.info : undefined;
       const dataObj =
         payload.data && typeof payload.data === 'object' && !Array.isArray(payload.data)
           ? (payload.data as Record<string, unknown>)
           : undefined;
+      const normalizedButton =
+        rawButton && typeof rawButton === 'object' && !Array.isArray(rawButton)
+          ? { enabled: rawButton.enabled !== false, buttons: normalizeScriptButtons(rawButton.buttons) }
+          : rawButtons
+            ? { enabled: true, buttons: normalizeScriptButtons(rawButtons) }
+            : undefined;
       out.push({
         id: id ?? `script-${idx}`,
         name: String(payload.name ?? 'Unnamed Script'),
@@ -111,14 +124,54 @@ export function extractTavernHelperScripts(
         enabled: itemEnabled,
         ...(info !== undefined ? { info } : {}),
         ...(dataObj ? { data: dataObj } : {}),
-        ...(rawButton && typeof rawButton === 'object' && !Array.isArray(rawButton) ? {
-          button: { enabled: rawButton.enabled !== false, buttons: normalizeScriptButtons(rawButton.buttons) },
-        } : {}),
+        ...(normalizedButton ? { button: normalizedButton } : {}),
       });
     }
   };
   collectScripts(rawList, true, 0);
   return out;
+}
+
+export function mergeTavernHelperScripts(
+  ...groups: Array<TavernHelperScript[] | undefined>
+): TavernHelperScript[] {
+  const merged: TavernHelperScript[] = [];
+  const seenIds = new Set<string>();
+  const seenSignatures = new Set<string>();
+  let autoIdx = 0;
+
+  for (const list of groups) {
+    if (!Array.isArray(list)) continue;
+    for (const script of list) {
+      const explicitId =
+        typeof script.id === 'string' && script.id.trim() && !/^script-\d+$/.test(script.id.trim())
+          ? script.id.trim()
+          : '';
+      const signature = `${script.name}\0${script.content}`;
+      if ((explicitId && seenIds.has(explicitId)) || seenSignatures.has(signature)) {
+        continue;
+      }
+      if (explicitId) seenIds.add(explicitId);
+      seenSignatures.add(signature);
+      const id = explicitId || `script-${autoIdx}`;
+      autoIdx++;
+      merged.push(id === script.id ? script : { ...script, id });
+    }
+  }
+  return merged;
+}
+
+export function extractExtensionTavernHelperScripts(
+  ext: Record<string, unknown> | undefined,
+  origins?: Set<string>,
+): TavernHelperScript[] {
+  if (!ext || typeof ext !== 'object') return [];
+  return mergeTavernHelperScripts(
+    extractTavernHelperScripts(ext.tavern_helper, origins),
+    extractTavernHelperScripts(ext.TavernHelper, origins),
+    extractTavernHelperScripts(ext.TavernHelper_scripts, origins),
+    extractTavernHelperScripts(ext.tavern_helper_scripts, origins),
+  );
 }
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -237,14 +290,18 @@ export function parseCharacterCardJson(
     }
   }
 
-  const tavernHelperScripts = extractTavernHelperScripts(
-    ext.tavern_helper ?? ext.TavernHelper,
-    origins,
-  );
+  const tavernHelperScripts = extractExtensionTavernHelperScripts(ext, origins);
 
   // Preserve arbitrary non-standard extension payloads (e.g. dch_portraits, dch_maps) generically
   const customExtensions = Object.fromEntries(
-    Object.entries(ext).filter(([key]) => key !== 'regex_scripts' && key !== 'tavern_helper'),
+    Object.entries(ext).filter(
+      ([key]) =>
+        key !== 'regex_scripts' &&
+        key !== 'tavern_helper' &&
+        key !== 'TavernHelper' &&
+        key !== 'TavernHelper_scripts' &&
+        key !== 'tavern_helper_scripts',
+    ),
   );
 
   const firstMessage = String(data.first_mes ?? data.firstMessage ?? '');
