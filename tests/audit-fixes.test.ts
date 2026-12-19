@@ -141,7 +141,43 @@ describe('Security & engine audit regression tests', () => {
       ],
       { placement: 2, target: 'display', depth: 0 },
     );
-    expect(res2).toBe('Cost($): Price is $10 and $& and $$5');
+    expect(res2).toBe('Cost($$): Price is $10 and $& and $$5');
+  });
+
+  it('#15b preserves literal $$ JS helpers in large HTML regex replacements (SillyTavern semantics)', () => {
+    const cardHtml = '```html\n<script>\nvar $ = function(s){ return document.querySelector(s); };\nvar $$ = function(s, root){ return (root || document).querySelectorAll(s); };\nvar el = $$("button", root);\n</script>\n```';
+    const res = applyRegexScripts(
+      '星盟契约开场白',
+      [
+        {
+          scriptName: 'opening',
+          findRegex: '星盟契约开场白',
+          replaceString: cardHtml,
+          disabled: false,
+          placement: [2],
+        },
+      ],
+      { placement: 2, target: 'display', depth: 0 },
+    );
+    expect(res).toBe(cardHtml);
+    expect(res).toContain('var $$ = function');
+    expect(res).not.toContain('var $ = function(s, root)');
+
+    // $0 / {{match}} / $1 / $<name> still work, and unmatched references resolve to empty.
+    const groups = applyRegexScripts(
+      'foo=bar',
+      [
+        {
+          scriptName: 'groups',
+          findRegex: '/^(?<k>[a-z]+)=(.*)$/',
+          replaceString: '[$<k>][$1][$2][$0][{{match}}][$9]',
+          disabled: false,
+          placement: [2],
+        },
+      ],
+      { placement: 2, target: 'display', depth: 0 },
+    );
+    expect(groups).toBe('[foo][foo][bar][foo=bar][foo=bar][]');
   });
 
   it('#16 applyMvuUpdates handles nested JSONPatch arrays and _.set/_.assign strings containing ) and ;', () => {

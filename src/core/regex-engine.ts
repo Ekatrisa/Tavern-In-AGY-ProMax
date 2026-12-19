@@ -218,30 +218,31 @@ export function applyRegexScripts(
 
         const trimmedMatch = applyTrimStrings(fullMatch, trimStrings);
 
-        // Single-pass replacement on rawReplace so `$` sequences inside matched prose are never re-interpreted,
-        // `$$` unescapes to literal `$`, `$&` / `{{match}}` resolve safely, and `$<name>` named captures work.
-        let replaced = rawReplace.replace(
-          /\{\{match\}\}|\$\$|\$&|\$<([^>]+)>|\$(\d{1,2})/gi,
-          (tok, namedRef: string | undefined, numRef: string | undefined) => {
-            if (tok.toLowerCase() === '{{match}}') return trimmedMatch;
-            if (tok === '$$') return '$';
-            if (tok === '$&') return trimmedMatch;
+        // Mirror SillyTavern's regex replacement semantics: `{{match}}` and `$0` resolve to the
+        // trimmed whole match, `$1`/`$2`... to positional capture groups, and `$<name>` to named
+        // groups. Everything else (e.g. literal `$$` JS identifiers or `$&`) stays verbatim;
+        // SillyTavern replaces via a function callback and never applies JS replacement-template
+        // escaping, so collapsing `$$` to `$` corrupts cards whose HTML widgets contain `$$` helpers.
+        const matchTemplate = rawReplace.replace(/\{\{match\}\}/gi, () => '$0');
+        const replaceWithGroups = matchTemplate.replace(
+          /\$(\d+)|\$<([^>]+)>/g,
+          (tok, numRef: string | undefined, namedRef: string | undefined) => {
+            if (numRef !== undefined) {
+              const idx = Number(numRef);
+              if (!Number.isFinite(idx) || idx < 0 || idx > groups.length) return '';
+              return idx === 0 ? trimmedMatch : (groups[idx - 1] ?? '');
+            }
             if (namedRef !== undefined) {
               if (namedGroups && Object.prototype.hasOwnProperty.call(namedGroups, namedRef)) {
-                return applyTrimStrings(String(namedGroups[namedRef] ?? ''), trimStrings);
+                const val = namedGroups[namedRef];
+                return val ? applyTrimStrings(String(val), trimStrings) : '';
               }
-              return tok;
-            }
-            if (numRef !== undefined) {
-              const idx = Number(numRef) - 1;
-              if (idx >= 0 && idx < groups.length) {
-                return groups[idx] ?? '';
-              }
-              return tok;
+              return '';
             }
             return tok;
           },
         );
+        let replaced = replaceWithGroups;
 
         // Evaluate macros on rawReplace template markers BEFORE interpolating captured prose,
         // or safely evaluate without dollar-sign re-interpretation on `<user>`/`<char>`.

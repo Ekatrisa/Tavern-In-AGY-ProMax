@@ -140,6 +140,11 @@ export function MvuZodRuntimeHost({
     lastPushedJsonRef.current = '';
     prevTurnIndexRef.current = lastTurnIndex;
     prevScopeRef.current = scopeKey;
+    try {
+      window.dispatchEvent(new Event('tavern-helper-reset'));
+    } catch {
+      // ignore
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scriptsSignature, userName, onSchemaCountChange, onReadyChange]);
 

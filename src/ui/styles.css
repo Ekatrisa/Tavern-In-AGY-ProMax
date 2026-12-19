@@ -93,12 +93,19 @@ body {
 }
 
 .chat-stream > .story-paper,
-.chat-stream > .user-bubble {
+.chat-stream > .user-bubble,
+.chat-stream > .st-compat-chat-host {
   width: 100%;
   max-width: var(--reading-max-width);
   margin-left: auto;
   margin-right: auto;
 }
+
+/* SillyTavern-DOM compatibility host for helper-script mounted panels (MVU 状态栏 / 事件推进器 / NPC 控制台) */
+.st-compat-chat-host #chat { width: 100%; }
+.st-compat-chat-host .mes,
+.st-compat-chat-host .mes_block { width: 100%; }
+.st-compat-chat-host .mes_text { display: none; }
 
 .user-bubble {
   padding: 8px 12px;

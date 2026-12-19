@@ -10,6 +10,25 @@ import { buildSandboxExportBridgeScript } from './export-bridge';
 
 const licensedJQuery = '/*' + jqueryLicense + '*/\n' + jquerySource;
 
+export function ensureHostJQuery(targetWin?: Window): void {
+  const host = (targetWin ?? (typeof window !== 'undefined' ? window : undefined)) as
+    | (Window & { jQuery?: unknown; $?: unknown; __TAVERN_JQUERY_SOURCE__?: string })
+    | undefined;
+  if (!host) return;
+  host.__TAVERN_JQUERY_SOURCE__ = licensedJQuery;
+  if (typeof host.jQuery === 'function' && typeof host.$ === 'function') return;
+  try {
+    const doc = host.document;
+    if (!doc || typeof doc.createElement !== 'function' || !doc.head) return;
+    const library = doc.createElement('script');
+    library.textContent = licensedJQuery;
+    doc.head.appendChild(library);
+    library.remove();
+  } catch {
+    // Non-browser or mock test window without full DOM
+  }
+}
+
 function sandboxJQueryScript(opaque: boolean): string {
   // The Node-side DOM fixture uses the lightweight shim. In a browser every
   // library installation runs in the child document, before its card scripts.
@@ -355,6 +374,65 @@ window.addEventListener('DOMContentLoaded', function(){
 
 type InlineHelperScript = Pick<TavernHelperScript, 'name' | 'content' | 'id' | 'button'>;
 
+function formatDestructuredNamedBindings(braceBody: string): string {
+  const items = braceBody
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean);
+  return items
+    .map((item) => {
+      const asMatch = /^([\s\S]+?)\s+as\s+([$\p{ID_Continue}]+)$/u.exec(item);
+      if (asMatch) {
+        return `${asMatch[1].trim()}: ${asMatch[2]}`;
+      }
+      return item;
+    })
+    .join(', ');
+}
+
+export function rewriteHttpStaticImportStatement(rawStatement: string): string {
+  const tailMatch = /(['"])(https?:\/\/[^'"\r\n]*)\1(?:\s*(?:with|assert)\s*\{[^}]*\})?[ \t]*;?$/i.exec(rawStatement.trim());
+  if (!tailMatch) return '';
+  const urlLiteral = JSON.stringify(tailMatch[2]);
+  const load = `window.__tavernImportModule(${urlLiteral}).catch((function(){ return {}; }))`;
+  const head = rawStatement.trim().slice(0, tailMatch.index).replace(/^import\b\s*/, '').trim();
+  if (!head) {
+    // Side-effect import: start loading without blocking the synchronous remainder of the
+    // script, matching upstream's stripped-import behaviour when the remote module is offline.
+    return `${load};`;
+  }
+  const clause = head.replace(/\s*\bfrom\s*$/, '').trim();
+  if (!clause) {
+    return `${load};`;
+  }
+  const nsOnly = /^\*\s+as\s+([$\p{ID_Continue}]+)$/u.exec(clause);
+  if (nsOnly) {
+    return `const ${nsOnly[1]} = await ${load};`;
+  }
+  const namedOnly = /^\{([\s\S]*)\}$/.exec(clause);
+  if (namedOnly) {
+    const bindings = formatDestructuredNamedBindings(namedOnly[1]);
+    return bindings
+      ? `const { ${bindings} } = await ${load};`
+      : `await ${load};`;
+  }
+  const defAndNs = /^([$\p{ID_Continue}]+)\s*,\s*\*\s+as\s+([$\p{ID_Continue}]+)$/u.exec(clause);
+  if (defAndNs) {
+    return `const ${defAndNs[2]} = await ${load}, ${defAndNs[1]} = ${defAndNs[2]}?.default;`;
+  }
+  const defAndNamed = /^([$\p{ID_Continue}]+)\s*,\s*\{([\s\S]*)\}$/u.exec(clause);
+  if (defAndNamed) {
+    const bindings = formatDestructuredNamedBindings(defAndNamed[2]);
+    return bindings
+      ? `const { default: ${defAndNamed[1]}, ${bindings} } = await ${load};`
+      : `const ${defAndNamed[1]} = (await ${load})?.default;`;
+  }
+  if (/^[$\p{ID_Continue}]+$/u.test(clause)) {
+    return `const ${clause} = (await ${load})?.default;`;
+  }
+  return `await ${load};`;
+}
+
 type BuiltinHelperModule = 'zod' | 'lodash' | 'jquery' | 'yaml' | 'mvu_zod';
 
 function getBuiltinHelperModule(specifier: string): BuiltinHelperModule | undefined {
@@ -438,7 +516,15 @@ const INLINE_HELPER_MODULE_RESOLVER = `(module, member) => {
 }`;
 
 /** Only rewrite module declarations. Cards often embed example scripts in template strings. */
-export function sanitizeHelperScriptForInlineStage(content: string, resolver = '__tavernImport'): string {
+export function sanitizeHelperScriptForInlineStage(
+  content: string,
+  resolverOrOptions: string | { resolver?: string; runtimeImport?: boolean } = '__tavernImport',
+): string {
+  const resolver = typeof resolverOrOptions === 'string'
+    ? resolverOrOptions
+    : (resolverOrOptions.resolver ?? '__tavernImport');
+  const useBuiltin = typeof resolverOrOptions === 'string' || Boolean(resolverOrOptions.resolver);
+  const runtimeImport = typeof resolverOrOptions === 'object' && Boolean(resolverOrOptions.runtimeImport);
   const imports: string[] = [];
   let result = '';
   let cursor = 0;
@@ -470,7 +556,7 @@ export function sanitizeHelperScriptForInlineStage(content: string, resolver = '
       if (isImport) {
         const offset = index + statement[0].indexOf(statement[2]) + 1;
         const specifier = content.slice(offset, offset + statement[3].length);
-        const builtin = getBuiltinHelperModule(specifier);
+        const builtin = useBuiltin ? getBuiltinHelperModule(specifier) : undefined;
         const bindings = builtin && bindBuiltinHelperImport(statement[1] ?? '', builtin, resolver);
         if (bindings) {
           // Module bindings are available before the script body, including before a later import.
@@ -478,6 +564,8 @@ export function sanitizeHelperScriptForInlineStage(content: string, resolver = '
           replacement = '\n';
         } else if (!/^https?:\/\//i.test(specifier)) {
           continue;
+        } else if (runtimeImport) {
+          replacement = rewriteHttpStaticImportStatement(content.slice(index, end));
         }
       } else if (statement[1]) {
         replacement = '// [stripped export]\n';
@@ -517,7 +605,7 @@ function buildInlineHelperTags(scripts: InlineHelperScript[]): string {
     const name = safeJsonForInlineScript(script.name);
     let resolver = '__tavernImport';
     while (content.includes(resolver)) resolver += '_';
-    const body = sanitizeHelperScriptForInlineStage(content, resolver);
+    const body = sanitizeHelperScriptForInlineStage(content, { resolver, runtimeImport: true });
     tags.push(
       `<script>window.__TAVERN_CURRENT_SCRIPT__ = ${name}; window.__TAVERN_CURRENT_SCRIPT_ID__ = ${id};</script>`,
       `<script>
@@ -549,6 +637,83 @@ export function buildHelperScriptsStageHtml(scripts: InlineHelperScript[]): stri
   return `<div id="tavern-helper-stage" style="min-height:1px;position:relative;"></div>\n${buildInlineHelperTags(scripts)}`;
 }
 
+function rewriteDynamicImportSyntax(code: string): string {
+  if (!/\bimport\s*\(/.test(code)) return code;
+  let out = '';
+  let i = 0;
+  const n = code.length;
+  while (i < n) {
+    const ch = code[i];
+    const next = code[i + 1];
+    if (ch === '/' && next === '/') {
+      const end = code.indexOf('\n', i);
+      if (end === -1) { out += code.slice(i); break; }
+      out += code.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      const end = code.indexOf('*/', i + 2);
+      if (end === -1) { out += code.slice(i); break; }
+      out += code.slice(i, end + 2);
+      i = end + 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      let j = i + 1;
+      while (j < n) {
+        if (code[j] === '\\') j += 2;
+        else if (code[j] === ch) { j++; break; }
+        else j++;
+      }
+      out += code.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (ch === '`') {
+      let j = i + 1;
+      let depth = 0;
+      while (j < n) {
+        const c = code[j];
+        if (c === '\\') { j += 2; continue; }
+        if (c === '`' && depth === 0) { j++; break; }
+        if (c === '$' && code[j + 1] === '{') { depth++; j += 2; continue; }
+        if (c === '}' && depth > 0) { depth--; j++; continue; }
+        j++;
+      }
+      out += code.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (ch === 'i' && code.startsWith('import', i)) {
+      const prev = i > 0 ? code[i - 1] : '';
+      const after = code.slice(i + 6);
+      if (!/[$\w]/.test(prev) && prev !== '.' && /^\s*\(/.test(after)) {
+        out += 'window.__tavernDynamicImport';
+        i += 6;
+        continue;
+      }
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+function rewriteInlineDynamicImports(rawHtml: string): string {
+  if (!/\bimport\s*\(/.test(rawHtml)) return rawHtml;
+  return rawHtml.replace(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi, (full, attrs: string, body: string) => {
+    if (/\bsrc\s*=/i.test(attrs)) return full;
+    const typeMatch = /\btype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
+    const typeVal = (typeMatch ? (typeMatch[1] ?? typeMatch[2] ?? typeMatch[3] ?? '') : '').trim().toLowerCase();
+    if (typeVal && typeVal !== 'module' && !/javascript|ecmascript/.test(typeVal)) return full;
+    const rewritten = rewriteDynamicImportSyntax(body);
+    return rewritten === body ? full : `<script${attrs}>${rewritten}</script>`;
+  });
+}
+
+const VUE_GLOBAL_CDN_URL = 'https://testingcf.jsdelivr.net/npm/vue@3/dist/vue.global.prod.js';
+
 /**
  * Builds a self-contained HTML `srcDoc` with a rich, CSP-safe runtime shim supporting
  * `getCurrentMessageId()`, range-aware `getChatMessages(range)`, `getLastMessageId()`,
@@ -556,6 +721,7 @@ export function buildHelperScriptsStageHtml(scripts: InlineHelperScript[]): stri
  * `window.z` (Zod v4), `window.Mvu`, `registerMvuSchema`, and `waitGlobalInitialized`.
  */
 export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions): string {
+  rawHtml = rewriteInlineDynamicImports(rawHtml);
   const chatMessages = opts.liteProseMode
     ? []
     : (opts.storyTurns ?? []).map((t) => ({
@@ -704,6 +870,78 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   }
   const LISTENERS = new Map();
   const apiRequests = new Map();
+  // Third-party card UIs often fetch remote ESM then execute it via import(URL.createObjectURL(blob)).
+  // Host CSP allows inline scripts and https resourceDomains, but not blob: in script-src, so route
+  // blob: dynamic imports through an inline module script element instead.
+  const BLOB_MODULE_MAP = new Map();
+  let blobModuleSeq = 0;
+  if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+    const _origCreateObjectURL = URL.createObjectURL.bind(URL);
+    const _origRevokeObjectURL = typeof URL.revokeObjectURL === 'function' ? URL.revokeObjectURL.bind(URL) : null;
+    URL.createObjectURL = function(obj){
+      const u = _origCreateObjectURL(obj);
+      try { BLOB_MODULE_MAP.set(u, obj); } catch(e){}
+      return u;
+    };
+    if (_origRevokeObjectURL) {
+      URL.revokeObjectURL = function(u){
+        try { setTimeout(function(){ BLOB_MODULE_MAP.delete(u); }, 5000); } catch(e){}
+        return _origRevokeObjectURL(u);
+      };
+    }
+  }
+  window.__tavernDynamicImport = function(specifier){
+    const target = String(specifier || '').trim();
+    if (/^blob:/i.test(target) && BLOB_MODULE_MAP.has(target)) {
+      return (async function(){
+        const blob = BLOB_MODULE_MAP.get(target);
+        let code = '';
+        if (typeof blob === 'string') code = blob;
+        else if (blob && typeof blob.text === 'function') code = await blob.text();
+        else if (blob) { const resp = await fetch(target); code = await resp.text(); }
+        if (/\\bVue\\b/.test(code) && typeof window.Vue === 'undefined') {
+          if (!window.__tavernVueLoading) {
+            window.__tavernVueLoading = new Promise(function(res, rej){
+              try {
+                const vs = document.createElement('script');
+                vs.src = ${JSON.stringify(VUE_GLOBAL_CDN_URL)};
+                vs.async = true;
+                vs.onload = function(){ res(true); };
+                vs.onerror = function(){ rej(new Error('Vue runtime load failed')); };
+                (document.head || document.documentElement || document.body).appendChild(vs);
+              } catch(err){ rej(err); }
+            });
+          }
+          try { await window.__tavernVueLoading; } catch(e){}
+        }
+        return await new Promise(function(resolve, reject){
+          const id = ++blobModuleSeq;
+          const finishKey = '__tavernBlobModuleDone_' + id;
+          let settled = false;
+          function cleanup(){
+            try { delete window[finishKey]; } catch(e){}
+            window.removeEventListener('error', onWinError, true);
+            window.removeEventListener('unhandledrejection', onRejection);
+          }
+          function done(){ if (settled) return; settled = true; cleanup(); resolve({}); }
+          function fail(err){ if (settled) return; settled = true; cleanup(); reject(err instanceof Error ? err : new Error(String(err || 'blob module failed'))); }
+          window[finishKey] = done;
+          function onWinError(ev){ fail((ev && ev.error) || (ev && ev.message) || new Error('blob module runtime error')); }
+          function onRejection(ev){ fail((ev && ev.reason) || new Error('blob module unhandled rejection')); }
+          window.addEventListener('error', onWinError, true);
+          window.addEventListener('unhandledrejection', onRejection);
+          try {
+            const s = document.createElement('script');
+            s.type = 'module';
+            s.textContent = code + '\\n;try{if(window[' + JSON.stringify(finishKey) + '])window[' + JSON.stringify(finishKey) + ']();}catch(e){}';
+            s.addEventListener('error', function(){ fail(new Error('blob module load error')); });
+            (document.head || document.documentElement || document.body).appendChild(s);
+          } catch(e){ fail(e); }
+        });
+      })();
+    }
+    return import(target);
+  };
   if (typeof window.fetch === 'function') {
     const requestPrefix = Math.random().toString(36).slice(2);
     let sequence = 0;
@@ -824,15 +1062,38 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   }
 
   // Expose authentic full Lodash, Zod v4 & js-yaml from parent MCP App bundle (zero external CDN dependency)
+  function ensureCompatZod(rawZ){
+    if (!rawZ || (typeof rawZ !== 'object' && typeof rawZ !== 'function')) return rawZ;
+    if (rawZ.z && rawZ.z.ZodObject) return rawZ;
+    const wrappedZ = new Proxy(rawZ, {
+      get: function(target, prop, receiver){
+        if (prop === 'z' || prop === 'default') return wrappedZ;
+        if (prop in target) return Reflect.get(target, prop, receiver);
+        if (prop === 'ZodEffects' || prop === 'ZodTransformer') return target.ZodTransform;
+        if (prop === 'ZodPipeline') return target.ZodPipe;
+        if (prop === 'ZodSchema') return target.ZodType;
+        if (prop === 'ZodNativeEnum') return target.ZodEnum;
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    return wrappedZ;
+  }
   try {
-    if (!window._ && window.parent && window.parent.__TAVERN_LODASH__) {
-      window._ = window.parent.__TAVERN_LODASH__;
+    if (!window._ && window.parent && (window.parent.__TAVERN_LODASH__ || window.parent._)) {
+      window._ = window.parent.__TAVERN_LODASH__ || window.parent._;
     }
-    if (!window.z && window.parent && window.parent.__TAVERN_ZOD4__) {
-      window.z = window.parent.__TAVERN_ZOD4__;
+    if (!window.z && window.parent && (window.parent.__TAVERN_ZOD4__ || window.parent.z)) {
+      window.z = ensureCompatZod(window.parent.__TAVERN_ZOD4__ || window.parent.z);
+    } else if (window.z) {
+      window.z = ensureCompatZod(window.z);
     }
-    if (!window.YAML && window.parent && window.parent.__TAVERN_YAML__) {
-      window.YAML = window.parent.__TAVERN_YAML__;
+    if (!window.YAML && window.parent && (window.parent.__TAVERN_YAML__ || window.parent.YAML)) {
+      window.YAML = window.parent.__TAVERN_YAML__ || window.parent.YAML;
+    }
+    if (window.parent && window.parent !== window && window.parent.document) {
+      if ((!window.parent.z || !window.parent.z.z) && window.z) window.parent.z = window.z;
+      if (!window.parent._ && window._) window.parent._ = window._;
+      if (!window.parent.YAML && window.YAML) window.parent.YAML = window.YAML;
     }
   } catch(e){}
 
@@ -1166,6 +1427,45 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     } catch(e){}
     eventEmit('VARIABLES_UPDATED', STAT);
   }
+  const ROW_EXTRAS = (function(){
+    try {
+      if (window.parent && window.parent !== window && window.parent.document) {
+        if (!(window.parent.__TAVERN_ROW_EXTRAS__ instanceof Map)) {
+          window.parent.__TAVERN_ROW_EXTRAS__ = new Map();
+        }
+        return window.parent.__TAVERN_ROW_EXTRAS__;
+      }
+    } catch(e){}
+    if (!(window.__TAVERN_ROW_EXTRAS__ instanceof Map)) {
+      window.__TAVERN_ROW_EXTRAS__ = new Map();
+    }
+    return window.__TAVERN_ROW_EXTRAS__;
+  })();
+  const MVU_WRAPPER_KEYS = new Set(['stat_data', 'display_data', 'delta_data', 'initialized_lorebooks', 'schema']);
+  function rowExtrasKey(row, rows, fromHost, swipe){
+    const list = rows || (fromHost ? helperHostChat() : CHAT) || [];
+    const idx = fromHost ? list.indexOf(row) : (typeof row?.message_id === 'number' ? row.message_id : list.indexOf(row));
+    return (fromHost ? 'h:' : 'l:') + String(chatId || 'default') + ':' + String(idx) + ':' + String(swipe ?? (row?.swipe_id ?? 0));
+  }
+  function saveRowExtraRootKeys(option, rawObj, replaceAllExtras){
+    if (!option || option.type !== 'message' || !rawObj || typeof rawObj !== 'object') return;
+    try {
+      const { row, rows, fromHost } = resolveMessage(option.message_id);
+      if (!row) return;
+      const swipe = option.swipe_id !== undefined && option.swipe_id !== 'current' ? Number(option.swipe_id) : (row.swipe_id ?? 0);
+      const key = rowExtrasKey(row, rows, fromHost, swipe);
+      const nextExtra = replaceAllExtras ? {} : Object.assign({}, ROW_EXTRAS.get(key) || {});
+      let hasAny = Object.keys(nextExtra).length > 0;
+      Object.keys(rawObj).forEach(function(k){
+        if (reservedKey(k) || MVU_WRAPPER_KEYS.has(k)) return;
+        nextExtra[k] = cloneDeep(rawObj[k]);
+        hasAny = true;
+      });
+      if (hasAny) ROW_EXTRAS.set(key, nextExtra);
+      else if (replaceAllExtras) ROW_EXTRAS.delete(key);
+    } catch(e){}
+  }
+
   function resolveMessage(id){
     const host = helperHostChat();
     const rows = host || CHAT;
@@ -1194,8 +1494,13 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   function readScopeTarget(option){
     if (!isScopeOption(option) || option.type === 'message') {
       if (isScopeOption(option) && option.type === 'message' && option.message_id !== undefined && option.message_id !== 'latest' && option.message_id !== -1 && option.message_id !== '-1') {
-        const { row, fromHost } = resolveMessage(option.message_id);
-        const vars = row ? (messageVariables(row, fromHost)[row.swipe_id ?? 0] ?? {}) : {};
+        const { row, rows, fromHost } = resolveMessage(option.message_id);
+        const swipe = row ? (row.swipe_id ?? 0) : 0;
+        const vars = row ? (messageVariables(row, fromHost, rows)[swipe] ?? {}) : {};
+        const latestNonSystem = rows.findLast(r => !r.is_system);
+        if (row && row.is_user && row === latestNonSystem) {
+          return { kind: 'user_message', row, rows, fromHost, swipe, data: cloneDeep(vars) };
+        }
         const sd = (vars && typeof vars === 'object' && vars.stat_data && typeof vars.stat_data === 'object') ? vars.stat_data : vars;
         return { kind: 'message', data: sd || {}, hasExplicitMessage: true, rawMessageVars: vars };
       }
@@ -1212,14 +1517,23 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   }
   function writeScopeTarget(target, nextObj, option){
     const cleaned = cloneDeep(nextObj && typeof nextObj === 'object' ? nextObj : {});
+    if (target.kind === 'user_message') {
+      const key = rowExtrasKey(target.row, target.rows, target.fromHost, target.swipe);
+      if (Object.keys(cleaned).length > 0) ROW_EXTRAS.set(key, cleaned);
+      else ROW_EXTRAS.delete(key);
+      return cloneDeep(cleaned);
+    }
     if (target.kind === 'message') {
       requireWritableMessage(option);
+      if (cleaned.stat_data && typeof cleaned.stat_data === 'object') {
+        saveRowExtraRootKeys(option, cleaned, true);
+      }
       const unwrapped = (cleaned.stat_data && typeof cleaned.stat_data === 'object') ? cleaned.stat_data : cleaned;
       if (Object.prototype.hasOwnProperty.call(unwrapped, 'stat_data')) {
         delete unwrapped.stat_data;
       }
       pushStatUpdate(unwrapped, undefined, option);
-      return getVariables();
+      return getVariables(option);
     }
     if (target.kind === 'script') {
       const resolvedKey = setScriptScopeBucket(target.scriptId, cleaned);
@@ -1232,9 +1546,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   }
   function getVariables(option){
     if (option?.type === 'message') {
-      const { row, fromHost } = resolveMessage(option.message_id);
+      const { row, rows, fromHost } = resolveMessage(option.message_id);
       if (!row) return {};
-      const vars = messageVariables(row, fromHost)[row.swipe_id ?? 0];
+      const vars = messageVariables(row, fromHost, rows)[row.swipe_id ?? 0];
       return vars ? cloneDeep(vars) : {};
     }
     const target = readScopeTarget(option);
@@ -1398,19 +1712,25 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     const hostMessages = parentContext()?.chat;
     return Array.isArray(hostMessages) ? hostMessages : null;
   }
-  function messageVariables(row, fromHost){
+  function messageVariables(row, fromHost, rowsOpt){
+    const swipe = row?.swipe_id ?? 0;
+    const extra = row ? ROW_EXTRAS.get(rowExtrasKey(row, rowsOpt, fromHost, swipe)) : undefined;
+    const withExtra = function(varsMap){
+      if (!extra) return varsMap;
+      return Object.assign({}, varsMap, { [swipe]: Object.assign({}, cloneDeep(extra), varsMap[swipe] || {}) });
+    };
     if (fromHost) {
-      const variables = row.variables ?? row.swipes_data ?? (row.data ? { [row.swipe_id ?? 0]: row.data } : {});
-      if (pendingHostWrite?.row === row && pendingHostWrite.swipe === (row.swipe_id ?? 0)) {
-        return { ...variables, [pendingHostWrite.swipe]: { ...variables[pendingHostWrite.swipe], stat_data: pendingHostWrite.stat } };
+      const variables = row.variables ?? row.swipes_data ?? (row.data ? { [swipe]: row.data } : {});
+      if (pendingHostWrite?.row === row && pendingHostWrite.swipe === swipe) {
+        return withExtra({ ...variables, [pendingHostWrite.swipe]: { ...variables[pendingHostWrite.swipe], stat_data: pendingHostWrite.stat } });
       }
-      return variables;
+      return withExtra(variables);
     }
     if (!row.data && !row.__pendingUser) {
       const saved = parentContext()?.chat?.find(r => r.tavernTurnIndex === row.message_id);
-      if (saved?.variables) return saved.variables;
+      if (saved?.variables) return withExtra(saved.variables);
     }
-    return row.data ? { [row.swipe_id ?? 0]: row.data } : {};
+    return withExtra(row.data ? { [swipe]: row.data } : {});
   }
   function contextChat(){
     const host = helperHostChat();
@@ -1439,7 +1759,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     return selected.map(row => {
       const swipe = row.swipe_id ?? 0;
       const swipes = row.swipes ?? [row.message];
-      const variables = messageVariables(hostMessages?.[row.message_id] ?? row, Boolean(hostMessages));
+      const variables = messageVariables(hostMessages?.[row.message_id] ?? row, Boolean(hostMessages), hostMessages ?? CHAT);
       const swipesData = swipes.map((_, i) => variables[i] ?? {});
       return cloneDeep({ extra: {}, ...row, data: swipesData[swipe] ?? {}, swipe_id: swipe, swipes, swipes_data: swipesData });
     });
@@ -2515,11 +2835,28 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   const eventTypes = ${safeJsonForInlineScript(ST_EVENT_TYPES)};
   const eventSource = { on: eventOn, once: eventOnce, makeFirst: eventMakeFirst, makeLast: eventMakeLast, off: eventRemoveListener, removeListener: eventRemoveListener, emit: eventEmit, emitAndWait: eventEmitAndWait };
   const getRequestHeaders = () => ({ 'Content-Type': 'application/json' });
+  const extensionSettings = (function(){
+    try {
+      if (window.parent && window.parent !== window && window.parent.document) {
+        if (!window.parent.__TAVERN_EXTENSION_SETTINGS__ || typeof window.parent.__TAVERN_EXTENSION_SETTINGS__ !== 'object') {
+          window.parent.__TAVERN_EXTENSION_SETTINGS__ = { regexBinding: {}, variables: { global: {} } };
+        }
+        return window.parent.__TAVERN_EXTENSION_SETTINGS__;
+      }
+    } catch(e){}
+    if (!window.__TAVERN_EXTENSION_SETTINGS__ || typeof window.__TAVERN_EXTENSION_SETTINGS__ !== 'object') {
+      window.__TAVERN_EXTENSION_SETTINGS__ = { regexBinding: {}, variables: { global: {} } };
+    }
+    return window.__TAVERN_EXTENSION_SETTINGS__;
+  })();
+  const saveSettingsDebounced = function(){};
   const SillyTavern = {
     name1: USER,
     name2: CHAR,
     characterId: 0,
     groupId: null,
+    extensionSettings: extensionSettings,
+    saveSettingsDebounced: saveSettingsDebounced,
     get chatId(){ return chatId; },
     onlineStatus: 'connected',
     isSendPress: false,
@@ -2538,6 +2875,8 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         name2: CHAR,
         characterId: 0,
         groupId: null,
+        extensionSettings: (host && host.extensionSettings) ? host.extensionSettings : extensionSettings,
+        saveSettingsDebounced: (host && host.saveSettingsDebounced) ? host.saveSettingsDebounced : saveSettingsDebounced,
         chatId,
         onlineStatus: 'connected',
         isSendPress: false,
@@ -2671,17 +3010,127 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   // registerMvuSchema used to push a { stat_data: ... }-shaped schema into REGISTERED_SCHEMAS,
   // where a successful safeParse would replace STAT with a zod-stripped clone. Keep it an
   // explicit no-op instead (registerMvuSchema remains the only runtime schema entry point).
+  const UNWRAPPED_VAR_SCHEMAS = new WeakSet();
   function registerVariableSchemaUiOnly(schema, option){
     try {
+      const isMessageScope = !option || (typeof option === 'object' && (!option.type || option.type === 'message'));
+      const innerStat = isMessageScope && schema && typeof schema === 'object' && schema.shape && schema.shape.stat_data;
+      if (innerStat && typeof innerStat.safeParse === 'function') {
+        if (!UNWRAPPED_VAR_SCHEMAS.has(innerStat) && REGISTERED_SCHEMAS.indexOf(innerStat) === -1) {
+          UNWRAPPED_VAR_SCHEMAS.add(innerStat);
+          registerMvuSchema(innerStat);
+        }
+        return true;
+      }
       console.debug('[TavernInAGY] registerVariableSchema is UI-only in SillyTavern; ignored at runtime.',
         option && typeof option === 'object' && option.type ? '(type=' + option.type + ')' : '');
     } catch(e){}
     return true;
   }
 
+  function sanitizeInitVarJsonc(raw){
+    let out = '', inStr = false, esc = false;
+    for (let i = 0; i < raw.length; i++){
+      const ch = raw[i], nx = raw[i + 1];
+      if (inStr) {
+        out += ch;
+        if (esc) esc = false;
+        else if (ch === '\\\\') esc = true;
+        else if (ch === '"') inStr = false;
+        continue;
+      }
+      if (ch === '"') { inStr = true; out += ch; continue; }
+      if (ch === '/' && nx === '/') { i += 2; while (i < raw.length && raw[i] !== '\\n') i++; i--; continue; }
+      if (ch === '/' && nx === '*') { i += 2; while (i < raw.length && !(raw[i] === '*' && raw[i + 1] === '/')) i++; i++; continue; }
+      out += ch;
+    }
+    return out.replace(/,\\s*([}\\]])/g, '$1');
+  }
+  function parseInitVarPayload(rawText){
+    let text = String(rawText || '').trim()
+      .replace(/^\\x60\\x60\\x60(?:jsonc?|yaml)?\\s*/i, '')
+      .replace(/\\s*\\x60\\x60\\x60$/i, '')
+      .replace(/<user>/gi, USER).replace(/\\{\\{user\\}\\}/gi, USER)
+      .replace(/<char>/gi, CHAR).replace(/\\{\\{char\\}\\}/gi, CHAR);
+    if (!text) return null;
+    for (const candidate of [text, sanitizeInitVarJsonc(text)]) {
+      try {
+        const parsed = JSON.parse(candidate);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+      } catch(e){}
+    }
+    if (window.YAML && typeof window.YAML.parse === 'function') {
+      try {
+        const parsed = window.YAML.parse(text);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+      } catch(e){}
+    }
+    return null;
+  }
+  function fillMissingDefaults(target, defaults){
+    if (!defaults || typeof defaults !== 'object' || Array.isArray(defaults)) return target;
+    Object.keys(defaults).forEach(function(k){
+      if (reservedKey(k) || k.startsWith('$')) return;
+      const dv = defaults[k];
+      const tv = target[k];
+      if (tv === undefined) {
+        target[k] = cloneDeep(dv);
+      } else if (dv && typeof dv === 'object' && !Array.isArray(dv) && tv && typeof tv === 'object' && !Array.isArray(tv)) {
+        fillMissingDefaults(tv, dv);
+      }
+    });
+    return target;
+  }
+  async function reloadInitVar(targetMvuData){
+    const holder = (targetMvuData && typeof targetMvuData === 'object') ? targetMvuData : makeMvuSnapshot(STAT);
+    if (!holder.stat_data || typeof holder.stat_data !== 'object' || Array.isArray(holder.stat_data)) {
+      holder.stat_data = {};
+    }
+    if (!holder.initialized_lorebooks || typeof holder.initialized_lorebooks !== 'object' || Array.isArray(holder.initialized_lorebooks)) {
+      holder.initialized_lorebooks = {};
+    }
+    const bookNames = getWorldbookNames();
+    const mergedDefaults = {};
+    let matchedAny = false;
+    for (let b = 0; b < bookNames.length; b++){
+      const bookName = bookNames[b];
+      if (!bookName) continue;
+      let entries = [];
+      try { entries = await getWorldbook(bookName); } catch(e){ entries = []; }
+      if (!Array.isArray(entries)) continue;
+      const initEntries = entries.filter(function(entry){
+        if (!entry || typeof entry !== 'object') return false;
+        const comment = String(entry.comment || entry.name || '').trim().toLowerCase();
+        if (comment === 'initvar' || comment.indexOf('[initvar]') !== -1) return true;
+        const keys = Array.isArray(entry.keys) ? entry.keys : (entry.strategy && Array.isArray(entry.strategy.keys) ? entry.strategy.keys : []);
+        return keys.some(function(k){
+          const lk = String(k || '').trim().toLowerCase();
+          return lk === 'initvar' || lk.indexOf('[initvar]') !== -1;
+        });
+      }).sort(function(a, c){ return (Number(a.order) || 0) - (Number(c.order) || 0); });
+      if (initEntries.length > 0) {
+        holder.initialized_lorebooks[bookName] = [];
+      }
+      for (let i = 0; i < initEntries.length; i++){
+        const parsed = parseInitVarPayload(initEntries[i].content);
+        if (parsed) {
+          const unwrapped = (parsed.stat_data && typeof parsed.stat_data === 'object' && !Array.isArray(parsed.stat_data)) ? parsed.stat_data : parsed;
+          mergeDeep(mergedDefaults, unwrapped);
+          matchedAny = true;
+        }
+      }
+    }
+    if (matchedAny) {
+      fillMissingDefaults(holder.stat_data, mergedDefaults);
+    }
+    return matchedAny;
+  }
+
   const Mvu = {
     events: MVU_EVENTS,
+    z: window.z,
     registerMvuSchema: registerMvuSchema,
+    reloadInitVar: reloadInitVar,
     getMvuData: function(option){
       if (option && typeof option === 'object' && (option.type === 'message' || typeof option.message_id === 'number' || typeof option.message_id === 'string')) {
         const vars = getVariables(Object.assign({}, option, { type: 'message' }));
@@ -2691,6 +3140,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     },
     replaceMvuData: function(next, option){
       requireWritableMessage(option);
+      if (next && typeof next === 'object' && next.stat_data && typeof next.stat_data === 'object') {
+        saveRowExtraRootKeys(option, next, true);
+      }
       const prevSnap = makeMvuSnapshot(STAT);
       const unwrapped = (next && typeof next === 'object' && next.stat_data && typeof next.stat_data === 'object') ? next.stat_data : next;
       const derived = runRegisteredSchemas(unwrapped || {}, false);
@@ -3207,6 +3659,126 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   window.jQuery = jQueryShim;
   window.$ = jQueryShim;
 
+  const EXTERNAL_MODULE_CACHE = new Map();
+  async function importExternalModule(url){
+    const target = String(url || '').trim();
+    if (!target) return {};
+    if (EXTERNAL_MODULE_CACHE.has(target)) return EXTERNAL_MODULE_CACHE.get(target);
+    const task = (async function(){
+      if (/(?:^|\\/)mvu_zod(?:\\.min)?\\.m?js(?:[?#]|$)/i.test(target)) {
+        return { registerMvuSchema: registerMvuSchema, default: { registerMvuSchema: registerMvuSchema } };
+      }
+      if (/MagVarUpdate[^?#]*\\/(?:artifact\\/)?(?:bundle|index)(?:\\.min)?\\.m?js(?:[?#]|$)/i.test(target)) {
+        return { Mvu: Mvu, default: Mvu };
+      }
+      try {
+        const mod = await import(target);
+        return mod || {};
+      } catch (esmErr) {
+        if (typeof document !== 'undefined' && /^https?:\\/\\//i.test(target)) {
+          await new Promise(function(resolve, reject){
+            const s = document.createElement('script');
+            s.src = target;
+            s.async = true;
+            s.onload = function(){ resolve(true); };
+            s.onerror = function(){ reject(esmErr); };
+            (document.head || document.documentElement || document.body).appendChild(s);
+          });
+          return { default: window };
+        }
+        throw esmErr;
+      }
+    })();
+    task.catch(function(){ EXTERNAL_MODULE_CACHE.delete(target); });
+    EXTERNAL_MODULE_CACHE.set(target, task);
+    return task;
+  }
+  window.__tavernImportModule = importExternalModule;
+
+  if (${Boolean(opts.helperRuntime)}) {
+    initializeGlobal('Mvu', Mvu);
+    if (sharedGlobalHost !== window) {
+      const hostBridgeExports = {
+        TavernHelper,
+        registerMvuSchema,
+        registerVariableSchema: registerVariableSchemaUiOnly,
+        initializeGlobal,
+        waitGlobalInitialized,
+        errorCatched,
+        tavern_events,
+        iframe_events,
+        regex_placement,
+        toastr: window.toastr,
+        triggerSlash,
+        getVariables,
+        getAllVariables,
+        getVariable,
+        replaceVariables,
+        insertVariables,
+        insertOrAssignVariables,
+        deleteVariable,
+        updateVariablesWith,
+        getChatMessages,
+        setChatMessages,
+        createChatMessages,
+        deleteChatMessages,
+        rotateChatMessages,
+        getCurrentMessageId,
+        getLastMessageId,
+        substitudeMacros,
+        substituteMacros,
+        eventOn,
+        eventOnButton,
+        eventOnce,
+        eventEmit,
+        eventEmitAndWait,
+        eventMakeLast,
+        eventMakeFirst,
+        eventRemoveListener,
+        eventClearEvent,
+        eventClearListener,
+        eventClearAll,
+        injectPrompts,
+        uninjectPrompts,
+        generate,
+        generateRaw,
+        formatAsTavernRegexedString,
+        getWorldbookNames,
+        getCharWorldbookNames,
+        getCharLorebooks,
+        getLorebookSettings,
+        getTavernHelperVersion,
+        getTavernVersion,
+        getWorldbook,
+        replaceWorldbook,
+        updateWorldbookWith,
+        createWorldbookEntries,
+        deleteWorldbookEntries,
+        getCurrentCharacterName,
+        getCharData,
+      };
+      const hostOwnedKeys = [];
+      try {
+        if (!sharedGlobalHost.jQuery) { sharedGlobalHost.jQuery = jQueryShim; hostOwnedKeys.push('jQuery'); }
+        if (!sharedGlobalHost.$) { sharedGlobalHost.$ = sharedGlobalHost.jQuery || jQueryShim; hostOwnedKeys.push('$'); }
+        Object.keys(hostBridgeExports).forEach(function(k){
+          sharedGlobalHost[k] = hostBridgeExports[k];
+          hostOwnedKeys.push(k);
+        });
+      } catch(e){}
+      window.addEventListener('pagehide', function(){
+        for (let i = 0; i < hostOwnedKeys.length; i++){
+          const k = hostOwnedKeys[i];
+          try {
+            if (k in hostBridgeExports && sharedGlobalHost[k] === hostBridgeExports[k]) {
+              delete sharedGlobalHost[k];
+            }
+          } catch(e){}
+        }
+      }, { once: true });
+    }
+  }
+
   try {
     const parentEvents = window.parent.SillyTavern?.getContext().eventSource;
     if (parentEvents && window.parent !== window) {
@@ -3612,6 +4184,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
 html,body{margin:0;padding:4px;height:auto!important;min-height:0!important;background:transparent;color:#e5d9c3;font-family:"Noto Serif SC","Source Han Serif SC",system-ui,sans-serif;box-sizing:border-box;}
 *,*::before,*::after{box-sizing:inherit;}
 </style>`;
+  const vueGlobalTag = /\bVue\b/.test(rawHtml)
+    ? `<script src="${VUE_GLOBAL_CDN_URL}"></script>`
+    : '';
 
   // Only inspect the document prolog. Card scripts and templates can contain literal HTML tags.
   const prolog = /\s+|<!--[\s\S]*?-->|<!doctype\b[^>]*>|<(html|head)(?=[\s>])(?:[^>"']|"[^"]*"|'[^']*')*>/iy;
@@ -3619,11 +4194,11 @@ html,body{margin:0;padding:4px;height:auto!important;min-height:0!important;back
   for (let token = prolog.exec(rawHtml); token; token = prolog.exec(rawHtml)) {
     const tag = token[1]?.toLowerCase();
     if (tag === 'head') {
-      return rawHtml.slice(0, prolog.lastIndex) + baseStyle + bridgeScript + rawHtml.slice(prolog.lastIndex);
+      return rawHtml.slice(0, prolog.lastIndex) + baseStyle + vueGlobalTag + bridgeScript + rawHtml.slice(prolog.lastIndex);
     }
     if (tag === 'html') htmlEnd = prolog.lastIndex;
   }
-  const head = `<head><meta charset="utf-8" />${baseStyle}${bridgeScript}</head>`;
+  const head = `<head><meta charset="utf-8" />${baseStyle}${vueGlobalTag}${bridgeScript}</head>`;
   if (htmlEnd) return rawHtml.slice(0, htmlEnd) + head + rawHtml.slice(htmlEnd);
   return `<!doctype html><html>${head}<body>${rawHtml}</body></html>`;
 }

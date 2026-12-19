@@ -133,7 +133,8 @@ function loadAppHtml(): string {
 }
 
 export function collectDynamicResourceDomains(
-  store: Pick<TavernStorage, 'listCards' | 'listPresets'> & Partial<Pick<TavernStorage, 'getGlobalRegexScripts' | 'getGlobalHelperScripts'>> = storage,
+  store: Pick<TavernStorage, 'listCards' | 'listPresets'> &
+    Partial<Pick<TavernStorage, 'listLorebooks' | 'getGlobalRegexScripts' | 'getGlobalHelperScripts'>> = storage,
 ): string[] {
   // Mainstream, trusted image hosts & public frontend/font CDNs commonly used by ST cards
   const origins = new Set<string>([
@@ -172,6 +173,7 @@ export function collectDynamicResourceDomains(
     'https://img.picgo.net',
     'https://image.dooo.ng',
     'https://img2.imgtp.com',
+    'https://tupian.li',
     'https://p.sda1.dev',
     'https://i.miji.bid',
     'https://tc.z.wiki',
@@ -205,25 +207,44 @@ export function collectDynamicResourceDomains(
     'https://gcore.jsdelivr.net',
     'https://unpkg.com',
     'https://esm.sh',
+    'https://esm.run',
+    'https://cdn.skypack.dev',
+    'https://ga.jspm.io',
+    'https://cdn.tailwindcss.com',
     'https://cdn.bootcdn.net',
     'https://cdn.staticfile.org',
+    'https://cdn.staticfile.net',
+    'https://s4.zstatic.net',
     'https://lib.baomitu.com',
+    'https://at.alicdn.com',
+    'https://fontsapi.zeoseven.com',
     'https://fonts.googleapis.com',
     'https://fonts.gstatic.com',
     'https://fonts.loli.net',
     'https://gstatic.loli.net',
+    // TAVERN_3P_SAFE_PATCH: concrete third-party community card / widget asset hosts
+    'https://*.r2.dev',
+    'https://*.r2.cloudflarestorage.com',
+    'https://*.imgckr.com',
+    'https://*.xieka.icu',
+    'https://*.jurieo.com',
   ]);
   const cards = store.listCards();
   const presets = store.listPresets();
+  for (const book of store.listLorebooks?.() ?? []) {
+    addCardMediaOrigins(book, undefined, origins);
+  }
   regexResourceOrigins(store.getGlobalRegexScripts?.() ?? [], origins);
   for (const helper of store.getGlobalHelperScripts?.() ?? []) {
     for (const o of getCachedHelperOrigins(helper)) origins.add(o);
   }
   // Older assets were saved before lorebooks, extension strings and presets were indexed.
-  for (const card of cards) addCardMediaOrigins(card.embeddedLorebook, card.customExtensions, origins);
+  for (const card of cards) {
+    addCardMediaOrigins(card.embeddedLorebook, card.customExtensions, origins);
+    for (const helper of card.tavernHelperScripts ?? []) extractOriginsFromText(helper.content, origins);
+  }
   for (const preset of presets) {
-    if (preset.resourceOrigins) continue;
-    regexResourceOrigins(preset.regexScripts ?? [], origins);
+    if (!preset.resourceOrigins) regexResourceOrigins(preset.regexScripts ?? [], origins);
     for (const helper of preset.tavernHelperScripts ?? []) extractOriginsFromText(helper.content, origins);
   }
   for (const asset of [...cards, ...presets]) {
@@ -638,6 +659,12 @@ export const server = new McpServer({
 export const TRUSTED_CONNECT_DOMAINS: readonly string[] = [
   'https://raw.githubusercontent.com',
   'https://objects.githubusercontent.com',
+  'https://*.github.io',
+  'https://*.gitlab.io',
+  'https://*.pages.dev',
+  'https://*.workers.dev',
+  'https://*.vercel.app',
+  'https://*.netlify.app',
   'https://cdnjs.cloudflare.com',
   'https://cdn.jsdelivr.net',
   'https://testingcf.jsdelivr.net',
@@ -645,9 +672,17 @@ export const TRUSTED_CONNECT_DOMAINS: readonly string[] = [
   'https://gcore.jsdelivr.net',
   'https://unpkg.com',
   'https://esm.sh',
+  'https://esm.run',
+  'https://cdn.skypack.dev',
+  'https://ga.jspm.io',
+  'https://cdn.tailwindcss.com',
   'https://cdn.bootcdn.net',
   'https://cdn.staticfile.org',
+  'https://cdn.staticfile.net',
+  'https://s4.zstatic.net',
   'https://lib.baomitu.com',
+  'https://at.alicdn.com',
+  'https://fontsapi.zeoseven.com',
   'https://fonts.googleapis.com',
   'https://fonts.gstatic.com',
   'https://fonts.loli.net',
@@ -657,6 +692,9 @@ export const TRUSTED_CONNECT_DOMAINS: readonly string[] = [
 // UI Resource (SEP-1865 MCP App) with dynamic image-host CSP resourceDomains
 // and strictly bounded static CDN connectDomains.
 export function buildAppResourceMetadata(resourceDomains = collectDynamicResourceDomains()) {
+  // Dynamic card/preset/lorebook origins go into `resourceDomains` only (scripts, styles,
+  // images, fonts, media). `connectDomains` (fetch/XHR/WebSocket) stays restricted to the
+  // static public-CDN allowlist so untrusted cards cannot exfiltrate story/state data.
   return {
     description: 'TavernInAGY interactive Roleplay console',
     mimeType: 'text/html;profile=mcp-app',

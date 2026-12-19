@@ -5,9 +5,16 @@ import { normalizeScriptButtons } from './helper-scripts.js';
 import { parseRegexPlacement } from './tavern-helper-compat.js';
 
 export function extractOriginsFromText(text: string, out: Set<string>): void {
-  const matches = text.match(/https?:\/\/[a-zA-Z0-9.-]+(?::\d+)?/g);
-  if (!matches) return;
-  for (const m of matches) {
+  const candidates: string[] = [];
+  const directMatches = text.match(/https?:\/\/[a-zA-Z0-9.-]+(?::\d+)?/g);
+  if (directMatches) candidates.push(...directMatches);
+  const protoRelRe = /(?:(?:src|href)\s*=\s*['"]|url\(\s*['"]?)\/\/([a-zA-Z0-9.-]+(?::\d+)?)/gi;
+  let relMatch: RegExpExecArray | null;
+  while ((relMatch = protoRelRe.exec(text)) !== null) {
+    if (relMatch[1]) candidates.push(`https://${relMatch[1]}`);
+  }
+  if (candidates.length === 0) return;
+  for (const m of candidates) {
     if (m.includes('w3.org') || m.includes('..')) continue;
     try {
       const u = new URL(m);

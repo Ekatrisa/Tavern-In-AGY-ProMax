@@ -57,6 +57,7 @@ import { StoryFloor } from './StoryFloor';
 import { preferredPanelHeight } from './panel-height';
 import { buildChatRows, type ChatRowTarget } from './chat-rows';
 import {
+  ensureHostJQuery,
   isProseBeautifierScript,
   type SandboxMessageMutator,
   type SandboxMessageOp,
@@ -67,15 +68,165 @@ import {
 } from './sandbox-shim';
 import { unpackCharacterCardPng } from './png-unpack';
 
+function buildCompatZodNamespace(baseZod: typeof zod4): Record<string, unknown> {
+  const rec = baseZod as unknown as Record<string, unknown>;
+  const proxy: Record<string, unknown> = new Proxy(rec, {
+    get(target, prop, receiver) {
+      // SillyTavern exposes the root zod module on `window.z`, where `window.z.z` also points
+      // to the `z` namespace (`mvu_zod.js` checks `t instanceof z.z.ZodObject` and `z.z.looseObject`).
+      if (prop === 'z' || prop === 'default') return proxy;
+      if (prop in target) return Reflect.get(target, prop, receiver);
+      if (prop === 'ZodEffects' || prop === 'ZodTransformer') return target.ZodTransform;
+      if (prop === 'ZodPipeline') return target.ZodPipe;
+      if (prop === 'ZodSchema') return target.ZodType;
+      if (prop === 'ZodNativeEnum') return target.ZodEnum;
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  return proxy;
+}
+
 if (typeof window !== 'undefined') {
   const w = window as unknown as Record<string, unknown>;
-  w.__TAVERN_ZOD4__ = zod4;
-  w.__TAVERN_LODASH__ = lodash;
-  w.__TAVERN_YAML__ = {
+  const compatZod = buildCompatZodNamespace(zod4);
+  const yamlShim = {
     ...jsYaml,
     parse: jsYaml.load,
     stringify: jsYaml.dump,
   };
+  w.__TAVERN_ZOD4__ = compatZod;
+  w.__TAVERN_LODASH__ = lodash;
+  w.__TAVERN_YAML__ = yamlShim;
+  // Also expose standard SillyTavern / TavernHelper globals on the host window so external CDN
+  // modules (`mvu_zod.js`, `MagVarUpdate`, `SPreset`, etc.) reading `z.z.ZodObject` / `window.parent.z` work natively.
+  w.z = compatZod;
+  if (!w._) w._ = lodash;
+  if (!w.YAML) w.YAML = yamlShim;
+  if (!w.__TAVERN_EXTENSION_SETTINGS__ || typeof w.__TAVERN_EXTENSION_SETTINGS__ !== 'object') {
+    w.__TAVERN_EXTENSION_SETTINGS__ = { regexBinding: {}, variables: { global: {} } };
+  }
+  ensureHostJQuery(window);
+}
+
+const ST_COMPAT_IMAGE_RE =
+  /!\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+["'][^"']*["'])?\s*\)|<img\b[^>]*?\bsrc\s*=\s*["']([^"']+)["']/gi;
+
+function extractLatestImageUrls(text: string): string[] {
+  const urls: string[] = [];
+  if (!text) return urls;
+  ST_COMPAT_IMAGE_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = ST_COMPAT_IMAGE_RE.exec(text))) {
+    const url = (match[1] || match[2] || '').trim();
+    if (url && !/^data:image\/gif/i.test(url)) urls.push(url);
+  }
+  return urls;
+}
+
+// Helper-script UIs (MVU status bars, event pacers, NPC consoles...) are plain DOM nodes injected
+// into the SillyTavern page around `#chat .mes:last-child .mes_block`. Remove stragglers that live
+// outside the React tree (e.g. body-level floating windows) when the card host goes away.
+const ST_COMPAT_HELPER_NODE_IDS = [
+  'xysb-root',
+  'xysb-workshop',
+  'mvu-pacer-win',
+  'mvu-pacer-btn',
+  'pacer-toast',
+  'pacer-style',
+  'pacer-style-m',
+  'xy-npctrig',
+  'xy-npccon-mask',
+  'xy-npccon-pop',
+  'xy-npccon-toast',
+  'xy-npccon-style',
+];
+
+function cleanupStCompatHelperNodes() {
+  for (const id of ST_COMPAT_HELPER_NODE_IDS) {
+    try {
+      document.getElementById(id)?.remove();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+/**
+ * SillyTavern-compatible `#chat > .mes > .mes_block` scaffold rendered inside the TavernInAGY
+ * chat stream. Third-party helper scripts mount their interactive MVU panels into the last
+ * `.mes_block`; without this host they silently skip mounting because TavernInAGY renders floors
+ * with React instead of SillyTavern's chat DOM.
+ */
+function StCompatChatHost({
+  charName,
+  latestNarrative,
+}: {
+  charName: string;
+  latestNarrative: string;
+}) {
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const textRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+    const chat = document.createElement('div');
+    chat.id = 'chat';
+    chat.className = 'st-compat-chat';
+    const mes = document.createElement('div');
+    mes.className = 'mes';
+    mes.setAttribute('is_user', 'false');
+    mes.setAttribute('is_system', 'false');
+    mes.setAttribute('ch_name', charName || 'Character');
+    const block = document.createElement('div');
+    block.className = 'mes_block';
+    const text = document.createElement('div');
+    text.className = 'mes_text';
+    block.appendChild(text);
+    mes.appendChild(block);
+    chat.appendChild(mes);
+    host.replaceChildren(chat);
+    textRef.current = text;
+    return () => {
+      textRef.current = null;
+      try {
+        chat.remove();
+      } catch {
+        // ignore
+      }
+      cleanupStCompatHelperNodes();
+    };
+  }, [charName]);
+
+  useEffect(() => {
+    const text = textRef.current;
+    if (!text) return;
+    const urls = extractLatestImageUrls(latestNarrative);
+    const imgs = urls.map((url) => {
+      const img = document.createElement('img');
+      img.src = url;
+      img.alt = '';
+      return img;
+    });
+    text.replaceChildren(...imgs);
+  }, [latestNarrative, charName]);
+
+  useEffect(() => {
+    const onReset = () => {
+      const host = hostRef.current;
+      if (!host) return;
+      cleanupStCompatHelperNodes();
+      try {
+        host.querySelectorAll('#xysb-root, #xy-npctrig').forEach((el) => el.remove());
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener('tavern-helper-reset', onReset);
+    return () => window.removeEventListener('tavern-helper-reset', onReset);
+  }, []);
+
+  return <div id="st-compat-chat-host" className="st-compat-chat-host" ref={hostRef} />;
 }
 
 interface EmbeddedLoreEntrySummary {
@@ -1577,8 +1728,19 @@ export function AppView() {
       chatBuffer.splice(0, chatBuffer.length, ...storedChat);
       if (draft) chatBuffer.push({ name: name1, is_user: true, is_system: false, mes: draft, message: draft });
     }
+    const hostExtWindow = (typeof window !== 'undefined' ? window : undefined) as
+      | (Window & { __TAVERN_EXTENSION_SETTINGS__?: Record<string, unknown> })
+      | undefined;
+    if (hostExtWindow && (!hostExtWindow.__TAVERN_EXTENSION_SETTINGS__ || typeof hostExtWindow.__TAVERN_EXTENSION_SETTINGS__ !== 'object')) {
+      hostExtWindow.__TAVERN_EXTENSION_SETTINGS__ = { regexBinding: {}, variables: { global: {} } };
+    }
+    const extensionSettings = hostExtWindow?.__TAVERN_EXTENSION_SETTINGS__ ?? { regexBinding: {}, variables: { global: {} } };
+    const saveSettingsDebounced = () => {};
     return {
       name1, name2, chatId, getCurrentChatId: () => chatId, characterId: activeCard ? 0 : undefined, groupId: null,
+      onlineStatus: 'connected' as const,
+      extensionSettings,
+      saveSettingsDebounced,
       characters: activeCard ? [{ ...charData, avatar: frontend?.charData?.avatar || activeCard.avatar || name2 + '.png', data: charData }] : [],
       chat: chatBuffer, loadWorldInfo, saveWorldInfo, reloadWorldInfoEditor,
       chatCompletionSettings: activePreset?.samplingMeta ?? {},
@@ -1601,10 +1763,39 @@ export function AppView() {
   const contextReader = useRef(readContext);
   useLayoutEffect(() => { contextReader.current = readContext; });
   useLayoutEffect(() => {
-    const host = window as Window & { SillyTavern?: { getContext: () => unknown } };
+    const host = window as Window & {
+      SillyTavern?: Record<string, unknown>;
+      __TAVERN_EXTENSION_SETTINGS__?: Record<string, unknown>;
+    };
+    if (!host.__TAVERN_EXTENSION_SETTINGS__ || typeof host.__TAVERN_EXTENSION_SETTINGS__ !== 'object') {
+      host.__TAVERN_EXTENSION_SETTINGS__ = { regexBinding: {}, variables: { global: {} } };
+    }
     const previous = host.SillyTavern;
     const originalFetch = window.fetch;
-    host.SillyTavern = { getContext: () => contextReader.current() };
+    ensureHostJQuery(window);
+    host.SillyTavern = {
+      getContext: () => contextReader.current(),
+      get extensionSettings() { return contextReader.current().extensionSettings; },
+      saveSettingsDebounced: () => {},
+      get name1() { return contextReader.current().name1; },
+      get name2() { return contextReader.current().name2; },
+      get chatId() { return contextReader.current().chatId; },
+      get characterId() { return contextReader.current().characterId; },
+      get groupId() { return contextReader.current().groupId; },
+      onlineStatus: 'connected',
+      getCurrentChatId: () => contextReader.current().chatId,
+      get characters() { return contextReader.current().characters; },
+      get chat() { return contextReader.current().chat; },
+      get chatMetadata() { return contextReader.current().chatMetadata; },
+      get chatCompletionSettings() { return contextReader.current().chatCompletionSettings; },
+      eventSource,
+      eventTypes: ST_EVENT_TYPES,
+      getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
+      ToolManager: toolRegistry.ToolManager,
+      registerFunctionTool: toolRegistry.registerFunctionTool,
+      unregisterFunctionTool: toolRegistry.unregisterFunctionTool,
+      canPerformToolCalls: toolRegistry.canPerformToolCalls,
+    };
     const worldFetch = createWorldInfoFetch(originalFetch.bind(window), name => contextReader.current().loadWorldInfo(name), document.baseURI);
     window.fetch = createChatApiFetch(worldFetch, handleApiProxy, document.baseURI);
     const uninstallExportBridge = installWindowExportBridge(window, handleExportFile);
@@ -2883,6 +3074,20 @@ export function AppView() {
                   </button>
                 </div>
               </>
+            )}
+
+            {activeCard && (
+              <StCompatChatHost
+                key={`st-compat-${activeCard.id}`}
+                charName={activeCard.name}
+                latestNarrative={(() => {
+                  for (let i = allStoryTurns.length - 1; i >= 0; i--) {
+                    const turn = allStoryTurns[i];
+                    if (!turn.userOnly) return turn.narrative;
+                  }
+                  return opening || activeCard.firstMessage || '';
+                })()}
+              />
             )}
 
             <div ref={chatEndRef} />
