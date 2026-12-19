@@ -2,6 +2,7 @@
 import { stripLiteral } from 'strip-literal';
 import jquerySource from 'jquery/dist/jquery.min.js?raw';
 import jqueryLicense from 'jquery/LICENSE.txt?raw';
+import { extractInitVarFromLorebooks, mergeInitVarDefaults } from '../core/mvu-engine';
 import { withHelperScriptIds } from '../core/helper-scripts';
 import type { TavernHelperScript } from '../core/types';
 import { IFRAME_EVENT_TYPES, ST_EVENT_TYPES } from './st-context';
@@ -9,6 +10,33 @@ import { createChatApiFetch } from './sandbox-api-proxy';
 import { buildSandboxExportBridgeScript } from './export-bridge';
 
 const licensedJQuery = '/*' + jqueryLicense + '*/\n' + jquerySource;
+
+/** Only installed for a trusted helper stage. Never replace a host-owned library. */
+export function installPanelBridge(frame: HTMLIFrameElement) {
+  const host = window as unknown as Record<string, unknown>;
+  const cleanup: (() => void)[] = [];
+  if (!('$' in host) && !('jQuery' in host)) {
+    const script = document.createElement('script');
+    script.textContent = licensedJQuery;
+    document.head.appendChild(script);
+    script.remove();
+    const jquery = host.jQuery as { noConflict?: (deep: boolean) => void } | undefined;
+    if (jquery) cleanup.push(() => {
+      jquery.noConflict?.(true);
+      // noConflict restores undefined, but a later mount checks property ownership.
+      for (const key of ['$', 'jQuery']) if (host[key] === undefined) delete host[key];
+    });
+  }
+  for (const name of ['Mvu', 'TavernHelper', 'z']) {
+    if (name in host) continue;
+    const get = () => (frame.contentWindow as unknown as Record<string, unknown> | null)?.[name];
+    Object.defineProperty(host, name, { configurable: true, get });
+    cleanup.push(() => {
+      if (Object.getOwnPropertyDescriptor(host, name)?.get === get) delete host[name];
+    });
+  }
+  return () => cleanup.forEach(dispose => dispose());
+}
 
 function sandboxJQueryScript(opaque: boolean): string {
   // The Node-side DOM fixture uses the lightweight shim. In a browser every
@@ -56,6 +84,32 @@ export interface SandboxWorldbookEntry {
     keys_secondary?: { logic?: string; keys?: string[] };
     scan_depth?: number | 'same_as_global';
   };
+}
+
+// The iframe passes only the active worldbooks fetched through the existing cache.
+// Reuse the core parser for JSONC/YAML, ordering, macros and safe merge semantics.
+export function reloadSandboxDefaults(
+  books: { name: string; entries: SandboxWorldbookEntry[] }[],
+  user: string, char: string, current: Record<string, unknown>,
+) {
+  const initialized: string[] = [];
+  let defaults: Record<string, unknown> = {};
+  for (const book of books) {
+    const entries = book.entries.map(entry => ({
+      comment: entry.comment || entry.name || '',
+      keys: entry.keys ?? entry.strategy?.keys ?? [],
+      order: entry.order ?? 0,
+      content: entry.content,
+    }));
+    const parsed = extractInitVarFromLorebooks([{ entries }], user, char);
+    if (!parsed) continue;
+    const data = parsed.stat_data;
+    const unwrapped = Object.keys(parsed).length === 1 && data && typeof data === 'object' && !Array.isArray(data)
+      ? data as Record<string, unknown> : parsed;
+    defaults = mergeInitVarDefaults(defaults, unwrapped);
+    initialized.push(book.name);
+  }
+  return { initialized, stat: mergeInitVarDefaults(defaults, current) };
 }
 
 export interface SandboxWorldbookSnapshot {
@@ -355,7 +409,7 @@ window.addEventListener('DOMContentLoaded', function(){
 
 type InlineHelperScript = Pick<TavernHelperScript, 'name' | 'content' | 'id' | 'button'>;
 
-type BuiltinHelperModule = 'zod' | 'lodash' | 'jquery' | 'yaml' | 'mvu_zod';
+type BuiltinHelperModule = 'zod' | 'lodash' | 'jquery' | 'yaml' | 'mvu_zod' | 'mvu';
 
 function getBuiltinHelperModule(specifier: string): BuiltinHelperModule | undefined {
   function npmPackage(path: string): BuiltinHelperModule | undefined {
@@ -373,6 +427,7 @@ function getBuiltinHelperModule(specifier: string): BuiltinHelperModule | undefi
   if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.port) return undefined;
   if (['cdn.jsdelivr.net', 'testingcf.jsdelivr.net', 'fastly.jsdelivr.net', 'gcore.jsdelivr.net'].includes(url.hostname)) {
     if (/^\/gh\/StageDog\/tavern_resource(?:@[^/]+)?\/dist\/util\/mvu_zod\.js$/i.test(url.pathname)) return 'mvu_zod';
+    if (/^\/gh\/[\w.-]+\/MagVarUpdate(?:@[^/]+)?\/(?:artifact\/)?(?:bundle|index)(?:\.min)?\.m?js$/i.test(url.pathname)) return 'mvu';
     return url.pathname.startsWith('/npm/') ? npmPackage(url.pathname.slice(5)) : undefined;
   }
   if (url.hostname === 'esm.sh' || url.hostname === 'unpkg.com') return npmPackage(url.pathname.slice(1));
@@ -423,6 +478,7 @@ const INLINE_HELPER_MODULE_RESOLVER = `(module, member) => {
   else if (module === 'lodash') { library = window._; extra = { _: library, lodash: library }; }
   else if (module === 'jquery') { library = $; extra = { $: library, jQuery: library }; }
   else if (module === 'yaml') { library = window.YAML; extra = { YAML: library, yaml: library }; }
+  else if (module === 'mvu') { library = window.Mvu; extra = { Mvu: library }; }
   else if (module === 'mvu_zod') { extra = { registerMvuSchema: window.registerMvuSchema }; }
   if (!extra || (module === 'mvu_zod' ? typeof extra.registerMvuSchema !== 'function' : !library)) {
     throw new Error('Tavern Helper: built-in module unavailable: ' + module);
@@ -447,6 +503,7 @@ export function sanitizeHelperScriptForInlineStage(content: string, resolver = '
     // Must also catch `...;import{...}from'...'` inside minified single-line scripts:
     // anchoring on line start silently skipped every import after the first one.
     const tokens = /(?<![\w$.])(?:import|export)\b|[()[\]{}]/gm;
+    const dynamicImport = /import\s*\(\s*(['"])([^'"\r\n]+)\1\s*\)/y;
     const staticImport = /import\s*(?:((?:[$\p{ID_Continue}]+\s*,?\s*)?(?:\{[^}]*\}|\*\s+as\s+[$\p{ID_Continue}]+)?)\s*from\s*)?(['"])([^'"\r\n]*)\2(?:\s*(?:with|assert)\s*\{[^}]*\})?[ \t]*;?/uy;
     const exportPrefix = /export\s*(?:(\{[^}]*\}[ \t]*;?)|(default\b)\s*|(?=(?:const|let|var|function|async\s+function|class)\b))/y;
     const namedDeclaration = /^(?:(?:async\s+)?function\b\s*\*?\s*|class\s+)(?!extends\b)[$_\p{ID_Start}]/u;
@@ -457,6 +514,21 @@ export function sanitizeHelperScriptForInlineStage(content: string, resolver = '
       if (token.length === 1) {
         depth += '([{'.includes(token) ? 1 : -1;
         continue;
+      }
+      // Resolve literal imports of bundled modules, including inside async functions.
+      // Leave expressions, unknown URLs and native blob imports to the browser.
+      if (token === 'import') {
+        dynamicImport.lastIndex = match.index;
+        const literal = dynamicImport.exec(code);
+        if (literal) {
+          const offset = match.index + literal[0].indexOf(literal[1]) + 1;
+          const builtin = getBuiltinHelperModule(content.slice(offset, offset + literal[2].length));
+          if (builtin) {
+            result += content.slice(cursor, match.index) + 'Promise.resolve(' + resolver + '(' + JSON.stringify(builtin) + ', "*"))';
+            cursor = dynamicImport.lastIndex;
+            continue;
+          }
+        }
       }
       if (depth !== 0) continue;
       const index = match.index + match[0].length - token.length;
@@ -2681,6 +2753,19 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
 
   const Mvu = {
     events: MVU_EVENTS,
+    z: window.z,
+    async reloadInitVar(draft){
+      if (!draft || typeof draft !== 'object' || typeof window.parent.__TAVERN_RELOAD_DEFAULTS__ !== 'function') return false;
+      const books = await Promise.all(getWorldbookNames().map(async name => ({ name, entries: await getWorldbook(name) })));
+      const { initialized, stat } = window.parent.__TAVERN_RELOAD_DEFAULTS__(books, USER, CHAR, draft.stat_data || {});
+      if (!initialized.length) return false;
+      draft.stat_data = cloneDeep(stat);
+      draft.initialized_lorebooks ??= {};
+      for (const name of initialized) {
+        if (!reservedKey(name) && !Object.hasOwn(draft.initialized_lorebooks, name)) draft.initialized_lorebooks[name] = [];
+      }
+      return true;
+    },
     registerMvuSchema: registerMvuSchema,
     getMvuData: function(option){
       if (option && typeof option === 'object' && (option.type === 'message' || typeof option.message_id === 'number' || typeof option.message_id === 'string')) {

@@ -6,6 +6,7 @@ import { stableStringify } from './stable-json';
 import type { SandboxExportHandler } from './export-bridge';
 import {
   buildHelperScriptsStageHtml,
+  installPanelBridge,
   buildSandboxedSrcDoc,
   normalizeSandboxMessageOps,
   type SandboxMessageMutator,
@@ -25,6 +26,7 @@ export interface MvuZodRuntimeHandle {
 interface MvuZodRuntimeHostProps {
   ref?: React.Ref<MvuZodRuntimeHandle>;
   runtimeRevision?: number;
+  panelScope?: string;
   onScriptButtonsSync?: (scriptId: string, buttons: TavernHelperScriptButton[]) => void;
   onApiProxy?: SandboxApiProxy;
   onExportFile?: SandboxExportHandler;
@@ -55,6 +57,7 @@ interface MvuZodRuntimeHostProps {
 export function MvuZodRuntimeHost({
   ref,
   runtimeRevision = 0,
+  panelScope,
   onScriptButtonsSync,
   onApiProxy,
   onExportFile,
@@ -123,9 +126,9 @@ export function MvuZodRuntimeHost({
   const scriptsSignature = useMemo(
     () =>
       frontend
-        ? JSON.stringify([frontend.cardId, frontend.presetId, runtimeRevision, enabledScripts.map(s => [s.id, s.name, s.content.length, s.button])])
+        ? JSON.stringify([frontend.cardId, frontend.presetId, runtimeRevision, panelScope, enabledScripts.map(s => [s.id, s.name, s.content.length, s.button])])
         : '',
-    [frontend, enabledScripts, runtimeRevision],
+    [frontend, enabledScripts, runtimeRevision, panelScope],
   );
 
   useLayoutEffect(() => {
@@ -312,6 +315,10 @@ export function MvuZodRuntimeHost({
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scriptsSignature, widgetId, userName]);
+
+  useLayoutEffect(() => {
+    if (panelScope && iframeRef.current) return installPanelBridge(iframeRef.current);
+  }, [panelScope, scriptsSignature, Boolean(srcDoc)]);
 
   if (!srcDoc) return null;
 

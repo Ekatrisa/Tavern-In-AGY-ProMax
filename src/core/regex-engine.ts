@@ -175,7 +175,16 @@ export function applyRegexScripts(
     const regex = parseStRegex(patternStr);
     if (!regex) continue;
 
-    const rawReplace = script.replaceString ?? '';
+    let rawReplace = script.replaceString ?? '';
+    // Preserve a widget's declared $$ identifier through the single-pass $$ -> $ expansion.
+    // Keep ordinary templates, escaped text outside scripts and capture references unchanged.
+    const widgetTemplate = /<script\b/i.test(rawReplace);
+    if (widgetTemplate && rawReplace.includes('$$')) {
+      rawReplace = rawReplace.replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, block =>
+        /\b(?:var|let|const|function)\s+\$\$(?![\w$])/.test(block)
+          ? block.replace(/(?<![\w$])\$\$(?![\w$])/g, () => '$$$$')
+          : block);
+    }
     const trimStrings = script.trimStrings;
 
     if (needsAnchor && /StatusPlaceHolderImpl/i.test(patternStr) &&
@@ -233,6 +242,7 @@ export function applyRegexScripts(
               return tok;
             }
             if (numRef !== undefined) {
+              if (widgetTemplate && numRef === '0') return trimmedMatch;
               const idx = Number(numRef) - 1;
               if (idx >= 0 && idx < groups.length) {
                 return groups[idx] ?? '';

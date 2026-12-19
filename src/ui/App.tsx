@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { App } from '@modelcontextprotocol/ext-apps';
-import { z as zod4 } from 'zod4';
+import * as zod4 from 'zod4';
 import * as lodash from 'lodash-es';
 import * as jsYaml from 'js-yaml';
 import type {
@@ -63,6 +63,7 @@ import {
   type SandboxMessageResult,
   type SandboxScopedVariables,
   type SandboxStatUpdate,
+  reloadSandboxDefaults,
   type SandboxWorldbookEntry,
 } from './sandbox-shim';
 import { unpackCharacterCardPng } from './png-unpack';
@@ -70,6 +71,7 @@ import { unpackCharacterCardPng } from './png-unpack';
 if (typeof window !== 'undefined') {
   const w = window as unknown as Record<string, unknown>;
   w.__TAVERN_ZOD4__ = zod4;
+  w.__TAVERN_RELOAD_DEFAULTS__ = reloadSandboxDefaults;
   w.__TAVERN_LODASH__ = lodash;
   w.__TAVERN_YAML__ = {
     ...jsYaml,
@@ -204,6 +206,7 @@ interface HistoryPage {
 interface TavernConfig {
   enabled: boolean;
   allowExternalApiProxy?: boolean;
+  allowHostDomHelperMount?: boolean;
   userName: string;
   userPersona: string;
   legacyUserName?: string;
@@ -2221,6 +2224,10 @@ export function AppView() {
       data.sessionState.affection !== 0,
   );
 
+  const runtimeFrontend = needsScriptHistory && historicalIds !== '[]' && hydratedSnapshots !== savedSnapshots ? null : frontend;
+  const panelScope = data.config.allowHostDomHelperMount && activeCard && runtimeFrontend?.helperScripts.length
+    ? JSON.stringify([enabledHelperSig, slotKey, runtimeRevision, data.config.userName])
+    : undefined;
   const enableRegexBeautify = data.config.enableRegexBeautify !== false;
   const unknownTagMode = data.config.unknownTagMode ?? 'fold';
   const visibleFloorLimit = Math.max(2, Math.min(200, data.config.visibleFloorLimit ?? 10));
@@ -2372,7 +2379,8 @@ export function AppView() {
         onNotice={setHelperNotice}
         runtimeRevision={runtimeRevision}
         onReadyChange={setRuntimeReady}
-        frontend={needsScriptHistory && historicalIds !== '[]' && hydratedSnapshots !== savedSnapshots ? null : frontend}
+        frontend={runtimeFrontend}
+        panelScope={panelScope}
         onScriptButtonsSync={handleButtonsSync}
         onApiProxy={handleApiProxy}
         onExportFile={handleExportFile}
@@ -2527,7 +2535,11 @@ export function AppView() {
             </div>
           )}
 
-          <div className="chat-stream">
+        </>
+      )}
+      {(tab === 'chat' || panelScope) && <div className="chat-stream" style={tab === 'chat' ? undefined : { display: 'none' }}>
+        {tab === 'chat' && (
+          <>
             {!activeCard && (
               <div className="story-paper">
                 <div className="story-prose">
@@ -2885,9 +2897,20 @@ export function AppView() {
               </>
             )}
 
-            <div ref={chatEndRef} />
+          </>
+        )}
+        {/* Keep the mount alive across tabs. A stage change discards the whole subtree. */}
+        {panelScope && (
+          <div key={panelScope} id="chat" className="st-compat-chat-host">
+            <div className="mes" {...{ is_user: 'false', is_system: 'false', ch_name: activeCard?.name }}>
+              <div className="mes_block"><div className="mes_text" hidden /></div>
+            </div>
           </div>
-
+        )}
+        {tab === 'chat' && <div ref={chatEndRef} />}
+      </div>}
+      {tab === 'chat' && (
+        <>
           <div className="composer-dock">
             <div className="script-shortcuts">
               {frontend?.helperScripts.flatMap(script => {
@@ -4135,6 +4158,12 @@ export function AppView() {
                   <div className="muted">摘要：{data.sessionState.summary}</div>
                 )}
               </div>
+
+              <label className="card-box proxy-setting">
+                <input type="checkbox" checked={Boolean(data.config.allowHostDomHelperMount)}
+                  onChange={e => void callTool('story_app_update_config', { allowHostDomHelperMount: e.currentTarget.checked })} />
+                允许助手脚本在正文下方挂载交互面板（全局生效，仅在信任已启用的脚本时开启）
+              </label>
 
               <label className="card-box proxy-setting">
                 <input type="checkbox" checked={pendingProxySetting ?? Boolean(data.config.allowExternalApiProxy)}

@@ -133,7 +133,8 @@ function loadAppHtml(): string {
 }
 
 export function collectDynamicResourceDomains(
-  store: Pick<TavernStorage, 'listCards' | 'listPresets'> & Partial<Pick<TavernStorage, 'getGlobalRegexScripts' | 'getGlobalHelperScripts'>> = storage,
+  store: Pick<TavernStorage, 'listCards' | 'listPresets'> &
+    Partial<Pick<TavernStorage, 'listLorebooks' | 'getGlobalRegexScripts' | 'getGlobalHelperScripts'>> = storage,
 ): string[] {
   // Mainstream, trusted image hosts & public frontend/font CDNs commonly used by ST cards
   const origins = new Set<string>([
@@ -219,14 +220,14 @@ export function collectDynamicResourceDomains(
   for (const helper of store.getGlobalHelperScripts?.() ?? []) {
     for (const o of getCachedHelperOrigins(helper)) origins.add(o);
   }
+  for (const book of store.listLorebooks?.() ?? []) addCardMediaOrigins(book, undefined, origins);
   // Older assets were saved before lorebooks, extension strings and presets were indexed.
   for (const card of cards) addCardMediaOrigins(card.embeddedLorebook, card.customExtensions, origins);
-  for (const preset of presets) {
-    if (preset.resourceOrigins) continue;
-    regexResourceOrigins(preset.regexScripts ?? [], origins);
-    for (const helper of preset.tavernHelperScripts ?? []) extractOriginsFromText(helper.content, origins);
-  }
   for (const asset of [...cards, ...presets]) {
+    if (!asset.resourceOrigins) regexResourceOrigins(asset.regexScripts ?? [], origins);
+    for (const helper of asset.tavernHelperScripts ?? []) {
+      for (const origin of getCachedHelperOrigins(helper)) origins.add(origin);
+    }
     for (const o of asset.resourceOrigins ?? []) {
       if (!o || o.includes('..')) continue;
       try {
@@ -2157,6 +2158,8 @@ registerAppAction(
     const name = filename.replace(/\.json$/i, '');
     const book = parseLorebookJson(raw, name);
     storage.saveLorebook(book);
+    const origins = new Set<string>();
+    addCardMediaOrigins(book, undefined, origins);
     if (activate !== false) {
       const cfg = storage.getConfig();
       if (!cfg.activeLorebookIds.includes(book.id)) {
@@ -2165,7 +2168,7 @@ registerAppAction(
     }
     return {
       content: [{ type: 'text', text: `Imported lorebook ${book.name}` }],
-      structuredContent: buildBootstrapPayload(),
+      structuredContent: importBootstrapPayload({ resourceOrigins: Array.from(origins) }),
     };
   },
 );

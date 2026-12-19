@@ -7,14 +7,14 @@ import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import * as lodash from 'lodash-es';
-import { z as zod4 } from 'zod4';
+import * as zod4 from 'zod4';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { routeAppToolCalls } from './helpers/mcp-client.js';
 import { parseCharacterCardJson } from '../src/core/card-parser.js';
 import { parsePresetJson } from '../src/core/preset-parser.js';
 import { applyRegexScripts } from '../src/core/regex-engine.js';
 import { withHelperScriptIds } from '../src/core/helper-scripts.js';
-import { buildHelperScriptsStageHtml, buildSandboxedSrcDoc, sanitizeHelperScriptForInlineStage } from '../src/ui/sandbox-shim';
+import { reloadSandboxDefaults, buildHelperScriptsStageHtml, buildSandboxedSrcDoc, sanitizeHelperScriptForInlineStage } from '../src/ui/sandbox-shim';
 import { createChatApiFetch, replyToApiProxy } from '../src/ui/sandbox-api-proxy';
 import { createContextEventSource, ST_EVENT_TYPES } from '../src/ui/st-context';
 import { proxyChatApi, validateExternalProxyTargetUrl } from '../src/agy/external-api-proxy.js';
@@ -33,6 +33,7 @@ function runStage(scripts: Parameters<typeof buildHelperScriptsStageHtml>[0] = [
   const eventSource = createContextEventSource();
   const parent = {
     __TAVERN_ZOD4__: zod4,
+    __TAVERN_RELOAD_DEFAULTS__: reloadSandboxDefaults,
     __TAVERN_LODASH__: lodash,
     postMessage: (msg: Record<string, unknown>) => posted.push(structuredClone(msg)),
     SillyTavern: { getContext: () => ({ eventSource }) },
@@ -46,6 +47,10 @@ function runStage(scripts: Parameters<typeof buildHelperScriptsStageHtml>[0] = [
   frame.window = frame;
   const html = buildSandboxedSrcDoc(buildHelperScriptsStageHtml(scripts), {
     widgetId: 'stage', helperRuntime: true, charName: 'Alice', userName: 'User', statData: { hp: 5 }, chatSlot: 'slot2',
+    worldbooks: [{ id: 'a', name: 'AliceBook', entries: [
+      { uid: 1, comment: '[InitVar]', content: '{"hp": 1, "bag": {"coins": 7}, "name": "{{char}}",}' },
+      { uid: 2, strategy: { keys: ['InitVar'] }, content: 'bag:\n  food: 2' },
+    ] }],
     charWorldbookName: 'AliceBook', storyTurns: [{ index: 1, narrative: 'Opening' }],
   });
   for (const [, js] of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) {
@@ -136,6 +141,26 @@ describe('classic helper script stages', () => {
     expect(stage.frame.legacyOk).toBe(3);
     expect(stage.frame.Mvu.getMvuData().stat_data.hp).toBe(6);
     expect(stage.nativeFetch).not.toHaveBeenCalled();
+  });
+
+  it('resolves MVU imports offline and reloads worldbook defaults into the draft only', async () => {
+    const stage = runStage([{ id: 'mvu', name: 'mvu', content: [
+      "import m, { Mvu as named } from 'https://cdn.jsdelivr.net/gh/MagicalAstrogy/MagVarUpdate@main/artifact/bundle.js';",
+      "window.probe = async () => {",
+      "  const mod = await import('https://testingcf.jsdelivr.net/gh/StageDog/tavern_resource/dist/util/mvu_zod.js');",
+      "  return [m === Mvu, named === m, mod.registerMvuSchema === registerMvuSchema, z.object({}) instanceof z.z.ZodObject];",
+      "};",
+    ].join('\n') }]);
+    expect(stage.errors()).toEqual([]);
+    expect(await stage.frame.probe()).toEqual([true, true, true, true]);
+    const draft = stage.frame.Mvu.getMvuData();
+    draft.stat_data.bag = { food: 4 };
+    expect(await stage.frame.Mvu.reloadInitVar(draft)).toBe(true);
+    expect(draft.stat_data).toEqual({ hp: 5, name: 'Alice', bag: { food: 4, coins: 7 } });
+    expect(draft.initialized_lorebooks).toEqual({ AliceBook: [] });
+    expect(stage.frame.Mvu.getMvuData().stat_data).toEqual({ hp: 5 });
+    expect(stage.nativeFetch).not.toHaveBeenCalled();
+    expect(stage.parent).not.toHaveProperty('Mvu');
   });
 
   it('reports an unsupported builtin export by script name without blocking the next script or loading the URL', () => {
@@ -687,6 +712,14 @@ describe('MCP App compatibility through the registered tools and resource', () =
     expect(card.addedResourceOrigins).toEqual(['https://new.example']);
     expect(card.cards[0].helperScripts[0]).toMatchObject({ id: 'file-a', button: menu });
     expect(await listedDomains()).toContain('https://new.example');
+
+    const lore = await call('story_app_import_lorebook', {
+      filename: 'media.json', jsonText: JSON.stringify({ entries: [{ content: '<img src="//book.example/cover.png">' }] }),
+    });
+    expect(lore.addedResourceOrigins).toEqual(['https://book.example']);
+    expect(await listedDomains()).toContain('https://book.example');
+    await call('story_app_delete_asset', { kind: 'lorebook', id: lore.config.activeLorebookIds.at(-1) });
+    expect(await listedDomains()).not.toContain('https://book.example');
 
     const presetArgs = { filename: 'p.json', jsonText: JSON.stringify({ extensions: {
       regex_scripts: [{ replaceString: 'https://new.example/map' }],

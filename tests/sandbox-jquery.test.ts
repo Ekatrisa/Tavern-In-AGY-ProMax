@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { runInNewContext } from 'node:vm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { buildProseBeautifierSrcDoc, buildSandboxedSrcDoc, proseTextToStMesHtml } from '../src/ui/sandbox-shim';
+import { installPanelBridge, buildProseBeautifierSrcDoc, buildSandboxedSrcDoc, proseTextToStMesHtml } from '../src/ui/sandbox-shim';
 
 const require = createRequire(import.meta.url);
 const distribution = readFileSync(require.resolve('jquery/dist/jquery.min.js'), 'utf8');
@@ -38,6 +38,22 @@ describe('offline jQuery installation', () => {
       expect(script.remove).toHaveBeenCalledOnce();
     }
     expect(host).not.toHaveProperty('jQuery');
+  });
+
+  it('scopes panel globals to the live helper iframe and preserves existing host properties', () => {
+    const host = { $: vi.fn(), z: { existing: true } };
+    vi.stubGlobal('window', host);
+    const frame = { contentWindow: { Mvu: { stage: 1 }, TavernHelper: {} } };
+    const remove = installPanelBridge(frame as unknown as HTMLIFrameElement);
+    expect(host).toHaveProperty('Mvu.stage', 1);
+    frame.contentWindow = { Mvu: { stage: 2 }, TavernHelper: {} };
+    expect(host).toHaveProperty('Mvu.stage', 2);
+    Object.defineProperty(host, 'TavernHelper', { value: 'replacement' });
+    remove();
+    expect(host).not.toHaveProperty('Mvu');
+    expect(host).toHaveProperty('TavernHelper', 'replacement');
+    expect(host).toHaveProperty('z.existing', true);
+    expect(host.$).toBeTypeOf('function');
   });
 
   it('includes the distribution locally in opaque prose frames', () => {

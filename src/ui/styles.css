@@ -93,7 +93,8 @@ body {
 }
 
 .chat-stream > .story-paper,
-.chat-stream > .user-bubble {
+.chat-stream > .user-bubble,
+.chat-stream > .st-compat-chat-host {
   width: 100%;
   max-width: var(--reading-max-width);
   margin-left: auto;

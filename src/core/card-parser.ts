@@ -5,9 +5,10 @@ import { normalizeScriptButtons } from './helper-scripts.js';
 import { parseRegexPlacement } from './tavern-helper-compat.js';
 
 export function extractOriginsFromText(text: string, out: Set<string>): void {
-  const matches = text.match(/https?:\/\/[a-zA-Z0-9.-]+(?::\d+)?/g);
-  if (!matches) return;
-  for (const m of matches) {
+  // Protocol-relative URLs need an HTML/CSS context. A JS line comment is not a resource.
+  const urls = /https?:\/\/[a-z0-9.-]+(?::\d+)?|(?:\b(?:src|href)\s*=\s*['"]|\burl\(\s*['"]?)(\/\/[a-z0-9.-]+(?::\d+)?)/gi;
+  for (const match of text.matchAll(urls)) {
+    const m = match[1] ? 'https:' + match[1] : match[0];
     if (m.includes('w3.org') || m.includes('..')) continue;
     try {
       const u = new URL(m);

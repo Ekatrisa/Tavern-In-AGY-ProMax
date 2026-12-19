@@ -322,7 +322,7 @@ function isInitVarEntry(comment: string, keys: string[]): boolean {
  * entries (e.g. `[InitVar]`, `[InitVar]1st`, `[InitVar]2nd`, commonly marked disabled in ST).
  */
 export function extractInitVarFromLorebooks(
-  lorebooks: Lorebook[],
+  lorebooks: { entries: Pick<Lorebook['entries'][number], 'keys' | 'comment' | 'order' | 'content'>[] }[],
   userName = 'User',
   charName?: string,
 ): Record<string, unknown> | null {
