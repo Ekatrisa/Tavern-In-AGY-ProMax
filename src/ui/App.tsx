@@ -80,6 +80,21 @@ if (typeof window !== 'undefined') {
   };
 }
 
+const ST_COMPAT_IMAGE_RE =
+  /!\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+["'][^"']*["'])?\s*\)|<img\b[^>]*?\bsrc\s*=\s*["']([^"']+)["']/gi;
+
+function extractLatestImageUrls(text: string): string[] {
+  const urls: string[] = [];
+  if (!text) return urls;
+  ST_COMPAT_IMAGE_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = ST_COMPAT_IMAGE_RE.exec(text))) {
+    const url = (match[1] || match[2] || '').trim();
+    if (/^(?:https?:\/\/|\/\/|blob:|data:image\/(?:png|webp|jpe?g|avif);)/i.test(url)) urls.push(url);
+  }
+  return urls;
+}
+
 interface EmbeddedLoreEntrySummary {
   entryKey?: string;
   uid: string;
@@ -1560,6 +1575,8 @@ export function AppView() {
     } : current);
     await eventSource.emit(ST_EVENT_TYPES.WORLDINFO_UPDATED, name, fresh.entries);
   }
+  const extensionSettings = useMemo(() => ({ regexBinding: {}, variables: { global: {} } }), [enabledHelperSig]);
+  const rowExtras = useMemo(() => new Map<string | object, Record<string, unknown>>(), [cardKey, slotKey]);
   const readContext = () => {
     const chatId = data?.activeChatSlot || 'default';
     const name1 = data?.config.userName || 'User';
@@ -1584,6 +1601,8 @@ export function AppView() {
       name1, name2, chatId, getCurrentChatId: () => chatId, characterId: activeCard ? 0 : undefined, groupId: null,
       characters: activeCard ? [{ ...charData, avatar: frontend?.charData?.avatar || activeCard.avatar || name2 + '.png', data: charData }] : [],
       chat: chatBuffer, loadWorldInfo, saveWorldInfo, reloadWorldInfoEditor,
+      rowTarget: (row: typeof chatBuffer[number]) => chatView.targets[chatBuffer.indexOf(row)],
+      rowExtras, extensionSettings, saveSettingsDebounced: () => {}, onlineStatus: 'connected',
       chatCompletionSettings: activePreset?.samplingMeta ?? {},
       // The AGY model's tokenizer is not exposed here. UTF-8 bytes give card budget checks a conservative estimate.
       getTokenCountAsync: async (value: string) => new TextEncoder().encode(String(value)).length,
@@ -1607,7 +1626,14 @@ export function AppView() {
     const host = window as Window & { SillyTavern?: { getContext: () => unknown } };
     const previous = host.SillyTavern;
     const originalFetch = window.fetch;
-    host.SillyTavern = { getContext: () => contextReader.current() };
+    const api = { getContext: () => contextReader.current() };
+    for (const key of [
+      'extensionSettings', 'saveSettingsDebounced', 'name1', 'name2', 'chatId', 'characterId', 'groupId',
+      'onlineStatus', 'getCurrentChatId', 'characters', 'chat', 'chatMetadata', 'chatCompletionSettings',
+      'eventSource', 'eventTypes', 'getRequestHeaders', 'ToolManager', 'registerFunctionTool',
+      'unregisterFunctionTool', 'canPerformToolCalls',
+    ] as const) Object.defineProperty(api, key, { get: () => contextReader.current()[key] });
+    host.SillyTavern = api;
     const worldFetch = createWorldInfoFetch(originalFetch.bind(window), name => contextReader.current().loadWorldInfo(name), document.baseURI);
     window.fetch = createChatApiFetch(worldFetch, handleApiProxy, document.baseURI);
     const uninstallExportBridge = installWindowExportBridge(window, handleExportFile);
@@ -2233,6 +2259,12 @@ export function AppView() {
   const visibleFloorLimit = Math.max(2, Math.min(200, data.config.visibleFloorLimit ?? 10));
   const currentTurns = data.storyTurns ?? [];
   const allStoryTurns = earlierPage ? [...earlierPage.turns, ...currentTurns] : currentTurns;
+  let panelNarrative = opening ?? '';
+  if (panelScope) {
+    for (let i = allStoryTurns.length - 1; i >= 0; i--) {
+      if (!allStoryTurns[i].userOnly) { panelNarrative = allStoryTurns[i].narrative; break; }
+    }
+  }
   const floorScopeKey = `${data.config.activeCardId ?? ''}:${data.activeChatSlot ?? 'default'}`;
   const floorStatMap = (() => {
     let bucket = floorStatCacheRef.current.get(floorScopeKey);
@@ -2903,7 +2935,12 @@ export function AppView() {
         {panelScope && (
           <div key={panelScope} id="chat" className="st-compat-chat-host">
             <div className="mes" {...{ is_user: 'false', is_system: 'false', ch_name: activeCard?.name }}>
-              <div className="mes_block"><div className="mes_text" hidden /></div>
+              <div className="mes_block">
+                <div className="mes_text" hidden>
+                  {extractLatestImageUrls(panelNarrative)
+                    .map((url, i) => <img loading="lazy" key={i} src={url} alt="" />)}
+                </div>
+              </div>
             </div>
           </div>
         )}

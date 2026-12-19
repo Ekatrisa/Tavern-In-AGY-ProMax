@@ -20,16 +20,39 @@ export function installPanelBridge(frame: HTMLIFrameElement) {
     script.textContent = licensedJQuery;
     document.head.appendChild(script);
     script.remove();
-    const jquery = host.jQuery as { noConflict?: (deep: boolean) => void } | undefined;
-    if (jquery) cleanup.push(() => {
-      jquery.noConflict?.(true);
+    const jquery = host.jQuery as undefined | {
+      (obj: Window | Document): { off(): void };
+      noConflict(deep: boolean): void;
+    };
+    if (typeof jquery === 'function') cleanup.push(() => {
+      // Only detach listeners from the private jQuery instance installed for this stage.
+      jquery(window).off();
+      jquery(document).off();
+      jquery.noConflict(true);
       // noConflict restores undefined, but a later mount checks property ownership.
       for (const key of ['$', 'jQuery']) if (host[key] === undefined) delete host[key];
     });
   }
-  for (const name of ['Mvu', 'TavernHelper', 'z']) {
+  for (const name of [
+    'Mvu', 'z', '_', 'YAML',
+    'TavernHelper', 'registerMvuSchema', 'registerVariableSchema', 'initializeGlobal', 'waitGlobalInitialized',
+    'errorCatched', 'tavern_events', 'iframe_events', 'regex_placement', 'toastr',
+    'triggerSlash', 'getVariables', 'getAllVariables', 'getVariable', 'replaceVariables',
+    'insertVariables', 'insertOrAssignVariables', 'deleteVariable', 'updateVariablesWith', 'getChatMessages',
+    'setChatMessages', 'createChatMessages', 'deleteChatMessages', 'rotateChatMessages', 'getCurrentMessageId',
+    'getLastMessageId', 'substitudeMacros', 'substituteMacros', 'eventOn', 'eventOnButton',
+    'eventOnce', 'eventEmit', 'eventEmitAndWait', 'eventMakeLast', 'eventMakeFirst',
+    'eventRemoveListener', 'eventClearEvent', 'eventClearListener', 'eventClearAll', 'injectPrompts',
+    'uninjectPrompts', 'generate', 'generateRaw', 'formatAsTavernRegexedString', 'getWorldbookNames',
+    'getCharWorldbookNames', 'getCharLorebooks', 'getLorebookSettings', 'getTavernHelperVersion', 'getTavernVersion',
+    'getWorldbook', 'replaceWorldbook', 'updateWorldbookWith', 'createWorldbookEntries', 'deleteWorldbookEntries',
+    'getCurrentCharacterName', 'getCharData',
+  ]) {
     if (name in host) continue;
-    const get = () => (frame.contentWindow as unknown as Record<string, unknown> | null)?.[name];
+    const get = () => {
+      const child = frame.contentWindow as unknown as Record<string, unknown> | null;
+      return child?.[name] ?? (child?.TavernHelper as Record<string, unknown> | undefined)?.[name];
+    };
     Object.defineProperty(host, name, { configurable: true, get });
     cleanup.push(() => {
       if (Object.getOwnPropertyDescriptor(host, name)?.get === get) delete host[name];
@@ -435,11 +458,11 @@ function getBuiltinHelperModule(specifier: string): BuiltinHelperModule | undefi
 }
 
 /** Uses only declared identifiers from the masked source, never executable text from module URLs. */
-function bindBuiltinHelperImport(clause: string, module: BuiltinHelperModule, resolve: string): string[] | undefined {
+function bindHelperImport(clause: string, expression: (member: string) => string): string[] | undefined {
   const importId = /^[$_\p{ID_Start}][$\p{ID_Continue}\u200c\u200d]*$/u;
   const bindings: string[] = [];
   function bind(local: string, member: string) {
-    bindings.push('const ' + local + ' = ' + resolve + '(' + JSON.stringify(module) + ', ' + JSON.stringify(member) + ');');
+    bindings.push('const ' + local + ' = ' + expression(member) + ';');
   }
   let remaining = clause.trim();
   if (!remaining) return bindings;
@@ -543,13 +566,28 @@ export function sanitizeHelperScriptForInlineStage(content: string, resolver = '
         const offset = index + statement[0].indexOf(statement[2]) + 1;
         const specifier = content.slice(offset, offset + statement[3].length);
         const builtin = getBuiltinHelperModule(specifier);
-        const bindings = builtin && bindBuiltinHelperImport(statement[1] ?? '', builtin, resolver);
+        const clause = statement[1] ?? '';
+        const bindings = builtin && bindHelperImport(clause, member =>
+          resolver + '(' + JSON.stringify(builtin) + ', ' + JSON.stringify(member) + ')');
         if (bindings) {
           // Module bindings are available before the script body, including before a later import.
           imports.push(...bindings);
           replacement = '\n';
         } else if (!/^https?:\/\//i.test(specifier)) {
           continue;
+        } else {
+          let url: URL | undefined;
+          try { url = new URL(specifier); } catch { /* report a malformed URL in this script only */ }
+          if (url && url.protocol === 'https:' && !url.username && !url.password) {
+            // Keep default/named/namespace/side-effect forms with validated bindings and a single awaited load.
+            const local = resolver + 'Module' + imports.length;
+            const remote = bindHelperImport(clause, member =>
+              member === '*' ? local : local + '[' + JSON.stringify(member) + ']');
+            if (remote) imports.push('const ' + local + ' = await window.__tavernImportModule(' + safeJsonForInlineScript(url.href) + ');', ...remote);
+            else imports.push("throw new Error('Invalid helper import');");
+          } else if (clause) {
+            imports.push('throw new Error(' + safeJsonForInlineScript('无效的模块来源 ' + specifier) + ');');
+          }
         }
       } else if (statement[1]) {
         replacement = '// [stripped export]\n';
@@ -620,6 +658,41 @@ ${body}
 export function buildHelperScriptsStageHtml(scripts: InlineHelperScript[]): string {
   return `<div id="tavern-helper-stage" style="min-height:1px;position:relative;"></div>\n${buildInlineHelperTags(scripts)}`;
 }
+
+// Keep imports native, including Blob modules (exports, top-level await and URL revocation).
+// Load Vue on demand from jsDelivr when a card widget uses Vue or Blob URLs without bundling Vue itself.
+function buildVueTag(html: string): string {
+  const needsVue = /\bVue\b|\bcreateObjectURL\b/.test(html) &&
+    !/<script\b[^>]*\bsrc\s*=\s*['"][^'"]*\/vue(?:@|[./-])/i.test(html);
+  return needsVue ? '<script src="https://testingcf.jsdelivr.net/npm/vue@3.5.13/dist/vue.global.prod.js"></script>' : '';
+}
+
+const INLINE_MODULE_IMPORTER_SNIPPET = `
+  (function(){
+    const modules = new Map();
+    window.__tavernImportModule = function(specifier) {
+      const url = new URL(specifier);
+      if (url.protocol !== 'https:' || url.username || url.password) {
+        return Promise.reject(new Error('无效的模块来源 ' + specifier));
+      }
+      const target = url.href;
+      if (modules.has(target)) return modules.get(target);
+      const task = import(target).catch(function(error) {
+        // Do not retry an ESM body that has already run and thrown.
+        if (!/failed to fetch dynamically imported module|error loading dynamically imported module|importing a module script failed/i.test(error.message)) throw error;
+        return new Promise(function(resolve, reject) {
+          const tag = document.createElement('script');
+          tag.src = target;
+          tag.onload = function(){ tag.remove(); resolve({ default: window }); };
+          tag.onerror = function(){ tag.remove(); reject(error); };
+          document.head.appendChild(tag);
+        });
+      });
+      modules.set(target, task);
+      task.catch(function(){ modules.delete(target); });
+      return task;
+    };
+  })();`;
 
 /**
  * Builds a self-contained HTML `srcDoc` with a rich, CSP-safe runtime shim supporting
@@ -714,8 +787,10 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     }
   }
 
+  const vueTag = opts.liteProseMode ? '' : buildVueTag(rawHtml);
+  const moduleImporter = opts.liteProseMode ? '' : INLINE_MODULE_IMPORTER_SNIPPET;
   const bridgeScript = sandboxJQueryScript(Boolean(opts.liteProseMode)) + `<script>
-(function(){
+(function(){${moduleImporter}
   const WID = ${safeJsonForInlineScript(opts.widgetId)};
   let STAT = ${safeJsonForInlineScript(opts.statData ?? {})};
   const INITIAL_SCOPED_VARS = ${safeJsonForInlineScript(opts.scopedVariables ?? {})};
@@ -1238,6 +1313,28 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     } catch(e){}
     eventEmit('VARIABLES_UPDATED', STAT);
   }
+  // #19 message-level fields are transient. Scope to this chat, stable turn and swipe,
+  // never to an index alone (rollback can reuse an index for a different turn).
+  const localExtras = new Map();
+  const wrapperKeys = new Set(['stat_data', 'display_data', 'delta_data', 'initialized_lorebooks', 'schema']);
+  function extrasKey(row){
+    const target = parentContext()?.rowTarget?.(row);
+    if (!target) return row;
+    return JSON.stringify([target.kind, target.turnId, row.swipe_id ?? 0]);
+  }
+  function storeExtras(row, value){
+    const extras = parentContext()?.rowExtras ?? localExtras;
+    const key = extrasKey(row);
+    const data = Object.fromEntries(Object.entries(value).filter(([k]) => !reservedKey(k) && !wrapperKeys.has(k)));
+    extras.delete(key);
+    if (Object.keys(data).length) extras.set(key, cloneDeep(data));
+    if (extras.size > 256) extras.delete(extras.keys().next().value);
+  }
+  function saveMessageExtras(option, value){
+    if (option?.type === 'message' && value?.stat_data && typeof value.stat_data === 'object') {
+      storeExtras(resolveMessage(option.message_id).row, value);
+    }
+  }
   function resolveMessage(id){
     const host = helperHostChat();
     const rows = host || CHAT;
@@ -1265,8 +1362,14 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   }
   function readScopeTarget(option){
     if (!isScopeOption(option) || option.type === 'message') {
-      if (isScopeOption(option) && option.type === 'message' && option.message_id !== undefined && option.message_id !== 'latest' && option.message_id !== -1 && option.message_id !== '-1') {
-        const { row, fromHost } = resolveMessage(option.message_id);
+      if (option?.type === 'message') {
+        const { row, rows, fromHost } = resolveMessage(option.message_id);
+        if (row?.is_user && row === rows.findLast(r => !r.is_system)) {
+          return { kind: 'user_message', key: extrasKey(row), data: messageVariables(row, fromHost)[row.swipe_id ?? 0] ?? {} };
+        }
+        if (option.message_id === undefined || option.message_id === 'latest' || option.message_id === -1 || option.message_id === '-1') {
+          return { kind: 'message', data: STAT, hasExplicitMessage: false };
+        }
         const vars = row ? (messageVariables(row, fromHost)[row.swipe_id ?? 0] ?? {}) : {};
         const sd = (vars && typeof vars === 'object' && vars.stat_data && typeof vars.stat_data === 'object') ? vars.stat_data : vars;
         return { kind: 'message', data: sd || {}, hasExplicitMessage: true, rawMessageVars: vars };
@@ -1284,14 +1387,24 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   }
   function writeScopeTarget(target, nextObj, option){
     const cleaned = cloneDeep(nextObj && typeof nextObj === 'object' ? nextObj : {});
+    if (target.kind === 'user_message') {
+      const { row, rows } = resolveMessage(option.message_id);
+      if (!row?.is_user || row !== rows.findLast(r => !r.is_system) || extrasKey(row) !== target.key ||
+          (option.swipe_id != null && option.swipe_id !== 'current' && option.swipe_id !== (row.swipe_id ?? 0))) {
+        throw new Error('User message changed while updating');
+      }
+      storeExtras(row, cleaned);
+      return getVariables(option);
+    }
     if (target.kind === 'message') {
       requireWritableMessage(option);
+      saveMessageExtras(option, cleaned);
       const unwrapped = (cleaned.stat_data && typeof cleaned.stat_data === 'object') ? cleaned.stat_data : cleaned;
       if (Object.prototype.hasOwnProperty.call(unwrapped, 'stat_data')) {
         delete unwrapped.stat_data;
       }
       pushStatUpdate(unwrapped, undefined, option);
-      return getVariables();
+      return getVariables(option);
     }
     if (target.kind === 'script') {
       const resolvedKey = setScriptScopeBucket(target.scriptId, cleaned);
@@ -1471,6 +1584,15 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     return Array.isArray(hostMessages) ? hostMessages : null;
   }
   function messageVariables(row, fromHost){
+    const vars = baseMessageVariables(row, fromHost);
+    const cache = parentContext()?.rowExtras ?? localExtras;
+    if (!cache.size) return vars;
+    const extras = cache.get(extrasKey(row));
+    if (!extras) return vars;
+    const swipe = row.swipe_id ?? 0;
+    return { ...vars, [swipe]: { ...cloneDeep(extras), ...vars[swipe] } };
+  }
+  function baseMessageVariables(row, fromHost){
     if (fromHost) {
       const variables = row.variables ?? row.swipes_data ?? (row.data ? { [row.swipe_id ?? 0]: row.data } : {});
       if (pendingHostWrite?.row === row && pendingHostWrite.swipe === (row.swipe_id ?? 0)) {
@@ -1646,7 +1768,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
           if (supplied && (!data || JSON.stringify(supplied) !== JSON.stringify(before))) data = supplied;
         }
         if (data?.stat_data && typeof data.stat_data === 'object') {
-          replaceVariables(data.stat_data, { type: 'message', message_id: item.message_id, swipe_id: item.swipe_id });
+          replaceVariables(data, { type: 'message', message_id: item.message_id, swipe_id: item.swipe_id });
         }
         if (typeof item.message !== 'string' || item.message_id === undefined || item.message_id === null) continue;
         let current;
@@ -2587,7 +2709,10 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   const eventTypes = ${safeJsonForInlineScript(ST_EVENT_TYPES)};
   const eventSource = { on: eventOn, once: eventOnce, makeFirst: eventMakeFirst, makeLast: eventMakeLast, off: eventRemoveListener, removeListener: eventRemoveListener, emit: eventEmit, emitAndWait: eventEmitAndWait };
   const getRequestHeaders = () => ({ 'Content-Type': 'application/json' });
+  const fallbackSettings = { regexBinding: {}, variables: { global: {} } };
   const SillyTavern = {
+    get extensionSettings(){ return window.parent === window ? fallbackSettings : parentContext()?.extensionSettings ?? fallbackSettings; },
+    saveSettingsDebounced: () => parentContext()?.saveSettingsDebounced?.(),
     name1: USER,
     name2: CHAR,
     characterId: 0,
@@ -2615,6 +2740,8 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         isSendPress: false,
         getCurrentChatId: () => chatId,
         eventSource, eventTypes, getRequestHeaders,
+        extensionSettings: SillyTavern.extensionSettings,
+        saveSettingsDebounced: SillyTavern.saveSettingsDebounced,
         characters: [getCharData()],
         chat: contextChat(),
         chatMetadata: buildChatMetadataSnapshot(),
@@ -2779,6 +2906,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       const prevSnap = makeMvuSnapshot(STAT);
       const unwrapped = (next && typeof next === 'object' && next.stat_data && typeof next.stat_data === 'object') ? next.stat_data : next;
       const derived = runRegisteredSchemas(unwrapped || {}, false);
+      saveMessageExtras(option, next);
       pushStatUpdate(derived, prevSnap, option);
       return makeMvuSnapshot(STAT);
     },
@@ -3444,6 +3572,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       return;
     }
     if (msg.type === 'tavern:chatChanged') {
+      localExtras.clear();
       SCOPED_VARS.chat = {};
       chatId = msg.chatId || 'default';
       emitLocal(tavern_events.CHAT_CHANGED, [chatId]);
@@ -3490,6 +3619,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       let rolledBack = false;
       if (msg.latestTurn && typeof msg.latestTurn === 'object' && typeof msg.latestTurn.index === 'number') {
         const lt = msg.latestTurn;
+        const sameTurn = writeTurnId && writeTurnId === lt.turnId;
         writeTurnId = lt.turnId ?? null;
         const turnObj = {
           message_id: lt.index,
@@ -3504,6 +3634,10 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
           extra: {},
         };
         const existingIdx = CHAT.findIndex(function(m){ return m.message_id === lt.index; });
+        if (existingIdx >= 0 && sameTurn && localExtras.has(CHAT[existingIdx])) {
+          localExtras.set(turnObj, localExtras.get(CHAT[existingIdx]));
+          localExtras.delete(CHAT[existingIdx]);
+        }
         if (existingIdx >= 0) CHAT[existingIdx] = turnObj;
         else {
           CHAT.push(turnObj);
@@ -3691,7 +3825,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     schedulePostH();
   });
 })();
-</script>`;
+</script>` + vueTag;
 
   const baseStyle = `<meta name="referrer" content="no-referrer" /><style>
 html,body{margin:0;padding:4px;height:auto!important;min-height:0!important;background:transparent;color:#e5d9c3;font-family:"Noto Serif SC","Source Han Serif SC",system-ui,sans-serif;box-sizing:border-box;}

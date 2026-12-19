@@ -176,14 +176,12 @@ export function applyRegexScripts(
     if (!regex) continue;
 
     let rawReplace = script.replaceString ?? '';
-    // Preserve a widget's declared $$ identifier through the single-pass $$ -> $ expansion.
-    // Keep ordinary templates, escaped text outside scripts and capture references unchanged.
+    // In widget JavaScript, $$ may be a helper and $& may be a nested JS replacement.
+    // Escape both for the legacy pass below, without changing surrounding HTML or prose.
     const widgetTemplate = /<script\b/i.test(rawReplace);
-    if (widgetTemplate && rawReplace.includes('$$')) {
+    if (widgetTemplate) {
       rawReplace = rawReplace.replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, block =>
-        /\b(?:var|let|const|function)\s+\$\$(?![\w$])/.test(block)
-          ? block.replace(/(?<![\w$])\$\$(?![\w$])/g, () => '$$$$')
-          : block);
+        block.replace(/\$\$|\$&/g, token => token === '$$' ? '$$$$' : '$$&'));
     }
     const trimStrings = script.trimStrings;
 

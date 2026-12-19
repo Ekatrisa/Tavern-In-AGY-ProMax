@@ -96,7 +96,19 @@ describe('classic helper script stages', () => {
     const sanitized = sanitizeHelperScriptForInlineStage(content);
     expect(sanitized).not.toMatch(/<\/script>/i);
     expect(sanitized).toContain('// [stripped export]');
-    const result = await new vm.Script(`(async () => {\n${sanitized}\n})()`).runInNewContext();
+    const imported: string[] = [];
+    const mockWindow = {
+      __tavernImportModule: async (url: string) => {
+        imported.push(url);
+        return { default: 1, alpha: 2, beta: 3 };
+      },
+    };
+    const result = await new vm.Script(`(async () => {\n${sanitized}\n})()`).runInNewContext({ window: mockWindow });
+    expect(imported).toEqual([
+      'https://imports.example/side.js',
+      'https://imports.example/named.js',
+      'https://imports.example/lib.js',
+    ]);
     expect(result).toEqual([2, 'export const kept = 3;', "unchanged\nimport 'https://template.example/no.js';\nexport const example = 3;\nexport { example };\n", '</ScRiPt>']);
     expect(sanitizeHelperScriptForInlineStage("import('./local.js');\nimport local from './local.js'")).toContain("import local from './local.js'");
   });
@@ -109,11 +121,12 @@ describe('classic helper script stages', () => {
     expect(new vm.Script(`(() => { ${code}\n return typeof __tavernDefaultExport; })()`).runInNewContext()).toBe(type);
   });
 
-  it('handles named default declarations, unicode imports and a pre-existing default binding', () => {
+  it('handles named default declarations, unicode imports and a pre-existing default binding', async () => {
+    const mockWindow = { __tavernImportModule: async () => ({ default: 'ok' }) };
     for (const declaration of ['function named() {}', 'async function named() {}', 'class named {}']) {
       const source = "import 默认值 from 'https://imports.example/module';\nexport default " + declaration;
       const code = sanitizeHelperScriptForInlineStage(source);
-      expect(new vm.Script(`(() => { ${code}\n return typeof named; })()`).runInNewContext()).toBe('function');
+      expect(await new vm.Script(`(async () => { ${code}\n return typeof named; })()`).runInNewContext({ window: mockWindow })).toBe('function');
     }
     const code = sanitizeHelperScriptForInlineStage('const __tavernDefaultExport = 3;\nexport default { value: 4 };');
     expect(new vm.Script(`(() => { ${code}\n return __tavernDefaultExport; })()`).runInNewContext()).toBe(3);
@@ -130,7 +143,7 @@ describe('classic helper script stages', () => {
         "init(Schema); jq(() => { window.jqueryOwner = window.getScriptId(); });",
       ].join('\n') },
       { id: 'legacy', name: '旧脚本', content: [
-        "import 'https://imports.example/legacy.js';",
+        "import 'https://testingcf.jsdelivr.net/gh/StageDog/tavern_resource/dist/util/mvu_zod.js';",
         'window.legacyOk = z.number().parse(3);',
       ].join('\n') },
     ]);
@@ -738,6 +751,22 @@ describe('MCP App compatibility through the registered tools and resource', () =
     expect((await call('story_app_import_preset', presetArgs)).addedResourceOrigins).toEqual([]);
     await call('story_app_delete_asset', { kind: 'card', id: card.config.activeCardId });
     expect((await call('story_app_get_card_frontend')).helperScripts).toMatchObject([{ id: 'file-b', button: menu }]);
+  });
+
+  it('automatically enables blob: and card-declared HTTPS origins in CSP without manual grants', async () => {
+    const origin = 'https://phone-ctn.pages.dev';
+    const { config } = await call('story_app_import_card', {
+      filename: 'widget.json',
+      jsonText: JSON.stringify({
+        name: 'Widget',
+        first_mes: `<script type="module">import '${origin}/index.js';</script>`,
+      }),
+    });
+    const cardId = config.activeCardId;
+    const csp = async () => (await client.readResource({ uri })).contents[0]._meta?.ui as any;
+    expect((await csp()).csp.resourceDomains).toContain('blob:');
+    expect((await csp()).csp.connectDomains).toContain(origin);
+    await call('story_app_delete_asset', { kind: 'card', id: cardId });
   });
 
   it('delivers parsed commands with a new turn through both commit and side-pane polling', async () => {

@@ -213,6 +213,18 @@ export function collectDynamicResourceDomains(
     'https://fonts.gstatic.com',
     'https://fonts.loli.net',
     'https://gstatic.loli.net',
+    'https://tupian.li',
+    'https://esm.run',
+    'https://cdn.skypack.dev',
+    'https://ga.jspm.io',
+    'https://cdn.tailwindcss.com',
+    'https://cdn.staticfile.net',
+    'https://s4.zstatic.net',
+    'https://at.alicdn.com',
+    'https://fontsapi.zeoseven.com',
+    'https://*.imgckr.com',
+    'https://*.xieka.icu',
+    'https://*.jurieo.com',
   ]);
   const cards = store.listCards();
   const presets = store.listPresets();
@@ -655,9 +667,10 @@ export const TRUSTED_CONNECT_DOMAINS: readonly string[] = [
   'https://gstatic.loli.net',
 ];
 
-// UI Resource (SEP-1865 MCP App) with dynamic image-host CSP resourceDomains
-// and strictly bounded static CDN connectDomains.
+// UI Resource (SEP-1865 MCP App) with dynamic image/script/module CSP domains
+// automatically collected from imported cards, presets, and helper scripts.
 export function buildAppResourceMetadata(resourceDomains = collectDynamicResourceDomains()) {
+  const httpsDomains = resourceDomains.filter(d => d.startsWith('https://'));
   return {
     description: 'TavernInAGY interactive Roleplay console',
     mimeType: 'text/html;profile=mcp-app',
@@ -665,8 +678,8 @@ export function buildAppResourceMetadata(resourceDomains = collectDynamicResourc
       ui: {
         prefersBorder: false,
         csp: {
-          resourceDomains,
-          connectDomains: [...TRUSTED_CONNECT_DOMAINS],
+          resourceDomains: [...new Set([...resourceDomains, 'blob:'])],
+          connectDomains: [...new Set([...TRUSTED_CONNECT_DOMAINS, ...httpsDomains])],
         },
       },
     },

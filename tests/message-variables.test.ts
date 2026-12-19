@@ -300,6 +300,25 @@ describe('floor and swipe variables', () => {
     expect(frame.getVariables().stat_data.hp).toBe(21);
   });
 
+  it('keeps helper fields outside stat_data, including pending user fields and a replaced turn', () => {
+    const active = { type: 'message', message_id: 1 };
+    const { frame, message, writes, sync } = runFrame({
+      storyTurns: [{ index: 1, turnId: 'original', narrative: 'First' }],
+    });
+    frame.Mvu.replaceMvuData({ stat_data: { hp: 23 }, event: { done: true }, schema: {} }, active);
+    expect(message(1)).toEqual({ stat_data: { hp: 23 }, event: { done: true } });
+    expect(frame.getChatMessages(1)[0].data.event.done).toBe(true);
+    expect(writes()[0].statData).toEqual({ hp: 23 });
+    sync({ latestTurn: { index: 1, turnId: 'replacement', narrative: 'New' }, lastMessageId: 1, statData: { hp: 23 } });
+    expect(message(1)).not.toHaveProperty('event');
+
+    const user = runFrame({}, [{ mes: 'Reply' }, { mes: 'Action', is_user: true }]);
+    user.frame.replaceVariables({ pending: true }, active);
+    expect(user.message(1)).toEqual({ pending: true });
+    expect(user.writes()).toEqual([]);
+    expect(() => user.frame.Mvu.replaceMvuData({ stat_data: {} }, active)).toThrow(/active assistant/);
+  });
+
   it('resolves helper writes using host message IDs and reads the pending current write', () => {
     const chat = [
       { mes: 'Greeting', variables: [{ stat_data: { hp: 2 } }] }, { mes: 'Action', is_user: true },

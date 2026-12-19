@@ -145,7 +145,7 @@ describe('Security & engine audit regression tests', () => {
   });
 
   it('#15b preserves literal $$ JS helpers in large HTML regex replacements (SillyTavern semantics)', () => {
-    const cardHtml = '```html\n<script>\nvar $ = function(s){ return document.querySelector(s); };\nvar $$ = function(s, root){ return (root || document).querySelectorAll(s); };\nvar el = $$("button", root);\n</script>\n```';
+    const cardHtml = '```html\n<script>\nvar $ = function(s){ return document.querySelector(s); };\nvar $$ = function(s, root){ return (root || document).querySelectorAll(s); };\nvar el = $$("button", root);\nvar label = "x".replace(/x/g, "[$&]");\n</script><script>$$("input");</script>\n```';
     const res = applyRegexScripts(
       '星盟契约开场白',
       [

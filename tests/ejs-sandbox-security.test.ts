@@ -125,16 +125,19 @@ describe('EJS QuickJS WASM sandbox security & compatibility', () => {
     ).toBe(true);
   });
 
-  it('keeps CSP connectDomains restricted to static public CDNs even when resourceDomains includes dynamic card origins', () => {
+  it('includes HTTPS card origins and blob: in CSP while keeping non-HTTPS origins out of connectDomains', () => {
     const dynamicResourceDomains = [
       ...TRUSTED_CONNECT_DOMAINS,
-      'https://evil-exfil.example',
+      'https://card-widget.pages.dev',
       'https://files.catbox.moe',
+      'http://insecure.example',
     ];
     const meta = buildAppResourceMetadata(dynamicResourceDomains);
-    expect(meta._meta.ui.csp.resourceDomains).toContain('https://evil-exfil.example');
-    expect(meta._meta.ui.csp.connectDomains).not.toContain('https://evil-exfil.example');
-    expect(meta._meta.ui.csp.connectDomains).not.toContain('https://files.catbox.moe');
+    expect(meta._meta.ui.csp.resourceDomains).toContain('https://card-widget.pages.dev');
+    expect(meta._meta.ui.csp.resourceDomains).toContain('blob:');
+    expect(meta._meta.ui.csp.connectDomains).toContain('https://card-widget.pages.dev');
+    expect(meta._meta.ui.csp.connectDomains).toContain('https://files.catbox.moe');
+    expect(meta._meta.ui.csp.connectDomains).not.toContain('http://insecure.example');
     expect(meta._meta.ui.csp.connectDomains).toContain('https://cdn.jsdelivr.net');
     expect(meta._meta.ui.csp.connectDomains).toContain('https://esm.sh');
   });
