@@ -184,11 +184,59 @@ describe('sandbox #send_textarea and #send_but DOM/jQuery bridge', () => {
           },
         };
 
+    const nativeValues = new WeakMap<object, string>();
+    class MockHTMLTextAreaElement {
+      get value() {
+        return nativeValues.get(this) ?? '';
+      }
+      set value(v: string) {
+        nativeValues.set(this, String(v ?? ''));
+      }
+    }
+
     const mockDocument = {
       nodeType: 9,
       readyState: 'complete',
       body: { scrollHeight: 100 },
       documentElement: { scrollHeight: 100 },
+      createElement(tag: string) {
+        if (tag.toLowerCase() === 'textarea') {
+          const el = new MockHTMLTextAreaElement() as unknown as Record<string, unknown>;
+          const listeners = new Map<string, Array<(e: unknown) => void>>();
+          Object.assign(el, {
+            id: '',
+            tagName: 'TEXTAREA',
+            nodeType: 1,
+            setAttribute() {},
+            addEventListener(type: string, fn: (e: unknown) => void) {
+              if (!listeners.has(type)) listeners.set(type, []);
+              listeners.get(type)!.push(fn);
+            },
+            dispatchEvent(evt: { type: string }) {
+              for (const fn of listeners.get(evt.type) ?? []) fn(evt);
+              return true;
+            },
+          });
+          return el;
+        }
+        const listeners = new Map<string, Array<(e: unknown) => void>>();
+        return {
+          id: '',
+          tagName: tag.toUpperCase(),
+          nodeType: 1,
+          type: 'button',
+          setAttribute() {},
+          click() {},
+          addEventListener(type: string, fn: (e: unknown) => void) {
+            if (!listeners.has(type)) listeners.set(type, []);
+            listeners.get(type)!.push(fn);
+          },
+          dispatchEvent(evt: { type: string }) {
+            for (const fn of listeners.get(evt.type) ?? []) fn(evt);
+            return true;
+          },
+        };
+      },
       getElementById: () => null,
       querySelector: () => null,
       querySelectorAll: () => [],
@@ -198,6 +246,7 @@ describe('sandbox #send_textarea and #send_but DOM/jQuery bridge', () => {
     const sandboxWindow: Record<string, unknown> = {
       parent: parentWindow,
       document: mockDocument,
+      HTMLTextAreaElement: MockHTMLTextAreaElement,
       addEventListener: () => {},
       removeEventListener: () => {},
       setTimeout,

@@ -2271,7 +2271,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
           if (/^\\/setinput\\b/i.test(forwarded[f])) forwarded.splice(f, 1);
         }
         forwarded.push('/send ' + staged);
-        STAGED_INPUT = '';
+        clearVirtualComposerInput();
         hasSendCommand = true;
         continue;
       }
@@ -3395,6 +3395,20 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     return null;
   }
 
+  function clearVirtualComposerInput() {
+    STAGED_INPUT = '';
+    if (!virtualComposerInput) return;
+    if (typeof HTMLTextAreaElement !== 'undefined') {
+      try {
+        const protoDesc = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
+        if (protoDesc && protoDesc.set) {
+          protoDesc.set.call(virtualComposerInput, '');
+          return;
+        }
+      } catch {}
+    }
+  }
+
   function syncStagedInputToHost(text) {
     const str = String(text == null ? '' : text);
     STAGED_INPUT = str;
@@ -3492,6 +3506,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       }
       if (String(STAGED_INPUT || '').trim()) {
         void triggerSlash('/trigger');
+        clearVirtualComposerInput();
       }
     };
     btn.click = function() {
@@ -3742,7 +3757,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       if (typeof msg.originWidgetId === 'string' && msg.originWidgetId && msg.originWidgetId === WID) return;
       // Once any floor is sent (by a script or by the user typing), the staged /trigger text is
       // consumed; keeping it would let a later bare /trigger resend an old line.
-      if (msg.event === tavern_events.MESSAGE_SENT) STAGED_INPUT = '';
+      if (msg.event === tavern_events.MESSAGE_SENT) clearVirtualComposerInput();
       const done = emitLocal(msg.event, Array.isArray(msg.args) ? msg.args : []);
       postH();
       if (done && typeof done.then === 'function') done.then(postH, postH);
