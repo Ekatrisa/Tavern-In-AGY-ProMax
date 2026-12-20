@@ -43,7 +43,7 @@ export function SensitiveFilterSettings({
   const [busy, setBusy] = useState(false);
   const [customDraft, setCustomDraft] = useState(cfg.customWordsText);
   const [excludeDraft, setExcludeDraft] = useState(cfg.excludeWordsText);
-  const [previewInput, setPreviewInput] = useState('这是一段包含高潮与测试词的预览文本。');
+  const [previewInput, setPreviewInput] = useState('Sample text with 高潮 and test terms for Bopomofo preview.');
   const [previewRes, setPreviewRes] = useState<SensitiveFilterPreviewResult | null>(null);
   const [previewing, setPreviewing] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -86,7 +86,7 @@ export function SensitiveFilterSettings({
     const text = await file.text();
     const merged = customDraft.trim() ? `${customDraft.trim()}\n${text.trim()}` : text.trim();
     setCustomDraft(merged);
-    await applyPatch({ customWordsText: merged }, `已导入词表：${file.name}`);
+    await applyPatch({ customWordsText: merged }, `Imported word list: ${file.name}`);
   };
 
   const handleExportTxt = () => {
@@ -108,7 +108,7 @@ export function SensitiveFilterSettings({
     <div className="card-box">
       <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <strong>敏感词注音过滤（台湾注音脱敏）</strong>
+          <strong>Bopomofo Sensitive Word Filter</strong>
           <span
             className="muted"
             style={{
@@ -119,7 +119,7 @@ export function SensitiveFilterSettings({
               color: cfg.enabled ? 'var(--accent)' : undefined,
             }}
           >
-            {cfg.enabled ? '已开启' : '未开启'}
+            {cfg.enabled ? 'Enabled' : 'Disabled'}
           </span>
         </div>
         <button
@@ -127,12 +127,12 @@ export function SensitiveFilterSettings({
           className="btn btn-xs"
           onClick={() => setExpanded((v) => !v)}
         >
-          {expanded ? '收起' : '展开配置'}
+          {expanded ? 'Collapse' : 'Configure'}
         </button>
       </div>
 
       <p className="muted" style={{ margin: '6px 0 0', fontSize: 12, lineHeight: 1.5 }}>
-        在提示词组装完成后，自动将全文（用户输入、历史正文、角色卡、世界书与预设）中的敏感词转为标准台湾注音符号（如 <code>ㄍㄠ ㄔㄠˊ</code>），同时自动保护 <code>&lt;update&gt;</code> 与 HTML/XML 标签；本地存档与侧栏阅读原文保持不变。
+        After prompt assembly, converts matched Chinese sensitive terms across the prompt (user input, history, character card, World Info, and preset) into Taiwan Bopomofo (e.g. <code>ㄍㄠ ㄔㄠˊ</code>), while preserving <code>&lt;update&gt;</code> and HTML/XML tags. Local chat logs and side-pane display remain unchanged.
       </p>
 
       {expanded && (
@@ -146,11 +146,11 @@ export function SensitiveFilterSettings({
                 const enabled = e.currentTarget.checked;
                 void applyPatch(
                   { enabled },
-                  enabled ? '已开启敏感词注音过滤' : '已关闭敏感词注音过滤',
+                  enabled ? 'Bopomofo sensitive word filter enabled' : 'Bopomofo sensitive word filter disabled',
                 );
               }}
             />
-            <span>启用敏感词台湾注音过滤（作用于组装后的全部提示词）</span>
+            <span>Enable Bopomofo sensitive word filter (applied to full assembled prompt)</span>
           </label>
 
           <label className="row" style={{ gap: 8, cursor: 'pointer' }}>
@@ -160,10 +160,10 @@ export function SensitiveFilterSettings({
               disabled={busy}
               onChange={(e) => {
                 const useBuiltInWords = e.currentTarget.checked;
-                void applyPatch({ useBuiltInWords }, '已更新内置敏感词库开关');
+                void applyPatch({ useBuiltInWords }, 'Updated built-in word list toggle');
               }}
             />
-            <span>启用内置精简词库（单字 + 少量重度双字词）</span>
+            <span>Use built-in compact word list (single-char &amp; select two-char terms)</span>
           </label>
 
           <label className="row" style={{ gap: 8, cursor: 'pointer' }}>
@@ -173,16 +173,16 @@ export function SensitiveFilterSettings({
               disabled={busy}
               onChange={(e) => {
                 const injectHint = e.currentTarget.checked;
-                void applyPatch({ injectHint }, '已更新模型注音理解提示开关');
+                void applyPatch({ injectHint }, 'Updated Bopomofo reading hint toggle');
               }}
             />
-            <span>命中敏感词时附加轻量注音阅读提示（帮助模型自然理解并流畅续写中文）</span>
+            <span>Attach lightweight Bopomofo reading hint when triggered (helps the model understand naturally)</span>
           </label>
 
           <div>
             <div className="row" style={{ justifyContent: 'space-between', marginBottom: 4 }}>
               <span className="muted" style={{ fontSize: 12 }}>
-                自定义敏感词（每行一词，支持 <code>原词=自定义注音</code> 覆写多音字，<code>#</code> 为注释）
+                Custom word list (one per line; supports <code>term=custom_bopomofo</code> overrides, <code>#</code> for comments)
               </span>
               <div style={{ display: 'flex', gap: 6 }}>
                 <input
@@ -198,7 +198,7 @@ export function SensitiveFilterSettings({
                   disabled={busy}
                   onClick={() => fileInputRef.current?.click()}
                 >
-                  导入 .txt
+                  Import .txt
                 </button>
                 <button
                   type="button"
@@ -206,7 +206,7 @@ export function SensitiveFilterSettings({
                   disabled={!customDraft.trim()}
                   onClick={handleExportTxt}
                 >
-                  导出 .txt
+                  Export .txt
                 </button>
               </div>
             </div>
@@ -214,20 +214,20 @@ export function SensitiveFilterSettings({
               rows={4}
               value={customDraft}
               onChange={(e) => setCustomDraft(e.target.value)}
-              placeholder={'# 每行一词，支持原词=注音覆写多音字：\n自定义词\n重逢=ㄔㄨㄥˊ ㄈㄥˊ'}
+              placeholder={'# One term per line; use term=bopomofo for polyphone overrides:\ncustom_term\n重逢=ㄔㄨㄥˊ ㄈㄥˊ'}
               style={{ width: '100%', boxSizing: 'border-box', fontFamily: 'monospace', fontSize: 12 }}
             />
           </div>
 
           <div>
             <div className="muted" style={{ fontSize: 12, marginBottom: 4 }}>
-              排除白名单（豁免内置词库中不想被过滤的字词，每行一词）
+              Exclude allowlist (exempt terms from the built-in list, one per line)
             </div>
             <textarea
               rows={2}
               value={excludeDraft}
               onChange={(e) => setExcludeDraft(e.target.value)}
-              placeholder={'裸\n乳'}
+              placeholder={'# One term per line to exempt'}
               style={{ width: '100%', boxSizing: 'border-box', fontFamily: 'monospace', fontSize: 12 }}
             />
           </div>
@@ -240,11 +240,11 @@ export function SensitiveFilterSettings({
               onClick={() =>
                 void applyPatch(
                   { customWordsText: customDraft, excludeWordsText: excludeDraft },
-                  '敏感词表与白名单已保存',
+                  'Sensitive word list and allowlist saved',
                 )
               }
             >
-              {busy ? '保存中…' : hasUnsavedText ? '保存词表修改' : '词表已保存'}
+              {busy ? 'Saving…' : hasUnsavedText ? 'Save Word Lists' : 'Saved'}
             </button>
           </div>
 
@@ -258,21 +258,21 @@ export function SensitiveFilterSettings({
             }}
           >
             <div className="row" style={{ justifyContent: 'space-between' }}>
-              <span className="muted" style={{ fontSize: 12 }}>实时注音转换测试</span>
+              <span className="muted" style={{ fontSize: 12 }}>Live Conversion Preview</span>
               <button
                 type="button"
                 className="btn btn-xs"
                 disabled={previewing || !previewInput.trim()}
                 onClick={() => void runPreview()}
               >
-                {previewing ? '转换中…' : '测试转换'}
+                {previewing ? 'Converting…' : 'Test Conversion'}
               </button>
             </div>
             <textarea
               rows={2}
               value={previewInput}
               onChange={(e) => setPreviewInput(e.target.value)}
-              placeholder="输入任意测试句子，检查敏感词转台湾注音的效果…"
+              placeholder="Enter sample text to preview Bopomofo conversion…"
               style={{ width: '100%', boxSizing: 'border-box', fontSize: 12 }}
             />
             {previewRes && (
@@ -290,10 +290,10 @@ export function SensitiveFilterSettings({
                   {previewRes.filteredText}
                 </div>
                 <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>
-                  生效词条：{previewRes.activeWordCount}（内置 {previewRes.builtInCount}） · 本次命中：
-                  {previewRes.hitCount} 处
+                  Active entries: {previewRes.activeWordCount} (built-in {previewRes.builtInCount}) · Hits: {' '}
+                  {previewRes.hitCount}
                   {previewRes.matchedWords.length > 0
-                    ? `（${previewRes.matchedWords.join('、')}）`
+                    ? ` (${previewRes.matchedWords.join(', ')})`
                     : ''}
                 </div>
               </div>

@@ -2,10 +2,18 @@ import { isDirectMain } from './is-direct-main.js';
 import { activePersonaSignature, readTurnPersona } from '../core/user-personas.js';
 import { formatTurnHandoff, formatWriterDispatch } from '../core/story-turn-handoff.js';
 import { TavernStorage } from '../core/storage.js';
-import { assembleSessionStart, splitIntoInjectChunks } from '../core/prompt-assembler.js';
+import {
+  assembleSessionStart,
+  splitIntoInjectChunks,
+  type HistoryBuilder,
+  type HistoryItemsBuilder,
+} from '../core/prompt-assembler.js';
+import { evaluateMacros } from '../core/macro-engine.js';
+import { resolveStackedLorebooks } from '../core/lorebook-engine.js';
+import { stripThinkingBlocks } from '../core/thinking-utils.js';
 import { hasEjsInAssets, initEjsSandbox } from '../core/ejs-engine.js';
 import { resolveRegexScripts } from '../core/regex-engine.js';
-import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
+import { StoryLogStore, resolveStoryKey, visibleTurnsForContext } from '../core/story-log.js';
 import {
   mergeChatAnalysisLorebooks,
   resolveActiveOpeningGreeting,
@@ -28,6 +36,7 @@ import {
   resolveTableDatabaseConfig,
   type Lorebook,
   type ScriptInjectedPrompt,
+  type StoryTurn,
 } from '../core/types.js';
 
 export interface SessionStartInput {
@@ -67,9 +76,14 @@ export function handleSessionStart(
   }
 
   const preset = config.activePresetId ? storage.getPreset(config.activePresetId) : null;
-  const lorebooks: Lorebook[] = config.activeLorebookIds
-    .map((id) => storage.getLorebook(id))
-    .filter((b): b is Lorebook => b !== null);
+  const activeSlotEarly = config.activeChatSlots?.[card.id] || 'default';
+  const storyKeyEarly = resolveStoryKey(card.id, activeSlotEarly);
+  const { lorebooks, bookSources } = resolveStackedLorebooks({
+    card,
+    config,
+    storyKey: storyKeyEarly,
+    getLorebook: (id) => storage.getLorebook(id),
+  });
 
   const convId = payload.conversationId || 'default';
   const session = storage.getSession(convId);
@@ -278,12 +292,15 @@ export function handleSessionStart(
   const tableDbCoveredOrdinal = tableDbTakeoverActive
     ? getEffectiveDbBoundaryOrdinal(tableDbState)
     : 0;
-  const hasOpeningGreeting = Boolean(
-    resolveActiveOpeningGreeting(card, config.activeGreetingIndices?.[storyKeyForAnalysis] ?? 0),
+  const openingRawText = resolveActiveOpeningGreeting(
+    card,
+    config.activeGreetingIndices?.[storyKeyForAnalysis] ?? 0,
   );
+  const hasOpeningGreeting = Boolean(openingRawText);
+  const greetingHidden = Boolean(config.hiddenGreetings?.[storyKeyForAnalysis]);
 
   // Always auto-resume existing story turns for the active card (or pending fork if staged)
-  let resumedStoryBlock = '';
+  let historyTurns: StoryTurn[] = [];
   const recentTurnTexts: string[] = [];
   const storyLog = new StoryLogStore(storage.rootDir);
   const activeRegexScripts = resolveRegexScripts(storage.getGlobalRegexScripts(), preset, card);
@@ -297,45 +314,44 @@ export function handleSessionStart(
     if (pendingFork.statData) {
       session.statData = { ...pendingFork.statData };
     }
-    for (const t of pendingFork.turns.slice(-6)) {
-      if (t.userMessage) recentTurnTexts.push(t.userMessage);
-      if (t.narrative) recentTurnTexts.push(t.narrative);
-    }
-    resumedStoryBlock = storyLog.formatForForkResume(
-      pendingFork.turns,
-      card.name,
-      config.legacyUserName || config.userName || 'User',
-      {
-        maxContextTokens: 150_000,
-        memoryPlugin: config.memoryPlugin,
-        tableDbTakeoverActive,
-        tableDbCoveredOrdinal,
-        hasOpeningGreeting,
-      },
-      activeRegexScripts,
-    );
+    historyTurns = pendingFork.turns;
   } else {
-    const existingTurns = storyLog.readTurns(storyKeyForAnalysis);
-    if (existingTurns.length > 0) {
-      for (const t of existingTurns.slice(-6)) {
-        if (t.userMessage) recentTurnTexts.push(t.userMessage);
-        if (t.narrative) recentTurnTexts.push(t.narrative);
-      }
-      resumedStoryBlock = storyLog.formatForForkResume(
-        existingTurns,
-        card.name,
-        config.legacyUserName || config.userName || 'User',
-        {
-          maxContextTokens: 150_000,
-          memoryPlugin: config.memoryPlugin,
-          tableDbTakeoverActive,
-          tableDbCoveredOrdinal,
-          hasOpeningGreeting,
-        },
-        activeRegexScripts,
-      );
+    historyTurns = storyLog.readTurns(storyKeyForAnalysis);
+  }
+  // Hidden messages (/hide) are excluded from World Info scanning as well as from AI context
+  const includeNames = config.worldInfoSettings?.includeNames !== false;
+  const wiScanWindow = Math.max(
+    12,
+    config.worldInfoSettings?.scanDepth ?? 5,
+    config.worldInfoSettings?.maxDepth ?? 0,
+  );
+  const visHist = visibleTurnsForContext(historyTurns);
+  for (const t of visHist.slice(-wiScanWindow)) {
+    if (t.userMessage) {
+      const speaker = t.userName || config.userName || 'User';
+      recentTurnTexts.push(includeNames ? `${speaker}: ${t.userMessage}` : t.userMessage);
+    }
+    if (!t.userOnly && t.narrative) {
+      const cleaned = stripThinkingBlocks(t.narrative);
+      recentTurnTexts.push(includeNames ? `${card.name}: ${cleaned}` : cleaned);
     }
   }
+  const historyBuilder: HistoryBuilder | undefined =
+    historyTurns.length > 0
+      ? (budgetTokens, opts) =>
+          storyLog.formatForForkResume(
+            historyTurns,
+            card.name,
+            config.legacyUserName || config.userName || 'User',
+            {
+              // Strictly controlled by Context Size (tokens) and manual /hide state (no sliding-window message truncation)
+              maxContextTokens: budgetTokens,
+              hasOpeningGreeting,
+              namesBehavior: opts.namesBehavior,
+            },
+            activeRegexScripts,
+          )
+      : undefined;
   if (pendingDirectorInput) {
     recentTurnTexts.push(pendingDirectorInput);
   }
@@ -354,19 +370,62 @@ export function handleSessionStart(
       ? { ...card, embeddedLorebook: mergedBooks.embeddedLorebook }
       : card;
 
+  const userName = config.userName || 'User';
+  const renderedOpening = openingRawText
+    ? evaluateMacros(openingRawText, {
+        char: card.name,
+        user: userName,
+        persona: config.userPersona,
+        scenario: card.scenario,
+        vars: { ...(session.variables ?? {}) },
+        statData: session.statData,
+      }).trim()
+    : '';
+  const historyItemsBuilder: HistoryItemsBuilder = (budgetTokens, opts) =>
+    storyLog.collectBudgetedHistoryItems(
+      historyTurns,
+      card.name,
+      config.legacyUserName || userName,
+      {
+        maxContextTokens: budgetTokens,
+        namesBehavior: opts.namesBehavior,
+        hasOpening: hasOpeningGreeting,
+        openingText: renderedOpening,
+        greetingHidden,
+      },
+      activeRegexScripts,
+    );
+
+  const branchNotebook = storage.getBranchLoreNotebook(storyKeyForAnalysis);
   const bundle = assembleSessionStart({
-    config,
+    config: { ...config, memoryPlugin: undefined },
     card: effectiveCard,
     preset,
     lorebooks: effectiveLorebooks,
     session,
-    resumedStoryBlock,
+    historyBuilder,
+    historyItemsBuilder,
+    greetingHidden,
     recentTurnTexts,
     currentUserInput: pendingDirectorInput || undefined,
     scriptInjectedPrompts,
     plotPlanText: pendingPlotPlan?.planText,
+    loreNotebookText: branchNotebook.content,
     tableDbEnabled: tableDbEnabled && Boolean(tableDbLorebook),
+    bookSources,
   });
+
+  session.lorebookTimedState = bundle.nextLorebookTimedState;
+
+  // Persist pending prompt snapshot so commitStoryTurn attaches the exact sent prompt to the new reply
+  try {
+    storage.savePendingPromptSnapshot(storyKeyForAnalysis, {
+      ...bundle.promptSnapshot,
+      model: payload.modelName || 'Antigravity Native',
+    });
+  } catch {
+    // non-fatal best-effort snapshot capture
+  }
 
   session.variables = bundle.variables;
   session.statData = bundle.statData;
@@ -401,8 +460,11 @@ export function handleSessionStart(
   const plainTextStopMode =
     (config.writerCommitMode ?? 'plain_text_stop_hook') === 'plain_text_stop_hook' &&
     Boolean(session.isWriterSubagent);
+  const webSearchPermitted = Boolean(bundle.tokenReport.settings.enableWebSearch);
   const handoff = plainTextStopMode
-    ? '[Plain-Text Stop-Hook Delivery Mode Active] Override any default instruction to call `story_commit_turn`. Do NOT call `story_commit_turn` or any other tool in this turn. Keep internal thinking brief (key outline only) and output the complete story turn—including all preset/card tags, `<update>`, `<StatusPlaceHolderImpl/>`, `<memory_summary>`, and prose—directly as normal plain-text assistant output. A local Stop hook will automatically commit your reply to the side-pane and prompt you for a 1-line receipt.'
+    ? webSearchPermitted
+      ? '[Plain-Text Stop-Hook Delivery Mode + Web Search Permitted] Override any default instruction to call `story_commit_turn`. Do NOT call `story_commit_turn` or ANY PC file, edit, or terminal tools. ONLY `search_web` is permitted if you genuinely need broad canon verification for an uncertain arc/volume. Keep internal thinking brief and output the complete story turn—including `<think>...</think>`, preset/card tags, `<update>`, `<StatusPlaceHolderImpl/>`, `<memory_summary>`, optional `<scratchpad_update>`, and prose—directly as normal plain-text assistant output. A local Stop hook will automatically commit your reply and prompt you for a 1-line receipt.'
+      : '[Plain-Text Stop-Hook Delivery Mode Active] Override any default instruction to call `story_commit_turn`. Do NOT call `story_commit_turn`, `search_web`, or any other tool in this turn (strict zero-tool single-pass mode). Keep internal thinking brief (key outline only) and output the complete story turn—including all preset/card tags, `<update>`, `<StatusPlaceHolderImpl/>`, `<memory_summary>`, optional `<scratchpad_update>`, and prose—directly as normal plain-text assistant output. A local Stop hook will automatically commit your reply to the side-pane and prompt you for a 1-line receipt.'
     : turnId
       ? hostBoundWriter
         ? `The host normally attaches this turn ID. Omit it on the first tool call. Only if the hook was unavailable and this exact turn is still active, use its fixed fallback: ${turnId}. Do not retry a stale reply.`
@@ -429,9 +491,14 @@ async function warmupEjsIfNeeded(storage: TavernStorage): Promise<void> {
   const card = storage.getCard(config.activeCardId);
   if (!card) return;
   const preset = config.activePresetId ? storage.getPreset(config.activePresetId) : null;
-  const lorebooks: Lorebook[] = config.activeLorebookIds
-    .map((id) => storage.getLorebook(id))
-    .filter((b): b is Lorebook => b !== null);
+  const activeSlotEarly = config.activeChatSlots?.[card.id] || 'default';
+  const storyKeyEarly = resolveStoryKey(card.id, activeSlotEarly);
+  const { lorebooks, bookSources } = resolveStackedLorebooks({
+    card,
+    config,
+    storyKey: storyKeyEarly,
+    getLorebook: (id) => storage.getLorebook(id),
+  });
   if (hasEjsInAssets(card, preset, lorebooks)) {
     await initEjsSandbox();
   }

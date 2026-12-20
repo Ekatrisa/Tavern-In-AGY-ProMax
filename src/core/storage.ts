@@ -6,9 +6,11 @@ import {
   extractTavernHelperScripts,
   mergeTavernHelperScripts,
 } from './card-parser.js';
+import { migrateLorebookV3Extensions } from './lorebook-engine.js';
 import {
   createDefaultConfig,
   createDefaultState,
+  type BranchLoreNotebook,
   type CharacterCard,
   type ImBridgeRuntimeState,
   type ImBridgeSecrets,
@@ -16,6 +18,7 @@ import {
   type PendingForkContext,
   type PeriodicAnalyzerSecrets,
   type Preset,
+  type PromptSnapshot,
   type RegexScript,
   type SessionRuntime,
   type SessionSnapshot,
@@ -268,13 +271,27 @@ export class TavernStorage {
   }
 
   // --- Character Cards ---
+  private migrateCard(raw: CharacterCard): CharacterCard {
+    const card = hydrateLegacyCardHelperScripts(raw);
+    if (!card.embeddedLorebook) return card;
+    const { book, changed } = migrateLorebookV3Extensions(card.embeddedLorebook);
+    if (!changed) return card;
+    const migrated: CharacterCard = { ...card, embeddedLorebook: book };
+    try {
+      this.saveCard(migrated);
+    } catch {
+      // Read-only or transient write failure still returns the migrated in-memory card
+    }
+    return migrated;
+  }
+
   listCards(): CharacterCard[] {
-    return this.listCollection<CharacterCard>('cards').map(hydrateLegacyCardHelperScripts);
+    return this.listCollection<CharacterCard>('cards').map((card) => this.migrateCard(card));
   }
 
   getCard(id: string): CharacterCard | null {
     const card = this.readJsonCached<CharacterCard>(this.subPath('cards', `${safeId(id)}.json`));
-    return card ? hydrateLegacyCardHelperScripts(card) : null;
+    return card ? this.migrateCard(card) : null;
   }
 
   saveCard(card: CharacterCard): CharacterCard {
@@ -374,12 +391,24 @@ export class TavernStorage {
   }
 
   // --- Lorebooks ---
+  private migrateLorebook(book: Lorebook): Lorebook {
+    const { book: next, changed } = migrateLorebookV3Extensions(book);
+    if (!changed) return book;
+    try {
+      this.saveLorebook(next);
+    } catch {
+      // ignore
+    }
+    return next;
+  }
+
   listLorebooks(): Lorebook[] {
-    return this.listCollection<Lorebook>('lorebooks');
+    return this.listCollection<Lorebook>('lorebooks').map((b) => this.migrateLorebook(b));
   }
 
   getLorebook(id: string): Lorebook | null {
-    return this.readJsonCached<Lorebook>(this.subPath('lorebooks', `${safeId(id)}.json`));
+    const book = this.readJsonCached<Lorebook>(this.subPath('lorebooks', `${safeId(id)}.json`));
+    return book ? this.migrateLorebook(book) : null;
   }
 
   saveLorebook(book: Lorebook): Lorebook {
@@ -626,6 +655,131 @@ export class TavernStorage {
 
   deleteStoryTableDatabase(storyKey: string): void {
     const p = this.subPath('table-db', `${safeId(storyKey)}.json`);
+    if (!fs.existsSync(p)) return;
+    try {
+      fs.unlinkSync(p);
+    } finally {
+      this.invalidateCache(p);
+    }
+  }
+
+  // --- Per-Turn Prompt Snapshots (`prompt-snapshots/<storyKey>/<turnId>.json`) ---
+  private promptSnapshotDir(storyKey: string): string {
+    return this.subPath('prompt-snapshots', safeId(storyKey));
+  }
+
+  private promptSnapshotPath(storyKey: string, turnId: string): string {
+    return path.join(this.promptSnapshotDir(storyKey), `${safeId(turnId)}.json`);
+  }
+
+  savePromptSnapshot(
+    storyKey: string,
+    turnId: string,
+    snapshot: PromptSnapshot,
+    swipeIndex?: number,
+  ): void {
+    const p = this.promptSnapshotPath(storyKey, turnId);
+    const existing = readJsonSafe<{ snapshot?: PromptSnapshot; swipes?: Record<string, PromptSnapshot> }>(p) ?? {};
+    const next: { snapshot: PromptSnapshot; swipes?: Record<string, PromptSnapshot> } = {
+      snapshot,
+      ...(existing.swipes ? { swipes: { ...existing.swipes } } : {}),
+    };
+    if (typeof swipeIndex === 'number' && Number.isFinite(swipeIndex) && swipeIndex >= 0) {
+      next.swipes = { ...(next.swipes ?? {}), [String(swipeIndex)]: snapshot };
+    }
+    writeJsonAtomic(p, next);
+  }
+
+  getPromptSnapshot(storyKey: string, turnId: string, swipeIndex?: number): PromptSnapshot | null {
+    const p = this.promptSnapshotPath(storyKey, turnId);
+    const data = readJsonSafe<{ snapshot?: PromptSnapshot; swipes?: Record<string, PromptSnapshot> }>(p);
+    if (!data) return null;
+    if (typeof swipeIndex === 'number' && data.swipes && data.swipes[String(swipeIndex)]) {
+      return data.swipes[String(swipeIndex)];
+    }
+    return data.snapshot ?? null;
+  }
+
+  hasPromptSnapshot(storyKey: string, turnId: string): boolean {
+    return fs.existsSync(this.promptSnapshotPath(storyKey, turnId));
+  }
+
+  savePendingPromptSnapshot(storyKey: string, snapshot: PromptSnapshot): void {
+    const p = path.join(this.promptSnapshotDir(storyKey), '_pending.json');
+    writeJsonAtomic(p, { savedAt: Date.now(), snapshot });
+  }
+
+  consumePendingPromptSnapshot(storyKey: string, maxAgeMs = 600_000): PromptSnapshot | null {
+    const p = path.join(this.promptSnapshotDir(storyKey), '_pending.json');
+    const data = readJsonSafe<{ savedAt?: number; snapshot?: PromptSnapshot }>(p);
+    try {
+      if (fs.existsSync(p)) fs.unlinkSync(p);
+    } catch {
+      // ignore cleanup error
+    }
+    if (!data?.snapshot) return null;
+    if (typeof data.savedAt === 'number' && Date.now() - data.savedAt > maxAgeMs) return null;
+    return data.snapshot;
+  }
+
+  copyPromptSnapshots(fromStoryKey: string, toStoryKey: string, turnIds: string[]): number {
+    let copied = 0;
+    const targetDir = this.promptSnapshotDir(toStoryKey);
+    for (const turnId of turnIds) {
+      const src = this.promptSnapshotPath(fromStoryKey, turnId);
+      if (!fs.existsSync(src)) continue;
+      ensureDir(targetDir);
+      const dst = this.promptSnapshotPath(toStoryKey, turnId);
+      fs.copyFileSync(src, dst);
+      copied += 1;
+    }
+    return copied;
+  }
+
+  deletePromptSnapshots(storyKey: string): void {
+    const dir = this.promptSnapshotDir(storyKey);
+    if (!fs.existsSync(dir)) return;
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup error
+    }
+  }
+
+  // --- Branch-Scoped AI Lore Notebook (`lore-notebooks/<storyKey>.json`) ---
+  getBranchLoreNotebook(storyKey: string): BranchLoreNotebook {
+    const found = this.readJsonCached<BranchLoreNotebook>(
+      this.subPath('lore-notebooks', `${safeId(storyKey)}.json`),
+    );
+    return found ? { content: String(found.content ?? ''), updatedAt: found.updatedAt, lastUpdatedMessageId: found.lastUpdatedMessageId } : { content: '' };
+  }
+
+  saveBranchLoreNotebook(storyKey: string, notebook: BranchLoreNotebook): BranchLoreNotebook {
+    const p = this.subPath('lore-notebooks', `${safeId(storyKey)}.json`);
+    const normalized: BranchLoreNotebook = {
+      content: String(notebook.content ?? ''),
+      updatedAt: notebook.updatedAt ?? new Date().toISOString(),
+      ...(typeof notebook.lastUpdatedMessageId === 'number' ? { lastUpdatedMessageId: notebook.lastUpdatedMessageId } : {}),
+    };
+    try {
+      writeJsonAtomic(p, normalized);
+    } finally {
+      this.invalidateCache(p);
+    }
+    return normalized;
+  }
+
+  copyBranchLoreNotebook(fromStoryKey: string, toStoryKey: string): void {
+    const src = this.subPath('lore-notebooks', `${safeId(fromStoryKey)}.json`);
+    if (!fs.existsSync(src)) return;
+    const existing = this.getBranchLoreNotebook(fromStoryKey);
+    if (existing.content.trim() || existing.updatedAt) {
+      this.saveBranchLoreNotebook(toStoryKey, { ...existing });
+    }
+  }
+
+  deleteBranchLoreNotebook(storyKey: string): void {
+    const p = this.subPath('lore-notebooks', `${safeId(storyKey)}.json`);
     if (!fs.existsSync(p)) return;
     try {
       fs.unlinkSync(p);

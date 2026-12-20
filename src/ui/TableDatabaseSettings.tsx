@@ -155,8 +155,8 @@ export function TableDatabaseSettings({
 
   const executorLabel =
     status?.sharedExecutor === 'external_api'
-      ? `外部副模型 API (${status.sharedExternalApi.model || '未填模型'})`
-      : `AGY 子智能体 (${status?.sharedSubagentModel || 'flash'} 档)`;
+      ? `External Aux API (${status.sharedExternalApi.model || 'Model unset'})`
+      : `AGY Subagent (${status?.sharedSubagentModel || 'flash'})`;
 
   const externalIncomplete =
     status?.sharedExecutor === 'external_api' &&
@@ -169,9 +169,9 @@ export function TableDatabaseSettings({
         <div className="card-box">
           <div className="row" style={{ alignItems: 'center' }}>
             <div>
-              <strong>🎬 前置剧情规划（QRF 两阶段导演）</strong>
+              <strong>🎬 Pre-Turn Plot Planner (QRF Two-Stage Director)</strong>
               <div className="muted" style={{ marginTop: 2 }}>
-                写手落笔前先由轻量模型生成 <code>&lt;plot&gt;</code> 推进提纲；若结构化数据库已开启，可自动点名 <code>AM000x</code> 纪要并临时提权为蓝灯回溯。可独立开关，关闭零开销。
+                Generates a <code>&lt;plot&gt;</code> outline via a lightweight model before the writer responds. When Table Database is enabled, it can also recall <code>AM000x</code> chronicle entries as temporary Constant (Blue) lore. Independent toggle with zero overhead when off.
               </div>
             </div>
             <button
@@ -183,7 +183,7 @@ export function TableDatabaseSettings({
                 )
               }
             >
-              {plotCfg.enabled ? (directorOff ? '⚠ 已开（待启导演）' : '● 已开启') : '○ 已关闭'}
+              {plotCfg.enabled ? (directorOff ? '⚠ On (Director Off)' : '● Enabled') : '○ Disabled'}
             </button>
           </div>
 
@@ -201,7 +201,7 @@ export function TableDatabaseSettings({
                 gap: 8,
               }}
             >
-              <span>⚠ 前置剧情规划仅在「单窗口导演模式」下生效，当前导演模式已关闭。</span>
+              <span>⚠ Plot Planner only runs in Single-Window Director Mode, which is currently disabled.</span>
               <button
                 className="btn btn-xs btn-primary"
                 disabled={busy}
@@ -211,19 +211,19 @@ export function TableDatabaseSettings({
                   )
                 }
               >
-                一键开启导演模式并启用 QRF
+                Enable Director Mode &amp; QRF
               </button>
             </div>
           )}
 
           <div className="mem-stats-bar" style={{ marginTop: 8 }}>
-            <span>共享后台执行器：<strong>{executorLabel}</strong></span>
-            <span>关联记忆库：<strong>{dbCfg.enabled ? '已接入（含纪要索引）' : '未开启（独立纯剧情规划）'}</strong></span>
+            <span>Shared Executor: <strong>{executorLabel}</strong></span>
+            <span>Memory DB: <strong>{dbCfg.enabled ? 'Connected (with Chronicle Index)' : 'Off (Standalone Plot Planning)'}</strong></span>
           </div>
 
           {externalIncomplete && (
             <div className="muted" style={{ marginTop: 6, color: '#b45309', fontSize: 12 }}>
-              ⚠ 共享执行器已设为外部副模型 API，但尚未在「状态与设置 → 后台周期档案分析」填写完整 API 地址/模型名（运行期将安全降级跳过）。
+              ⚠ Shared executor is set to External Aux API, but API URL / Model is incomplete under State &amp; Settings → Periodic Archive Analyzer (will safely skip at runtime).
             </div>
           )}
         </div>
@@ -231,8 +231,8 @@ export function TableDatabaseSettings({
         <div className="card-box">
           <div className="row" style={{ alignItems: 'center', marginBottom: 8 }}>
             <div>
-              <strong>规划参考近几轮剧情</strong>
-              <div className="muted">传给规划模型的近期正文轮数（1-30，默认 6）</div>
+              <strong>Recent Context Turns</strong>
+              <div className="muted">Recent story turns sent to the planner model (1–30, default 6)</div>
             </div>
             <div className="row-actions" style={{ gap: 6 }}>
               {[4, 6, 10, 15].map((n) => (
@@ -242,7 +242,7 @@ export function TableDatabaseSettings({
                   disabled={busy}
                   onClick={() => void runAction(() => onSaveConfig({ plotPlanner: { contextTurns: n } }))}
                 >
-                  {n} 轮
+                  {n} turns
                 </button>
               ))}
             </div>
@@ -260,7 +260,7 @@ export function TableDatabaseSettings({
                   )
                 }
               />
-              附带结构化数据库概览与纪要索引（TableDB 开启时）
+              Include Table DB overview &amp; chronicle index (when Table DB is enabled)
             </label>
             <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
               <input
@@ -273,16 +273,16 @@ export function TableDatabaseSettings({
                   )
                 }
               />
-              自动解析 &lt;recall&gt; 中的 AM 编码并临时提权蓝灯
+              Auto-parse AM codes in &lt;recall&gt; and boost to Constant (Blue)
             </label>
           </div>
 
           {status?.sharedExecutor === 'external_api' && (
             <div className="row" style={{ gap: 6, marginBottom: 10 }}>
-              <span className="muted" style={{ fontSize: 12, minWidth: 96 }}>独立模型覆盖</span>
+              <span className="muted" style={{ fontSize: 12, minWidth: 96 }}>Model Override</span>
               <input
                 className="input"
-                placeholder="留空则复用共享外部副模型"
+                placeholder="Leave blank to reuse shared external aux model"
                 value={plotModelOverrideDraft}
                 onChange={(e) => setPlotModelOverrideDraft(e.currentTarget.value)}
               />
@@ -295,14 +295,14 @@ export function TableDatabaseSettings({
                   )
                 }
               >
-                保存
+                Save
               </button>
             </div>
           )}
 
           <div>
             <div className="row" style={{ marginBottom: 4 }}>
-              <strong style={{ fontSize: 12 }}>自定义规划导演提示词（留空使用内置标准模板）</strong>
+              <strong style={{ fontSize: 12 }}>Custom Planner Prompt (leave blank for built-in default)</strong>
               <button
                 className="btn btn-xs btn-primary"
                 disabled={busy}
@@ -312,13 +312,13 @@ export function TableDatabaseSettings({
                   )
                 }
               >
-                保存提示词
+                Save Prompt
               </button>
             </div>
             <textarea
               className="input"
               rows={4}
-              placeholder="留空即使用默认 QRF 剧情规划指令（输出 <plot>...</plot> 及按需 <recall>AM000x</recall>）"
+              placeholder="Leave blank to use the default QRF plot planning prompt (outputs <plot>...</plot> and optional <recall>AM000x</recall>)"
               value={plotPromptDraft}
               onChange={(e) => setPlotPromptDraft(e.currentTarget.value)}
             />
@@ -357,9 +357,9 @@ export function TableDatabaseSettings({
       <div className="card-box">
         <div className="row" style={{ alignItems: 'center' }}>
           <div>
-            <strong>🗄️ 结构化记忆数据库（shujuku 模板兼容）</strong>
+            <strong>🗄️ Structured Table Database (shujuku Compatible)</strong>
             <div className="muted" style={{ marginTop: 2 }}>
-              多表增量填表 + 行锁 + 逐楼快照随撤回回滚 + 蓝灯核心表/纪要索引 &amp; 绿灯按行关键词世界书投影；自动作为上层 RUBY 周期分析的底层记忆数据源。
+              Multi-sheet incremental table updates, row locks, per-message rollback snapshots, and Constant (Blue) / Keyword (Green) World Info projection. Automatically serves as the memory source for RUBY periodic analysis.
             </div>
           </div>
           <button
@@ -369,22 +369,22 @@ export function TableDatabaseSettings({
               void runAction(() => onSaveConfig({ tableDatabase: { enabled: !dbCfg.enabled } }))
             }
           >
-            {dbCfg.enabled ? '● 总开关：已开启' : '○ 总开关：已关闭'}
+            {dbCfg.enabled ? '● Master Toggle: On' : '○ Master Toggle: Off'}
           </button>
         </div>
 
         <div className="mem-stats-bar" style={{ marginTop: 8 }}>
-          <span>模板：<strong>{status?.templateName || '默认 8 表记忆模板'}</strong>（{sheets.length} 表）</span>
-          <span>已入库前沿：<strong>第 #{status?.effectiveBoundaryOrdinal ?? 0} 楼</strong></span>
-          <span>执行器：<strong>{executorLabel}</strong></span>
+          <span>Template: <strong>{status?.templateName || 'Default 8-Sheet Memory Template'}</strong> ({sheets.length} sheets)</span>
+          <span>Synced up to: <strong>Message #{status?.effectiveBoundaryOrdinal ?? 0}</strong></span>
+          <span>Executor: <strong>{executorLabel}</strong></span>
           {(status?.pendingTableDbJobs ?? 0) > 0 && (
-            <span>待执行队列：<strong>{status?.pendingTableDbJobs} 组</strong></span>
+            <span>Queued: <strong>{status?.pendingTableDbJobs}</strong></span>
           )}
         </div>
 
         {status?.directorMode === false && status?.sharedExecutor === 'subagent' && dbCfg.enabled && (
           <div className="muted" style={{ marginTop: 6, color: '#b45309', fontSize: 12 }}>
-            ⚠ 当前为非导演模式且执行器为子智能体：自动填表需开启「单窗口导演模式」或在「状态与设置」切换为外部副模型 API（仍支持下方手动触发）。
+            ⚠ Director Mode is off with Subagent executor: auto-updates require Single-Window Director Mode or switching to External Aux API in State &amp; Settings (manual runs below still work).
           </div>
         )}
 
@@ -394,14 +394,14 @@ export function TableDatabaseSettings({
             disabled={busy}
             onClick={() => void runAction(() => onRunFill())}
           >
-            ▶ 立即手动填表
+            ▶ Run Table Update Now
           </button>
           <button
             className="btn btn-xs"
             disabled={busy}
             onClick={() => setShowConfigBox((v) => !v)}
           >
-            ⚙ 填表与蓝灯参数
+            ⚙ Update &amp; Blue-Light Params
           </button>
           <button
             className="btn btn-xs"
@@ -414,28 +414,28 @@ export function TableDatabaseSettings({
               });
             }}
           >
-            📥 导入 shujuku 模板
+            📥 Import shujuku Template
           </button>
           <button
             className="btn btn-xs"
             disabled={busy}
             onClick={() => void runAction(async () => { await handleExportDownload(false); })}
           >
-            📤 导出模板
+            📤 Export Template
           </button>
           <button
             className="btn btn-xs"
             disabled={busy}
             onClick={() => void runAction(async () => { await handleExportDownload(true); })}
           >
-            📤 导出含数据
+            📤 Export w/ Data
           </button>
           <button
             className="btn btn-xs"
             disabled={busy}
             onClick={() => void runAction(onRefresh)}
           >
-            ↻ 刷新
+            ↻ Refresh
           </button>
         </div>
 
@@ -453,7 +453,7 @@ export function TableDatabaseSettings({
           >
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center' }}>
               <label>
-                更新频率(楼):
+                Update Freq (messages):
                 <input
                   type="number"
                   min={1}
@@ -477,7 +477,7 @@ export function TableDatabaseSettings({
                 />
               </label>
               <label>
-                批处理大小(楼):
+                Batch Size (messages):
                 <input
                   type="number"
                   min={1}
@@ -501,7 +501,7 @@ export function TableDatabaseSettings({
                 />
               </label>
               <label>
-                跳楼延迟(楼):
+                Skip Delay (messages):
                 <input
                   type="number"
                   min={0}
@@ -525,7 +525,7 @@ export function TableDatabaseSettings({
                 />
               </label>
               <label>
-                近期纪要蓝灯(条):
+                Recent Blue Chronicles:
                 <input
                   type="number"
                   min={0}
@@ -561,15 +561,15 @@ export function TableDatabaseSettings({
                     )
                   }
                 />
-                纪要 AM 编码顺延保护
+                Protect sequential AM chronicle codes
               </label>
             </div>
             {status?.sharedExecutor === 'external_api' && (
               <div className="row" style={{ gap: 6 }}>
-                <span className="muted">独立模型覆盖:</span>
+                <span className="muted">Model Override:</span>
                 <input
                   className="input"
-                  placeholder="留空复用共享外部副模型"
+                  placeholder="Leave blank to reuse shared external aux model"
                   value={dbModelOverrideDraft}
                   onChange={(e) => setDbModelOverrideDraft(e.currentTarget.value)}
                 />
@@ -582,7 +582,7 @@ export function TableDatabaseSettings({
                     )
                   }
                 >
-                  保存
+                  Save
                 </button>
               </div>
             )}
@@ -603,12 +603,12 @@ export function TableDatabaseSettings({
             <div className="row" style={{ gap: 6 }}>
               <input
                 className="input"
-                placeholder="模板名称（可选）"
+                placeholder="Template name (optional)"
                 value={importNameDraft}
                 onChange={(e) => setImportNameDraft(e.currentTarget.value)}
               />
               <label className="btn btn-xs" style={{ cursor: 'pointer', whiteSpace: 'nowrap' }}>
-                选择 .json 文件
+                Choose .json File
                 <input
                   type="file"
                   accept=".json,application/json"
@@ -627,7 +627,7 @@ export function TableDatabaseSettings({
             <textarea
               className="input"
               rows={4}
-              placeholder="粘贴社区 shujuku 模板 JSON（支持标准对象或双层编码字符串）"
+              placeholder="Paste community shujuku template JSON (standard object or double-encoded string)"
               value={importDraft}
               onChange={(e) => setImportDraft(e.currentTarget.value)}
             />
@@ -646,10 +646,10 @@ export function TableDatabaseSettings({
                 onChange={(e) => setApplyTemplateToCurrent(e.currentTarget.checked)}
               />
               <span>
-                同时应用并重置当前存档的表格
+                Also apply and reset tables in the current branch
                 {hasExistingTableMemory
-                  ? `（⚠️ 会清空当前 ${existingDataRowCount} 行记忆、${existingLockCount} 条行锁与 ${existingSnapshotCount} 个快照）`
-                  : '（当前存档尚无表格记忆）'}
+                  ? ` (⚠️ Clears ${existingDataRowCount} rows, ${existingLockCount} locks, and ${existingSnapshotCount} snapshots)`
+                  : ' (no table data in current branch yet)'}
               </span>
             </label>
             <div className="row-actions" style={{ gap: 6 }}>
@@ -664,7 +664,7 @@ export function TableDatabaseSettings({
                   })
                 }
               >
-                {applyTemplateToCurrent ? '导入并覆盖当前存档' : '仅导入为新存档默认模板'}
+                {applyTemplateToCurrent ? 'Import & Overwrite Current Branch' : 'Import as Default for New Branches'}
               </button>
               <button
                 className="btn btn-xs"
@@ -676,7 +676,7 @@ export function TableDatabaseSettings({
                   })
                 }
               >
-                {applyTemplateToCurrent ? '恢复默认 8 表并清空当前表格' : '仅恢复新存档默认 8 表'}
+                {applyTemplateToCurrent ? 'Reset to Default 8 Sheets & Clear Current' : 'Reset Default for New Branches Only'}
               </button>
             </div>
           </div>
@@ -686,7 +686,7 @@ export function TableDatabaseSettings({
       {pendingOverwriteConfirm && (
         <dialog
           ref={overwriteConfirmDialog}
-          aria-label="确认覆盖当前存档表格记忆"
+          aria-label="Confirm Overwrite Current Branch Table Memory"
           className="card-box helper-notice"
           onCancel={(e) => {
             if (busy) e.preventDefault();
@@ -695,15 +695,15 @@ export function TableDatabaseSettings({
             if (!busy) setPendingOverwriteConfirm(null);
           }}
         >
-          <strong style={{ display: 'block', marginBottom: 8 }}>⚠️ 确认覆盖当前存档表格记忆</strong>
+          <strong style={{ display: 'block', marginBottom: 8 }}>⚠️ Confirm Overwriting Table Memory</strong>
           <p style={{ margin: '0 0 14px', lineHeight: 1.6 }}>
-            当前存档已积累 {existingDataRowCount} 行表格记忆
-            {existingLockCount > 0 ? `、${existingLockCount} 条行锁` : ''}
-            {existingSnapshotCount > 0 ? `、${existingSnapshotCount} 个回滚快照` : ''}。
+            The current branch has {existingDataRowCount} table rows
+            {existingLockCount > 0 ? `, ${existingLockCount} locked rows` : ''}
+            {existingSnapshotCount > 0 ? `, and ${existingSnapshotCount} rollback snapshots` : ''}.{' '}
             {pendingOverwriteConfirm.kind === 'reset'
-              ? '恢复内置默认 8 表并应用到当前存档'
-              : '导入新模板并应用到当前存档'}
-            将清空这些表格记忆且无法撤销（不会删除正文楼层）。确定继续吗？
+              ? 'Resetting to the built-in 8-sheet default'
+              : 'Importing and applying the new template'}{' '}
+            will permanently clear this table data (story chat messages will not be deleted). Continue?
           </p>
           <div className="row" style={{ justifyContent: 'flex-end', gap: 8 }}>
             <button
@@ -714,7 +714,7 @@ export function TableDatabaseSettings({
                 setPendingOverwriteConfirm(null);
               }}
             >
-              取消
+              Cancel
             </button>
             <button
               className="btn btn-danger"
@@ -727,7 +727,7 @@ export function TableDatabaseSettings({
                 setPendingOverwriteConfirm(null);
               }}
             >
-              {busy ? '正在应用...' : '确认清空并应用'}
+              {busy ? 'Applying…' : 'Clear & Apply'}
             </button>
           </div>
         </dialog>
@@ -757,11 +757,11 @@ export function TableDatabaseSettings({
 
           <div className="row" style={{ alignItems: 'center', marginBottom: 6 }}>
             <div className="muted" style={{ fontSize: 12 }}>
-              <strong>{activeSheet.name}</strong> · 导出：
+              <strong>{activeSheet.name}</strong> · Export:{' '}
               {activeSheet.exportConfig.enabled
-                ? `${activeSheet.exportConfig.entryType === 'keyword' ? '绿灯关键词' : '蓝灯常驻'}${activeSheet.exportConfig.splitByRow ? '（按行拆分）' : '（整表）'}`
-                : '汇总蓝灯数据表'}
-              {' · '}前沿：第 #{status?.lastProcessedOrdinalBySheet?.[activeSheet.uid] ?? 0} 楼
+                ? `${activeSheet.exportConfig.entryType === 'keyword' ? 'Keyword (Green)' : 'Constant (Blue)'}${activeSheet.exportConfig.splitByRow ? ' (Split by Row)' : ' (Full Sheet)'}`
+                : 'Aggregated Blue Table'}
+              {' · '}Synced: Message #{status?.lastProcessedOrdinalBySheet?.[activeSheet.uid] ?? 0}
             </div>
             <div className="row-actions" style={{ gap: 4 }}>
               <button
@@ -769,7 +769,7 @@ export function TableDatabaseSettings({
                 disabled={busy}
                 onClick={() => void runAction(() => onRunFill([activeSheet.uid]))}
               >
-                仅填此表
+                Update Sheet
               </button>
               <button
                 className="btn btn-xs"
@@ -784,7 +784,7 @@ export function TableDatabaseSettings({
                   )
                 }
               >
-                + 新增行
+                + Add Row
               </button>
               <button
                 className="btn btn-xs"
@@ -795,14 +795,14 @@ export function TableDatabaseSettings({
                   )
                 }
               >
-                清空
+                Clear
               </button>
             </div>
           </div>
 
           {dataRows.length === 0 ? (
             <div className="muted" style={{ fontSize: 12, padding: '8px 0' }}>
-              当前表暂无数据行（开始对话后自动填表，或点击「+ 新增行」/「立即手动填表」）。
+              No rows in this sheet yet (updates automatically during chat, or click "+ Add Row" / "Run Table Update Now").
             </div>
           ) : (
             <div style={{ overflowX: 'auto' }}>
@@ -829,7 +829,7 @@ export function TableDatabaseSettings({
                         {h}
                       </th>
                     ))}
-                    <th style={{ borderBottom: '1px solid var(--border)', padding: '4px 6px', textAlign: 'right' }}>操作</th>
+                    <th style={{ borderBottom: '1px solid var(--border)', padding: '4px 6px', textAlign: 'right' }}>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -896,10 +896,10 @@ export function TableDatabaseSettings({
                                   })
                                 }
                               >
-                                保存
+                                Save
                               </button>{' '}
                               <button className="btn btn-xs" onClick={() => setEditingRowIdx(null)}>
-                                取消
+                                Cancel
                               </button>
                             </>
                           ) : (
@@ -907,7 +907,7 @@ export function TableDatabaseSettings({
                               <button
                                 className="btn btn-xs"
                                 disabled={busy}
-                                title={locked ? '解锁行（允许 AI 更新）' : '锁定行（禁止 AI 修改/删除）'}
+                                title={locked ? 'Unlock row (allow AI updates)' : 'Lock row (prevent AI edits/deletion)'}
                                 onClick={() =>
                                   void runAction(() =>
                                     onMutateRow({
@@ -965,7 +965,7 @@ export function TableDatabaseSettings({
         <div className="card-box">
           {(status?.snapshotOrdinals?.length ?? 0) > 0 && (
             <div className="row" style={{ alignItems: 'center', marginBottom: 8 }}>
-              <strong style={{ fontSize: 12 }}>⏪ 按楼层快照回溯</strong>
+              <strong style={{ fontSize: 12 }}>⏪ Message Snapshot Rollback</strong>
               <select
                 className="input"
                 style={{ maxWidth: 200 }}
@@ -980,11 +980,11 @@ export function TableDatabaseSettings({
                   }
                 }}
               >
-                <option value="">— 选择历史快照楼层恢复 —</option>
-                <option value="0">清空并重置为空表</option>
+                <option value="">— Restore from message snapshot —</option>
+                <option value="0">Clear &amp; reset to empty tables</option>
                 {status!.snapshotOrdinals.map((ord) => (
                   <option key={ord} value={ord}>
-                    恢复至第 #{ord} 楼快照
+                    Restore snapshot at Message #{ord}
                   </option>
                 ))}
               </select>
@@ -993,13 +993,13 @@ export function TableDatabaseSettings({
 
           {(status?.logs?.length ?? 0) > 0 && (
             <div>
-              <strong style={{ fontSize: 12 }}>最近填表日志</strong>
+              <strong style={{ fontSize: 12 }}>Recent Table Update Logs</strong>
               <div style={{ marginTop: 4, display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11 }}>
                 {status!.logs.slice(0, 8).map((log, i) => (
                   <div key={`${log.at}-${i}`} className="muted">
                     {log.ok ? '✓' : '✕'} [{fmtTime(log.at)}] {log.label}
                     {log.floorsRead ? ` (${log.floorsRead})` : ''}
-                    {typeof log.appliedOps === 'number' ? ` · ${log.appliedOps} 项变更` : ''}
+                    {typeof log.appliedOps === 'number' ? ` · ${log.appliedOps} changes` : ''}
                     {log.reason ? ` · ${log.reason}` : ''}
                   </div>
                 ))}

@@ -37,12 +37,12 @@ function toDraft(rule: RegexScript) {
 type Draft = ReturnType<typeof toDraft>;
 
 const plainFields = ['scriptName', 'findRegex', 'replaceString', 'disabled', 'runOnEdit', 'substituteRegex'] as const;
-const placements = [[1, '用户输入'], [2, 'AI 回复'], [3, '斜杠命令（ST）'], [5, '世界书（ST）'], [6, '推理（ST）']] as const;
+const placements = [[1, 'User Input'], [2, 'AI Output'], [3, 'Slash Commands (ST)'], [5, 'World Info (ST)'], [6, 'Reasoning (ST)']] as const;
 
 function readDepth(value: string, label: string) {
   if (!value.trim()) return null;
   const depth = Number(value);
-  if (!Number.isInteger(depth)) throw new Error(`${label}须填写整数或留空。`);
+  if (!Number.isInteger(depth)) throw new Error(`${label} must be an integer or left empty.`);
   return depth;
 }
 
@@ -60,9 +60,9 @@ function buildPatch(initial: Draft, draft: Draft): RegexRulePatch {
     patch.markdownOnly = draft.destination === 'display';
     patch.promptOnly = draft.destination === 'prompt';
   }
-  if (draft.minDepth !== initial.minDepth) patch.minDepth = readDepth(draft.minDepth, '最小深度');
-  if (draft.maxDepth !== initial.maxDepth) patch.maxDepth = readDepth(draft.maxDepth, '最大深度');
-  if (patch.scriptName !== undefined && !patch.scriptName.trim()) throw new Error('规则名称不能为空。');
+  if (draft.minDepth !== initial.minDepth) patch.minDepth = readDepth(draft.minDepth, 'Min Depth');
+  if (draft.maxDepth !== initial.maxDepth) patch.maxDepth = readDepth(draft.maxDepth, 'Max Depth');
+  if (patch.scriptName !== undefined && !patch.scriptName.trim()) throw new Error('Script Name cannot be empty.');
   return patch;
 }
 
@@ -159,7 +159,7 @@ export function RegexRuleEditor({ index, revision, currentRevision, title, disab
   }
 
   const extraPlacements = [...new Set(initial?.placement ?? [])].filter(value => !placements.some(([code]) => code === value));
-  const sourceOptions: ReadonlyArray<readonly [number, string]> = [...placements, ...extraPlacements.map(code => [code, `位置 ${code}`] as const)];
+  const sourceOptions: ReadonlyArray<readonly [number, string]> = [...placements, ...extraPlacements.map(code => [code, `Placement ${code}`] as const)];
 
   return (
     <dialog
@@ -169,33 +169,33 @@ export function RegexRuleEditor({ index, revision, currentRevision, title, disab
       onClose={onClose}
       onCancel={event => { if (dirty || saving) event.preventDefault(); }}
     >
-      <h2 id={headingId} title={title}>编辑正则 · {title}</h2>
-      {loading && <div className="muted" role="status">正在读取规则…</div>}
+      <h2 id={headingId} title={title}>Edit Regex · {title}</h2>
+      {loading && <div className="muted" role="status">Loading script…</div>}
       {loadError && !stale && (
         <div className="regex-rule-feedback" role="alert">
-          读取失败：{loadError}
-          <button type="button" className="btn btn-xs" disabled={loading} onClick={() => setRetry(value => value + 1)}>重试读取</button>
+          Load failed: {loadError}
+          <button type="button" className="btn btn-xs" disabled={loading} onClick={() => setRetry(value => value + 1)}>Retry</button>
         </div>
       )}
       {draft && initial && (
         <fieldset className="regex-rule-fields" disabled={saving}>
-          <label>规则名称<input ref={nameInput} className="input" value={draft.scriptName} onChange={event => update({ scriptName: event.currentTarget.value })} /></label>
-          <label>查找正则<textarea className="textarea regex-find-field" rows={2} spellCheck={false} value={draft.findRegex} onChange={event => update({ findRegex: event.currentTarget.value })} /></label>
-          {!draft.findRegex.trim() && <span className="muted">查找正则留空时，此条目作为分组标题。</span>}
-          <label>替换文本<textarea className="textarea" rows={4} spellCheck={false} value={draft.replaceString} onChange={event => update({ replaceString: event.currentTarget.value })} /></label>
+          <label>Script Name<input ref={nameInput} className="input" value={draft.scriptName} onChange={event => update({ scriptName: event.currentTarget.value })} /></label>
+          <label>Find Regex<textarea className="textarea regex-find-field" rows={2} spellCheck={false} value={draft.findRegex} onChange={event => update({ findRegex: event.currentTarget.value })} /></label>
+          {!draft.findRegex.trim() && <span className="muted">When Find Regex is empty, this entry acts as a section header.</span>}
+          <label>Replace With<textarea className="textarea" rows={4} spellCheck={false} value={draft.replaceString} onChange={event => update({ replaceString: event.currentTarget.value })} /></label>
           <div className="regex-rule-options">
-            <label className="regex-rule-check"><input type="checkbox" checked={!draft.disabled} onChange={event => update({ disabled: !event.currentTarget.checked })} /> 启用规则</label>
+            <label className="regex-rule-check"><input type="checkbox" checked={!draft.disabled} onChange={event => update({ disabled: !event.currentTarget.checked })} /> Enabled</label>
             <label className="regex-rule-destination">
-              作用目标
+              Target
               <select className="input" value={draft.destination} onChange={event => update({ destination: event.currentTarget.value as Destination })}>
-                <option value="both">显示与注入</option>
-                <option value="display">仅显示</option>
-                <option value="prompt">仅注入</option>
+                <option value="both">Display &amp; Prompt</option>
+                <option value="display">Alter Display Only</option>
+                <option value="prompt">Alter Outgoing Prompt Only</option>
               </select>
             </label>
           </div>
           <fieldset className="regex-rule-group">
-            <legend>作用来源</legend>
+            <legend>Affects</legend>
             <div className="regex-rule-options">
               {sourceOptions.map(([code, label]) => (
                 <label key={code} className="regex-rule-check">
@@ -204,35 +204,35 @@ export function RegexRuleEditor({ index, revision, currentRevision, title, disab
               ))}
             </div>
             {draft.placement.length === 0 && (
-              <div className="muted">{!loaded?.strictPlacement && initial.placement.length === 0 ? '沿用旧规则设置，匹配所有来源。' : '未选来源，规则不会运行。'}</div>
+              <div className="muted">{!loaded?.strictPlacement && initial.placement.length === 0 ? 'Inherits legacy behavior and matches all sources.' : 'No source selected; this script will not run.'}</div>
             )}
           </fieldset>
           <details className="regex-rule-advanced">
-            <summary>深度、剪裁与宏</summary>
+            <summary>Depth, Trim Out &amp; Macros</summary>
             <div className="regex-rule-fields">
               <div className="regex-rule-depths">
-                <label>最小深度<input className="input" inputMode="numeric" value={draft.minDepth} placeholder="不限" onChange={event => update({ minDepth: event.currentTarget.value })} /></label>
-                <label>最大深度<input className="input" inputMode="numeric" value={draft.maxDepth} placeholder="不限" onChange={event => update({ maxDepth: event.currentTarget.value })} /></label>
+                <label>Min Depth<input className="input" inputMode="numeric" value={draft.minDepth} placeholder="Unlimited" onChange={event => update({ minDepth: event.currentTarget.value })} /></label>
+                <label>Max Depth<input className="input" inputMode="numeric" value={draft.maxDepth} placeholder="Unlimited" onChange={event => update({ maxDepth: event.currentTarget.value })} /></label>
               </div>
               <label>
-                查找正则中的宏
+                Macros in Find Regex
                 <select className="input" value={draft.substituteRegex} onChange={event => update({ substituteRegex: Number(event.currentTarget.value) })}>
-                  <option value={0}>不展开</option>
-                  <option value={1}>原样展开</option>
-                  <option value={2}>展开并转义</option>
-                  {![0, 1, 2].includes(initial.substituteRegex) && <option value={initial.substituteRegex}>原有值 {initial.substituteRegex}</option>}
+                  <option value={0}>Don&apos;t substitute</option>
+                  <option value={1}>Substitute (raw)</option>
+                  <option value={2}>Substitute (escaped)</option>
+                  {![0, 1, 2].includes(initial.substituteRegex) && <option value={initial.substituteRegex}>Original value {initial.substituteRegex}</option>}
                 </select>
               </label>
-              <label className="regex-rule-check"><input type="checkbox" checked={draft.runOnEdit} onChange={event => update({ runOnEdit: event.currentTarget.checked })} /> 编辑消息时运行（SillyTavern 兼容项）</label>
+              <label className="regex-rule-check"><input type="checkbox" checked={draft.runOnEdit} onChange={event => update({ runOnEdit: event.currentTarget.checked })} /> Run on Edit (SillyTavern compat)</label>
               <fieldset className="regex-rule-group">
-                <legend>剪裁文本</legend>
+                <legend>Trim Out</legend>
                 {draft.trimStrings.map((text, trimIndex) => (
                   <div className="regex-trim-row" key={trimIndex}>
-                    <textarea className="textarea regex-trim-field" aria-label={`剪裁文本 ${trimIndex + 1}`} rows={1} spellCheck={false} value={text} onChange={event => update({ trimStrings: draft.trimStrings.map((value, position) => position === trimIndex ? event.currentTarget.value : value) })} />
-                    <button type="button" className="btn btn-xs btn-danger" aria-label={`删除剪裁文本 ${trimIndex + 1}`} onClick={() => update({ trimStrings: draft.trimStrings.filter((_, position) => position !== trimIndex) })}>删除</button>
+                    <textarea className="textarea regex-trim-field" aria-label={`Trim string ${trimIndex + 1}`} rows={1} spellCheck={false} value={text} onChange={event => update({ trimStrings: draft.trimStrings.map((value, position) => position === trimIndex ? event.currentTarget.value : value) })} />
+                    <button type="button" className="btn btn-xs btn-danger" aria-label={`Delete trim string ${trimIndex + 1}`} onClick={() => update({ trimStrings: draft.trimStrings.filter((_, position) => position !== trimIndex) })}>Delete</button>
                   </div>
                 ))}
-                <button type="button" className="btn btn-xs" onClick={() => update({ trimStrings: [...draft.trimStrings, ''] })}>添加剪裁文本</button>
+                <button type="button" className="btn btn-xs" onClick={() => update({ trimStrings: [...draft.trimStrings, ''] })}>Add Trim String</button>
               </fieldset>
             </div>
           </details>
@@ -240,11 +240,11 @@ export function RegexRuleEditor({ index, revision, currentRevision, title, disab
       )}
       <div className="regex-rule-footer">
         {stale ? (
-          <div className="regex-rule-feedback" role="alert">正则列表已变更。{dirty && '草稿仍可复制。'}关闭后刷新列表，再打开要编辑的规则。</div>
-        ) : saveError && <div className="regex-rule-feedback" role="alert">保存失败：{saveError}</div>}
+          <div className="regex-rule-feedback" role="alert">Regex list changed.{dirty && ' You can still copy your draft.'} Close, refresh the list, and reopen this script.</div>
+        ) : saveError && <div className="regex-rule-feedback" role="alert">Save failed: {saveError}</div>}
         <div className="regex-rule-actions">
-          <button type="button" className="btn" disabled={saving} onClick={() => dialog.current?.close()}>{dirty ? '放弃修改' : '关闭'}</button>
-          <button type="button" className="btn btn-primary" disabled={disabled || !dirty || loading || saving || stale} onClick={() => void save()}>{saving ? '正在保存…' : '保存正则'}</button>
+          <button type="button" className="btn" disabled={saving} onClick={() => dialog.current?.close()}>{dirty ? 'Discard' : 'Close'}</button>
+          <button type="button" className="btn btn-primary" disabled={disabled || !dirty || loading || saving || stale} onClick={() => void save()}>{saving ? 'Saving…' : 'Save Regex'}</button>
         </div>
       </div>
     </dialog>

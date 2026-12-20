@@ -30,7 +30,7 @@ export async function loadFrontendWithScriptCache(
   const response = await fetch(hashes);
   const payload = restoreScripts(response, previous) ??
     (hashes ? restoreScripts(await fetch(), new Map()) : null);
-  if (!payload) throw new Error('助手脚本内容缺失');
+  if (!payload) throw new Error('Helper script content is missing');
 
   const cache = new Map<string, { hash: string; text: string }>();
   let totalChars = 0;

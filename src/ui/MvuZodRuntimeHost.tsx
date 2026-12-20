@@ -222,7 +222,7 @@ export function MvuZodRuntimeHost({
           }
         };
         if (!onMutateMessages) {
-          reply(ops.map(() => ({ ok: false, reason: '宿主暂不支持楼层写回' })));
+          reply(ops.map(() => ({ ok: false, reason: 'Host does not support message writeback yet' })));
         } else if (ops.length === 0) {
           reply([]);
         } else {

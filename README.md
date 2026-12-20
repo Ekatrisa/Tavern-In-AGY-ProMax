@@ -1,123 +1,146 @@
-# TavernInAGY
+# TavernInAGY ProMax
 
-> **Interactive Fiction & Character-Card Roleplay Studio Plugin for Google Antigravity**
+> **SillyTavern-Parity Interactive Fiction & Character-Card Roleplay Studio Plugin for Google Antigravity**
 >
-> 基于 Antigravity 官方原生扩展体系（MCP Apps + Local MCP Server + Lifecycle Hooks + Custom Agents + Skills）构建的本地互动小说与角色扮演创作侧边栏插件。
+> Built natively on Antigravity's official extension architecture (**MCP Apps + Local MCP Server + Lifecycle Hooks + Custom Agents + Skills**).
+
+> **Upstream Attribution (Apache-2.0):** This repository is an open-source fork and major feature expansion of [**FACK-ANTHROPEEC/Tavern-In-AGY**](https://github.com/FACK-ANTHROPEEC/Tavern-In-AGY). Full credit goes to the original creator for the clean-room Antigravity MCP App architecture, Single-Window Director Mode, MVU/EJS runtime, and sandboxed frontend host. Licensed under the original [Apache License 2.0](./LICENSE).
 
 ---
 
-## ⚠️ 合规声明与免责叠甲 / Compliance & Disclaimer（使用前必读）
+## ✨ What's New in ProMax
 
-在使用、二次开发或分发本项目前，请务必完整阅读并严格遵守以下条款：
+### 1. 100% English SillyTavern-Parity UI & Decluttered Navigation
+- **Complete SillyTavern-style English UI** across every tab, modal, menu, placeholder, tooltip, and status banner.
+- **Compact Bottom-Left `☰` Chat Menu** consolidating *Author's Note*, *Back to Parent Chat*, *Save Checkpoint*, *Start New Chat*, *Manage Chat Files*, *Delete Messages* (interactive multi-select), *Regenerate*, *Impersonate*, and *Continue*.
+- **Sleek `⋯` Message Popovers** keeping message headers clean (Swipes `< 1/N >` + `⋯` menu for *Edit*, *Prompt Itemization*, *Branch from Here*, *Hide/Unhide*, *Delete Message*, and *Delete from Here*).
+- **Modern Latin Typography & Color Controls**: Selectable font stacks (*Clean Sans*, *Segoe UI*, *Book Serif*, *Literary Serif*, *Mono*) plus live color pickers for **Narrator / Plain Prose**, **Spoken Dialogue (`"..."`)**, **Thoughts / Actions (`*...*`, with italic toggle)**, and **Single-Quote / Ambient (`'...'`)** that never corrupt embedded HTML widgets.
 
-1. **100% 官方原生扩展路径（零修改客户端、零反代、零凭据抽取）**
-   - 本项目仅使用 Antigravity 官方公开文档支持的插件扩展面（`plugin.json`、`mcp_config.json`、`hooks.json`、SEP-1865 MCP Apps `ui://`、Custom Agents、Skills）。
-   - 本项目**不包含**任何逆向工程、内存注入、网络抓包、API 反向代理、OAuth/Cookie/Token 提取、客户端二进制修改或未公开私有接口调用。
-2. **严禁作为第三方 Agent 中继器（Non-Relay / Non-Harness）**
-   - 本项目**绝对不是**第三方编程代理（如外部 Agent、外部自动化脚本）的中继器或算力封装（Wrapper/Relay/Harness）。
-   - 本项目**不使用** `Stop` / `PostInvocation` 无人自动续跑循环，不包含任何后台定时刷量、并发批处理、GUI 模拟点击或非人类自动化交互逻辑。每一轮交互均由用户本人在界面中手动触发、阅读与确认。
-3. **不提供、不内置、不支持任何安全绕过机制**
-   - 本项目是纯粹的**本地互动小说排版、角色卡片解析、世界观词条检索、状态追踪与多周目存档管理工具**。
-   - 本仓库**不内置任何角色卡、风格预设或世界书内容**，亦**绝不提供、不承诺、不鼓励任何形式的内容安全绕过、越狱或覆盖系统指令的做法**。
-4. **用户责任与服务条款（ToS）提醒**
-   - 用户须自行确保所导入的本地角色卡、提示词预设与世界书内容完全合法合规，并严格遵守 **Google Antigravity 服务条款与附加服务条款**。
-   - 本项目按“现状（AS-IS）”开源提供，作者不对用户因导入第三方提示词、违规内容或高频滥用导致的任何账号限制、风控或损失承担责任。请保持合理、正常的人类创作与阅读节奏。
+### 2. Zero-Byte-Limit Large-File Imports & Sandboxed-Webview-Safe Exports
+- **Zero-Limit File Imports** for huge `.jsonl` chats (50 MB–500 MB+), large merged World Info `.json` books, and V2/V3 `.png` / `.json` character cards via two paths:
+  - **256 KB Chunked Frontend Upload** streamed directly to disk and parsed line-by-line via Node streams (`fs.createReadStream` + `readline`).
+  - **Direct Local Disk Picker (`Browse PC File`)** using Windows' native `OpenFileDialog` on the Node backend with zero webview transfer overhead.
+- **Reliable Node Backend Exports** saving directly to `%USERPROFILE%\Downloads\TavernInAGY_Exports\` (with a toast notification and one-click **Open Folder** button):
+  - **Export Preset (`.json`)** in full SillyTavern Chat Completion format.
+  - **Export Chat** as SillyTavern-compatible `.jsonl` (preserving swipes and hidden flags) or clean `.md` transcript.
+  - **Full Character Card Management**: View/Edit drawer (Name, Description, Personality, Scenario, First Message, Alternate Greetings, Embedded World Info), Avatar image upload/replacement, Duplicate Card, Tag filtering, and Export Card (`.json` & V2 embedded `.png`).
+
+### 3. Multi-Lorebook Stacking, Global Activation Settings, Timed Effects & Outlets
+- **Stack Multiple Lorebooks Simultaneously**: Combine **Active World(s) for All Chats** (Global multi-select), **Character-Linked Lorebooks** (Primary + unlimited Additional Lorebooks alongside Card-Embedded World Info + **Import Card Lore** extractor), **Chat/Branch-Linked Lorebooks**, and a built-in **Merge Lorebooks** tool.
+- **Global World Info Activation Settings**: *Scan Depth*, *Context % Budget Cap*, *Hard Budget Cap*, *Min Activations*, *Max Depth*, *Max Recursion Steps*, *Insertion Strategy* (*Character Lore First* / *Sorted Evenly* / *Global Lore First*), plus *Include Names*, *Recursive Scan*, *Case-Sensitive*, *Match Whole Words*, *Use Group Scoring*, and *Alert On Overflow*.
+- **Full SillyTavern Entry Controls**:
+  - All 8 positions including **Outlet** (`position: 7` / `extensions.outlet_name`) injected strictly where `{{outlet::Name}}` appears in Presets or Author's Note (automatically omitting empty blocks when un-triggered).
+  - **Timed Effects**: `Sticky` (stay active for N turns), `Cooldown` (block re-trigger for N turns), `Delay` (wait until turn N), and `Trigger %` (1–100), plus *Use Global* toggles.
+  - Clean 3-column comma-separated **`[Primary Keywords] | [Logic: AND ANY / AND ALL / NOT ANY / NOT ALL] | [Optional Filter]`** UI (safely supporting `/regex/flags` with commas), collapsed row token & position badges, drag-and-drop row reordering, and automatic sorting by numeric `Order`.
+
+### 4. Effective Context Budget, Prompt Itemization, Swipes, `/hide`, `/del` & Branching
+- **Exact SillyTavern Budget Math**: Reserves Max Response Length from Context Size (`Available = Context Size − Max Response`, e.g. `145k − 6k = 139k`), displays a live `Used / Available` token meter, and automatically trims oldest unhidden history strictly by tokens (with legacy message-count sliding window truncation removed).
+- **Live Active World Info Inspector (`📚 WI: N active`)**: Inspect every World Info entry currently active in context with Strategy (`🔵 Constant` vs `🟢 Keyword` + exact matched keyword), Position/Outlet, Order, and Token Count.
+- **Pinned `📌` Preset Markers & `📊 Prompt Itemization`**:
+  - Clickable pinned markers (*Lorebook Before*, *Char Description*, *Char Personality*, *Scenario*, *Persona Description*, *Chat Examples*, *Chat History*, *AI Lore Notebook*, *Lorebook After*) with live token counts and an `Inspect` drawer, plus `+ New Prompt`, `Delete`, drag-and-drop reordering, and `@ Depth` role/depth badges.
+  - Click **`📊`** on any Assistant message (or **Preview Prompt** before sending) to view a color-coded token breakdown chart plus **`[≡]` Full Ordered Raw Prompt Transcript**, **`[📋]` Copy Full Prompt**, and **`[⇄]` Role Headers** toggle (dynamically reconstructed for older imported `.jsonl` messages).
+- **Branch / Checkpoint From Any Message (`🔀`)**: Fork Messages `#0`–`#N` (preserving swipes, `/hide` states, MVU snapshots, prompt snapshots, and AI Lore Notebook) into a named branch with clickable fork badges on parent messages.
+- **Message Editing, Swipes & Slash Commands**: Edit both User (*Save* / *Save & Regenerate*) and Assistant messages in-place; `< 1/N >` Swipes; `/hide X-Y`, `/hide X`, `/unhide X-Y`, `/unhide`; `/del` and `/del N` leaving the previous message and **all of its swipes 100% intact**; and collapsible **`💭 Thought Process`** panels (automatically stripped from future prompt history).
+
+### 5. KV-Cache-Friendly `📓 AI Lore Notebook` & `🌐 Enable Web Search` Toggle
+- **Self-Curated `📓 AI Lore Notebook`** (*Memory* tab):
+  - Branch-scoped scratchpad positioned via the **`📌 AI Lore Notebook`** marker immediately **BELOW `📌 Chat History`** (and available via `{{scratchpad}}`), so updating it **never invalidates the 130k+ Chat History KV prefix cache above it**.
+  - Live token counter, *Last updated at Message #N* badge, target token budget (default `2000t`), Enable toggle, **Allow AI Self-Updates** vs **Read-Only** mode, and full manual editor.
+  - Automatically intercepts `<scratchpad_update>...</scratchpad_update>` across all backends, saves to the branch notebook, and strips the tag cleanly from saved chat prose.
+- **Per-Preset `🌐 Enable Web Search` Toggle** (default `OFF`):
+  - When `ON`: permits **only** Antigravity's built-in `search_web` tool on the `story-writer` subagent (strictly forbidding all PC file, edit, and terminal tools via the `PreToolUse` firewall!) and passes `{ tools: [{ googleSearch: {} }] }` on Google AI Studio & Vertex AI connections.
+  - When `OFF`: enforces strict zero-tool single-pass generation.
+
+### 6. Native Zero-Regex `<internal_states>` Styler & Live `🎨 Custom UI & HTML Template Studio`
+- **Zero-Regex Native Styler**: Automatically transforms `<internal_states>`, nested `<details>/<summary>`, `- <b>Name</b> | text` dash rows, `[ 🕰️ ... | 📅 ... | 📍 ... ]` scene headers, and `.tis-pop-graphics` HTML widgets into semantic `.tis-*` classes with 10 auto-detected `data-section` accents (`npc`, `thoughts`, `bonds`, `inventory`, `dnd`, `worldsim`, `chekhov`, `gm`, `physics`, `generic`) plus a **Normalize Legacy Inline Styles** toggle for older messages.
+- **Live `🎨 Custom UI & HTML Template Studio`** (*State & Settings → Appearance*):
+  - **5 Built-in Theme Presets**: *Catppuccin Mocha Neon* (default), *Cyberpunk HUD*, *Dark Grimoire Gold*, *Minimal Frosted Glass*, and *Persona Crimson*, plus Save/Delete Custom Theme Presets.
+  - **Live Custom CSS Editor**: Injects straight into `<style id="tavern-custom-ui-studio">` on **Apply**—reskin all messages instantly with **zero rebuild required**.
+  - **One-Click `📋 Copy UI Selector Guide for AI`**: Copies a complete Markdown cheat-sheet of all `.tis-*` classes, `data-section` values, prose classes, and CSS variables so any AI can write custom themes for you on demand.
+
+### 7. External / Local Connections & Quick Reply Vibe Bar
+- **Connections Tab** supporting 4 backend types as the active Main RP Generator (committing directly without using Antigravity quota):
+  1. **Antigravity Native** (`story-writer` subagent — default)
+  2. **Google AI Studio** (Gemini API key, model fetcher, Thinking Level `Off/Low/Medium/High`, and `Send Thought Signatures` toggle defaulting to `OFF`)
+  3. **Vertex AI** (Endpoint / Project / Location, API Key or Bearer Token, Model ID)
+  4. **OpenAI-Compatible / Local LM Studio** (Base URL e.g. `http://localhost:1234/v1`, optional API key, Model fetcher)
+- **Quick Reply Vibe Bar** directly above the chat input: create custom buttons (Label + System Prompt + Target Connection Profile such as Local LM Studio) that transform ONLY your current chat draft and replace the input box text in-place.
 
 ---
 
-## ✨ 核心特性
+## 🚀 1-Minute Installation
 
-- **暖墨书卷风侧边栏阅读器（MCP App）**：
-  - 独立右侧暖墨衬线阅读器，主聊天框仅显示 1 行极简楼层索引，正文、折叠思考链与状态卡片全部在侧边栏沉浸呈现；
-  - 支持自由调节 **页面整体缩放（80%~130%）**、**正文字号**、**行距** 与 **书卷居中版心宽度**。
-- **多玩家人设**：在侧栏顶部「玩家」中可新建、编辑和一键切换人设，原有玩家称呼和描述会自动保留。所有角色卡共用当前玩家，下一轮起使用所选人设的 `{{user}}` 和 `{{persona}}`，已有楼层不改名。删除前请先切换到其他人设。
-- **单窗口导演模式（默认 `story-writer` 纯净子智能体，兼容内置 `self`）**：
-  - 支持直接用默认 Agent 输入 `/rp` 激活，也支持直接使用 `story-director`；主窗口作为零污染轻量调度器，每轮默认派发全新纯净的 **`story-writer` 子智能体**全量重拼上下文落笔，完成后即刻清理，彻底告别左侧多会话刷屏；
-  - 同时保留内置 `self` 子智能体作为备选，可在侧边栏「设置」中按需随时一键切换；
-  - 支持随时在侧边栏编辑任意楼层、回滚重 Roll、切换周目或角色卡，下一轮立即 100% 无缝生效。
-- **通用角色卡片、预设、世界书与正则引擎**：
-  - 侧栏「角色」每页最多展示 12 张卡，支持按角色名或标签搜索（英文不区分大小写），缩略图随当前页加载。当前激活项置顶，不跨越搜索或收藏筛选；点 ☆ 收藏，再到「收藏」查看，跨重启保留；
-  - 支持导入标准 PNG（V2/V3 元数据）与 JSON 角色卡、多段式风格预设、外部与内嵌世界书（主/次关键词、正则、递归、冷却去重）；
-  - 完整支持嵌套宏、EJS 模板渲染、变量树（`[initvar]` + RFC 6902 JSON Patch）与 **作者注释（Author's Note）**；
-  - **通用无硬编码渲染管线**：严格优先执行预设与角色卡自带的展示正则，含 `<style>` / `<script>` 的美化卡片自动隔离进 CSP 安全的自适应 `iframe` 沙箱，未匹配正则的残留自定义标签自动折叠不污染正文。
-- **无损多周目存档**：
-  - 每张角色卡支持创建多个独立聊天存档（周目），点 **`+ 新周目`** 绝不删除旧记录，随时可一键切回任意历史周目继续演绎。
+### Prerequisites
+- **Node.js 18+** (20+ recommended) & **Git**
+- **Google Antigravity** (latest version)
 
----
+### Option A: 1-Click Antigravity Agent Install Prompt
+Paste this directly into any **Antigravity** chat window:
 
-## 🚀 快速安装（适用于所有 Antigravity 用户）
+> Check if `git` and `node` (v18+) are installed on my machine (install if missing). Clone `https://github.com/Ekatrisa/Tavern-In-AGY-ProMax.git` into my user home folder (`~/Tavern-In-AGY-ProMax`), then inside that folder run in order: `npm install`, `npm run build`, and `npm run install:plugin`.
 
-> **给 AI 助手（Antigravity Agent）的安装与更新说明**：  
-> 本插件是标准的本地目录插件（非 Marketplace 远端包）。请直接克隆到固定目录（建议 `~/Tavern-In-AGY`）并顺序执行下方命令。`npm run install:plugin` 会自动检测并在需要时重建 `dist/`，再将编译产物与配置一并放入 `~/.gemini/config/plugins/tavern-in-agy`（Antigravity 会**自动发现并默认启用**该本地插件，**无需调用任何受限的 Language Server RPC，也无需修改 `~/.gemini/config/config.json`**）。  
-> **⚠️ 更新防坑必读**：GitHub 仓库中的 `plugin/` 仅包含配置清单，**不包含编译产物 `dist/`**。帮用户更新时**严禁只拷贝 `plugin/` 目录**，必须执行 `npm run update`（或 `git pull` + `npm install` + `npm run build` + `npm run install:plugin`），否则会出现 `plugin.json` 版本号已升级但界面与后端仍停留在旧版的问题。
+### Option B: Terminal Commands
 
-### 前置要求
-- 已安装 **Node.js 18+**（推荐 20+）与 **Git**
-- 已安装 **Google Antigravity** 最新版
-
-### 3 步安装
-
-```bash
-# 1. 克隆仓库（建议放在固定目录，方便后续 git pull 更新）
-git clone https://github.com/FACK-ANTHROPEEC/Tavern-In-AGY.git
-cd Tavern-In-AGY
-
-# 2. 安装依赖并构建前后端
+**Windows (PowerShell):**
+```powershell
+git clone https://github.com/Ekatrisa/Tavern-In-AGY-ProMax.git "$env:USERPROFILE\Tavern-In-AGY-ProMax"
+Set-Location "$env:USERPROFILE\Tavern-In-AGY-ProMax"
 npm install
 npm run build
-
-# 3. 一键安装至 Antigravity 全局插件目录 (~/.gemini/config/plugins/tavern-in-agy)
 npm run install:plugin
 ```
 
-安装完成后：
-1. 若当前 AGY 窗口尚未识别到新插件，重启一次 Antigravity 即可；
-2. 打开任意新对话窗口，直接输入 **`/rp`** 回车：
-   - 会自动弹出右侧暖墨阅读器，并**仅将当前这一个窗口**绑定为单窗口导演模式；
-   - 其他平时写代码、查资料的普通窗口 **100% 零污染**，无需手动反复开关；
-3. 在右侧面板的「角色」「预设」「世界书」页导入并激活你的本地文件，然后直接在这个窗口（或右侧阅读器输入框）发话即可开聊；随时输入 **`/rp off`** 可退出当前窗口的 RP 模式。
+**macOS / Linux:**
+```bash
+git clone https://github.com/Ekatrisa/Tavern-In-AGY-ProMax.git ~/Tavern-In-AGY-ProMax
+cd ~/Tavern-In-AGY-ProMax
+npm install
+npm run build
+npm run install:plugin
+```
+
+### First Launch
+1. If Antigravity hasn't picked up the plugin yet, restart Antigravity once (local plugins in `~/.gemini/config/plugins/tavern-in-agy` are auto-discovered and enabled).
+2. Open any new conversation and type **`/rp`** — the side-pane Roleplay Studio opens and binds **only that window** to Single-Window Director Mode (leaving your coding chats 100% untouched).
+3. Import your Character Cards, Presets, and World Info books in the side pane and start writing. Type **`/rp off`** anytime to exit RP mode for that window.
 
 ---
 
-## 🔄 后续更新
+## 🔄 Updating
 
 ```bash
-cd Tavern-In-AGY
+cd ~/Tavern-In-AGY-ProMax
 npm run update
 ```
 
-（等价于依次执行 `git pull`、`npm install`、`npm run build`、`npm run install:plugin`；该命令**不会覆盖**插件目录下的用户存档 `data/`。）
-
-更新后在 Antigravity 的 **MCP Servers** 设置中点一下刷新 `tavern-in-agy`，并重开右侧边栏即可生效。
+`npm run update` runs `git pull`, `npm install`, `npm run build`, and `npm run install:plugin` without ever touching your saved user data directory (`data/`). Afterward, refresh `tavern-in-agy` in Antigravity's **MCP Servers** settings and reopen the side pane.
 
 ---
 
-## 🧪 开发与测试
+## 🧪 Development & Testing
 
 ```bash
-npm test            # 运行全部 Vitest 单元测试
-npm run build       # 构建后端 TypeScript 与单文件前端 UI
-npm run install:plugin
+npm run typecheck        # TypeScript check (backend & core)
+npm test                 # Run full Vitest suite (46 files / 388 tests)
+npm run build            # Compile TypeScript backend + single-file Vite UI
+npm run install:plugin   # Install compiled plugin into ~/.gemini/config/plugins/tavern-in-agy
 ```
 
-更多架构细节与维护说明请参见 [DEVELOPMENT.md](./DEVELOPMENT.md)。
+See [DEVELOPMENT.md](./DEVELOPMENT.md) for architecture details.
 
 ---
 
-## 🙏 致谢与生态参考
+## ⚠️ Compliance & Disclaimer
 
-本项目核心引擎为独立净室实现，仅兼容公开的数据格式与接口约定，特向以下社区项目与开放标准致谢：
-
-- **SillyTavern**
-- **MagVarUpdate (MVU)**
-- **ST-Prompt-Template (EJS)**
-- **JS-Slash-Runner**
-- **Model Context Protocol (MCP / MCP Apps)**
+- **100% Official Antigravity Extension Surface**: Uses only documented plugin primitives (`plugin.json`, `mcp_config.json`, `hooks.json`, SEP-1865 MCP Apps `ui://`, Custom Agents, and Skills). Contains zero client binary patches, reverse proxies, or credential extraction.
+- **No Unattended Automation / Non-Relay**: Not a third-party coding agent relay/harness; every turn is explicitly initiated by the user.
+- **No Bundled Content**: Ships with zero bundled character cards, presets, or worldbooks. Users are responsible for the legality and ToS compliance of their locally imported assets.
 
 ---
 
-## 📄 开源协议与商标声明
+## 🙏 Acknowledgments & License
 
-本项目基于 [Apache License 2.0](./LICENSE) 开源。
+- **Upstream Project**: [**FACK-ANTHROPEEC/Tavern-In-AGY**](https://github.com/FACK-ANTHROPEEC/Tavern-In-AGY) — Original creator and architecture.
+- **Ecosystem Format Standards**: SillyTavern, MagVarUpdate (MVU), ST-Prompt-Template (EJS), JS-Slash-Runner, and Model Context Protocol (MCP / MCP Apps).
 
-本项目为独立净室实现（Clean-room Implementation），仅兼容社区公开的角色卡、预设、JSON Patch 与模板数据格式规范，不包含任何第三方项目的源代码，亦与 Antigravity 或任何第三方社区项目无隶属或官方背书关系。所有第三方名称、格式规范及商标均归其各自所有者所有。
+Licensed under the [**Apache License 2.0**](./LICENSE). This is a clean-room implementation compatible with public community data formats and is not affiliated with or endorsed by Google Antigravity or SillyTavern.

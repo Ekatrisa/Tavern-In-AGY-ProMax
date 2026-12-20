@@ -9,6 +9,8 @@ import {
   splitFloorSegments,
 } from '../core/regex-engine';
 import { extractMemorySummary, stripMemorySummaryTags } from '../core/memory-engine';
+import { extractThinkingBlocks } from '../core/thinking-utils';
+import { styleNativeInternalStates } from '../core/internal-states-styler';
 import {
   buildProseBeautifierSrcDoc,
   buildSandboxedSrcDoc,
@@ -39,6 +41,9 @@ interface FloorRendererProps {
   onActivateWidgets?: () => void;
   widgetsReady?: boolean;
   unknownTagMode?: 'fold' | 'keep' | 'hide';
+  thought?: string;
+  showModelThinking?: boolean;
+  normalizeLegacyInternalStyles?: boolean;
   memorySummary?: string;
   memorySummaryDisplayMode?: 'fold' | 'hide';
   charName: string;
@@ -58,33 +63,6 @@ interface FloorRendererProps {
   onReplaceWorldbook?: (bookName: string, entries: SandboxWorldbookEntry[], allowEmpty?: boolean) => void;
   onSelectGreeting?: (index: number) => void;
   onMutateMessages?: SandboxMessageMutator;
-}
-
-function renderProseText(text: string, keyPrefix: string) {
-  const paragraphs = text
-    .split(/\n+/)
-    .map((p) => p.trim())
-    .filter(Boolean);
-
-  return (
-    <div key={keyPrefix} className="story-prose">
-      {paragraphs.map((p, i) => {
-        const isDialogue =
-          (p.startsWith('「') && p.endsWith('」')) ||
-          (p.startsWith('『') && p.endsWith('』')) ||
-          (p.startsWith('“') && p.endsWith('”')) ||
-          p.startsWith('>');
-        if (isDialogue) {
-          return (
-            <blockquote key={i} className="story-quote">
-              {p.replace(/^>\s*/, '')}
-            </blockquote>
-          );
-        }
-        return <p key={i}>{p}</p>;
-      })}
-    </div>
-  );
 }
 
 /**
@@ -221,7 +199,7 @@ function InlineRegexWidget({
           }
         };
         if (!onMutateMessages) {
-          reply(ops.map(() => ({ ok: false, reason: '宿主暂不支持楼层写回' })));
+          reply(ops.map(() => ({ ok: false, reason: 'Host does not support message writeback yet' })));
         } else if (ops.length === 0) {
           reply([]);
         } else {
@@ -448,6 +426,9 @@ export function FloorRenderer({
   onActivateWidgets,
   widgetsReady = true,
   unknownTagMode = 'fold',
+  thought,
+  showModelThinking = true,
+  normalizeLegacyInternalStyles = true,
   memorySummary,
   memorySummaryDisplayMode = 'fold',
   charName,
@@ -468,22 +449,32 @@ export function FloorRenderer({
   onSelectGreeting,
   onMutateMessages,
 }: FloorRendererProps) {
-  const { cleanNarrative, resolvedSummary } = useMemo(() => {
+  const { cleanNarrative, resolvedSummary, resolvedThought } = useMemo(() => {
     const healed = closeDanglingCotTags(narrative);
     const extracted = extractMemorySummary(healed);
     const displayText = enableRegex && displayNarrative !== undefined && displayNarrative !== narrative
       ? closeDanglingCotTags(displayNarrative)
       : healed;
-    const cleaned = stripMemorySummaryTags(displayText);
+    const withoutMem = stripMemorySummaryTags(displayText);
+    const extractedInlineThink = extractThinkingBlocks(withoutMem);
+    const combinedThought = [thought?.trim() ?? '', extractedInlineThink.thought ?? '']
+      .filter(Boolean)
+      .join('\n\n');
     return {
-      cleanNarrative: cleaned,
+      cleanNarrative: extractedInlineThink.cleaned,
       resolvedSummary: (memorySummary && memorySummary.trim()) || extracted.summary || '',
+      resolvedThought: combinedThought,
     };
-  }, [narrative, displayNarrative, enableRegex, memorySummary]);
+  }, [narrative, displayNarrative, enableRegex, memorySummary, thought]);
 
   const { segments, readsVariables } = useMemo(() => {
     if (!enableRegex) {
-      return { segments: [{ kind: 'text' as const, content: cleanNarrative }], readsVariables: false };
+      // Native frontend <internal_states> & Scene Header styler (zero display regexes needed)
+      const styled = styleNativeInternalStates(cleanNarrative, {
+        normalizeLegacyInlineStyles: normalizeLegacyInternalStyles,
+      });
+      const fallback = foldUnknownCustomTags(styled, unknownTagMode, displayNarrative !== undefined);
+      return { segments: splitFloorSegments(fallback), readsVariables: false };
     }
     let readsVariables = false;
 
@@ -507,10 +498,15 @@ export function FloorRenderer({
           })
         : cleanNarrative;
 
-    // 2. Generic post-regex fallback: unwrap prose containers (<content>/<narrative>),
+    // 2. Native frontend <internal_states> & Scene Header styler (runs cleanly with or without display regexes)
+    const afterNativeStyle = styleNativeInternalStates(afterRegex, {
+      normalizeLegacyInlineStyles: normalizeLegacyInternalStyles,
+    });
+
+    // 3. Generic post-regex fallback: unwrap prose containers (<content>/<narrative>),
     //    clean unconsumed empty placeholders (<StatusPlaceHolderImpl/>), and handle ANY
     //    unseen custom XML tag not matched by regexes according to unknownTagMode.
-    const afterGenericFallback = foldUnknownCustomTags(afterRegex, unknownTagMode, displayNarrative !== undefined);
+    const afterGenericFallback = foldUnknownCustomTags(afterNativeStyle, unknownTagMode, displayNarrative !== undefined);
     if (unknownTagMode !== 'keep' && /<[A-Z][\w:-]*\s*\/>/.test(afterRegex) && !/<[A-Z][\w:-]*\s*\/>/.test(afterGenericFallback)) {
       const stripped = afterRegex.match(/<[A-Z][\w:-]*\s*\/>/g);
       if (stripped && stripped.length > 0) {
@@ -518,9 +514,9 @@ export function FloorRenderer({
       }
     }
 
-    // 3. Deterministic 3-way split (text / static html / CSS+JS sandboxed widget)
+    // 4. Deterministic 3-way split (text / static html / CSS+JS sandboxed widget)
     return { segments: splitFloorSegments(afterGenericFallback), readsVariables };
-  }, [cleanNarrative, displayNarrative, messageId, depth, regexScripts, enableRegex, unknownTagMode, charName, userName, statData]);
+  }, [cleanNarrative, displayNarrative, messageId, depth, regexScripts, enableRegex, unknownTagMode, charName, userName, statData, normalizeLegacyInternalStyles]);
 
   useEffect(() => {
     if (allowSandboxIframe && !widgetsReady && (readsVariables || segments.some(seg =>
@@ -531,6 +527,17 @@ export function FloorRenderer({
 
   return (
     <div className="floor-segments">
+      {showModelThinking && resolvedThought && (
+        <details className="thought-process-fold">
+          <summary>
+            <span>💭 Thought Process</span>
+            <span className="muted" style={{ fontSize: 11, marginLeft: 'auto' }}>
+              {resolvedThought.length.toLocaleString()} chars
+            </span>
+          </summary>
+          <div className="thought-process-body">{resolvedThought}</div>
+        </details>
+      )}
       {segments.map((seg, idx) => {
         if (seg.kind === 'text') {
           if (allowSandboxIframe && widgetsReady && enableRegex && proseBeautifierScripts && proseBeautifierScripts.length > 0) {
@@ -559,21 +566,21 @@ export function FloorRenderer({
               />
             );
           }
-          if (!enableRegex) return renderProseText(seg.content, `txt-${idx}`);
           return <div key={`txt-${idx}`} className="story-prose" dangerouslySetInnerHTML={{ __html: proseTextToStMesHtml(seg.content, true) }} />;
         }
         if (seg.kind === 'html') {
+          const isTisNative = seg.html.includes('tis-internal-states') || seg.html.includes('tis-scene-header');
           return (
             <div
               key={`html-${idx}`}
-              className="story-html-block"
+              className={`story-html-block${isTisNative ? '' : ' tis-pop-graphics'}`}
               dangerouslySetInnerHTML={{ __html: seg.html }}
             />
           );
         }
         if (!allowSandboxIframe) {
           return onActivateWidgets && (
-            <button key={`wid-skip-${idx}`} className="btn btn-xs" onClick={onActivateWidgets}>展开本楼组件</button>
+            <button key={`wid-skip-${idx}`} className="btn btn-xs" onClick={onActivateWidgets}>Expand Widgets</button>
           );
         }
         if (!widgetsReady) return null;
@@ -609,11 +616,11 @@ export function FloorRenderer({
         );
       })}
       {!allowSandboxIframe && !widgetsReady && readsVariables && !segments.some(seg => seg.kind === 'widget') && (
-        <button className="btn btn-xs" onClick={onActivateWidgets}>读取本楼变量</button>
+        <button className="btn btn-xs" onClick={onActivateWidgets}>Load Message Variables</button>
       )}
       {resolvedSummary && memorySummaryDisplayMode !== 'hide' && (
         <details className="memory-summary-fold">
-          <summary>记忆摘要 · {resolvedSummary.length} 字</summary>
+          <summary>Memory Summary · {resolvedSummary.length} chars</summary>
           <div className="memory-summary-body">{resolvedSummary}</div>
         </details>
       )}

@@ -1,0 +1,1222 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import { assembleSessionStart } from '../src/core/prompt-assembler.js';
+import { resolveChatCompletionSettings } from '../src/core/chat-completion.js';
+import { handlePreToolUse } from '../src/agy/hook-pre-tool-use.js';
+import { commitStoryTurn } from '../src/agy/commit-turn.js';
+import { extractScratchpadUpdate, stripScratchpadUpdateTags } from '../src/core/scratchpad-utils.js';
+import { detectInternalStateSection, styleNativeInternalStates } from '../src/core/internal-states-styler.js';
+import {
+  BUILT_IN_UI_THEMES,
+  resolveUiStudioThemeCss,
+  UI_SELECTOR_GUIDE_MD,
+} from '../src/core/ui-studio-themes.js';
+import {
+  parseLorebookJson,
+  collectOutletNames,
+  mergeLorebooks,
+  migrateLorebookV3Extensions,
+  resolveStackedLorebooks,
+  scanLorebooks,
+  unescapeDoubleEscapedLoreContent,
+  parseKeywordList,
+  formatKeywordList,
+  sortEntriesByOrder,
+  recalculateOrdersAfterMove,
+} from '../src/core/lorebook-engine.js';
+import { foldUnknownCustomTags, splitFloorSegments } from '../src/core/regex-engine.js';
+import { proseTextToStMesHtml } from '../src/ui/sandbox-shim.js';
+import { generateWithProfile } from '../src/agy/connection-client.js';
+import http from 'node:http';
+import { ensureSystemMarkers, parsePresetJson, toSillyTavernPresetJson } from '../src/core/preset-parser.js';
+import { StoryLogStore } from '../src/core/story-log.js';
+import { TavernStorage } from '../src/core/storage.js';
+import { getOrReconstructPromptSnapshot } from '../src/agy/prompt-report.js';
+import { formatRawPromptTranscript } from '../src/ui/PromptItemizationModal.js';
+import { parseSillyTavernChatJsonl, parseSillyTavernChatJsonlStream } from '../src/core/st-chat-importer.js';
+import { buildMessageIdMap, parseDeleteCommand, parseHideCommand } from '../src/core/message-ids.js';
+import { exportChatAsMarkdown, exportChatAsSillyTavernJsonl } from '../src/core/chat-exporter.js';
+import { embedCardV2IntoPng, toCharacterCardV2Json } from '../src/core/card-exporter.js';
+import { parseCharacterCardPng } from '../src/core/card-parser.js';
+import { extractThinkingBlocks, stripThinkingBlocks } from '../src/core/thinking-utils.js';
+import { estimateTokens, formatTokenCount } from '../src/core/tokenizer.js';
+import { createDefaultState, type CharacterCard, type SessionRuntime, type TavernConfig } from '../src/core/types.js';
+
+function makeBaseCard(): CharacterCard {
+  return {
+    id: 'card-test',
+    name: 'Alice',
+    description: 'CHAR_DESC',
+    personality: 'CHAR_PERS',
+    scenario: 'CHAR_SCEN',
+    firstMessage: 'Hello {{user}}!',
+    alternateGreetings: ['Alt greeting 1'],
+    messageExample: 'EXAMPLE_DIALOGUE',
+    systemPrompt: '',
+    postHistoryInstructions: '',
+    creatorNotes: '',
+    tags: [],
+    importedAt: new Date().toISOString(),
+  };
+}
+
+function makeBaseConfig(): TavernConfig {
+  return {
+    enabled: true,
+    userName: 'Bob',
+    userPersona: 'USER_PERSONA',
+    activeCardId: 'card-test',
+    activePresetId: 'preset-test',
+    activeLorebookIds: [],
+    cooldownTurns: 0,
+    postHistoryRefreshInterval: 0,
+    enablePostHistoryInjection: true,
+    authorsNote: 'AN_BODY {{outlet::Notes}}',
+    authorsNoteEnabled: true,
+  };
+}
+
+function makeSession(): SessionRuntime {
+  return {
+    conversationId: 'test',
+    turnCount: 0,
+    state: createDefaultState(),
+    variables: {},
+    injectedLorebookTurns: {},
+    lastPostHistoryTurn: 0,
+    lastStateInjectedHash: '',
+    recentMessages: [],
+    latestOptions: [],
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+describe('SillyTavern Chat Completion workflow', () => {
+  it('routes all 8 World Info positions including Outlets and omits empty outlet blocks', () => {
+    const lorebook = parseLorebookJson(
+      {
+        name: 'PositionsBook',
+        entries: {
+          '0': { uid: 0, comment: 'BeforeChar', constant: true, position: 0, order: 10, content: 'WI_BEFORE_CHAR' },
+          '1': { uid: 1, comment: 'AfterChar', constant: true, position: 1, order: 10, content: 'WI_AFTER_CHAR' },
+          '2': { uid: 2, comment: 'BeforeAN', constant: true, position: 2, order: 10, content: 'WI_BEFORE_AN' },
+          '3': { uid: 3, comment: 'AfterAN', constant: true, position: 3, order: 10, content: 'WI_AFTER_AN' },
+          '4': { uid: 4, comment: 'AtDepth', constant: true, position: 4, depth: 0, role: 0, order: 10, content: 'WI_AT_DEPTH0' },
+          '5': { uid: 5, comment: 'BeforeEM', constant: true, position: 5, order: 10, content: 'WI_BEFORE_EM' },
+          '6': { uid: 6, comment: 'AfterEM', constant: true, position: 6, order: 10, content: 'WI_AFTER_EM' },
+          '7': { uid: 7, comment: 'OutletDyn2', constant: true, position: 7, order: 20, outletName: 'Dynamic', content: 'OUTLET_DYN_2' },
+          '8': { uid: 8, comment: 'OutletDyn1', constant: true, position: 7, order: 10, extensions: { outlet_name: 'Dynamic' }, content: 'OUTLET_DYN_1' },
+          '9': { uid: 9, comment: 'OutletNotes', constant: true, position: 7, order: 5, outletName: 'Notes', content: 'OUTLET_NOTE_HIT' },
+          '10': { uid: 10, comment: 'UnusedOutlet', key: ['never_matches'], constant: false, position: 7, order: 1, outletName: 'Unused', content: 'SHOULD_NOT_APPEAR' },
+        },
+      },
+      'PositionsBook',
+      'book-pos',
+    );
+
+    expect(collectOutletNames([lorebook])).toEqual(['Dynamic', 'Notes', 'Unused']);
+
+    const preset = parsePresetJson(
+      {
+        openai_max_context: 145000,
+        openai_max_tokens: 5000,
+        temperature: 0.85,
+        prompts: [
+          { identifier: 'worldInfoBefore', name: 'WI Before', marker: true },
+          { identifier: 'charDescription', name: 'Char Desc', marker: true },
+          { identifier: 'worldInfoAfter', name: 'WI After', marker: true },
+          { identifier: 'dialogueExamples', name: 'Examples', marker: true },
+          { identifier: 'dynOutlet', name: 'Dynamic Outlet', role: 'system', content: '{{outlet::Dynamic}}' },
+          { identifier: 'emptyOutlet', name: 'Empty Outlet', role: 'system', content: '   {{outlet::Unused}}   ' },
+          { identifier: 'chatHistory', name: 'Chat History', marker: true },
+        ],
+        prompt_order: [
+          {
+            character_id: 100001,
+            order: [
+              { identifier: 'worldInfoBefore', enabled: true },
+              { identifier: 'charDescription', enabled: true },
+              { identifier: 'worldInfoAfter', enabled: true },
+              { identifier: 'dialogueExamples', enabled: true },
+              { identifier: 'dynOutlet', enabled: true },
+              { identifier: 'emptyOutlet', enabled: true },
+              { identifier: 'chatHistory', enabled: true },
+            ],
+          },
+        ],
+      },
+      'TestPreset',
+      'preset-test',
+    );
+
+    const bundle = assembleSessionStart({
+      config: makeBaseConfig(),
+      card: makeBaseCard(),
+      preset,
+      lorebooks: [lorebook],
+      session: makeSession(),
+      currentUserInput: 'Hi Alice',
+    });
+
+    const msg = bundle.systemMessage;
+    // Outlet entries sorted by order and injected strictly at {{outlet::Dynamic}} and {{outlet::Notes}}
+    expect(msg).toContain('OUTLET_DYN_1\nOUTLET_DYN_2');
+    expect(msg).toContain('AN_BODY OUTLET_NOTE_HIT');
+    expect(msg).not.toContain('SHOULD_NOT_APPEAR');
+    // Empty outlet block resolved to 0 tokens and omitted
+    expect(bundle.tokenReport.promptTokens.emptyOutlet).toBe(0);
+    expect(bundle.tokenReport.promptTokens.dynOutlet).toBeGreaterThan(0);
+    // Example message lore wraps dialogueExamples
+    expect(msg.indexOf('WI_BEFORE_EM')).toBeLessThan(msg.indexOf('EXAMPLE_DIALOGUE'));
+    expect(msg.indexOf('EXAMPLE_DIALOGUE')).toBeLessThan(msg.indexOf('WI_AFTER_EM'));
+    // Author's Note lore wraps AN_BODY
+    expect(msg.indexOf('WI_BEFORE_AN')).toBeLessThan(msg.indexOf('AN_BODY OUTLET_NOTE_HIT'));
+    expect(msg.indexOf('AN_BODY OUTLET_NOTE_HIT')).toBeLessThan(msg.indexOf('WI_AFTER_AN'));
+    // Preset JSON export preserves samplers and prompt_order
+    const exported = toSillyTavernPresetJson(preset);
+    expect(exported.openai_max_context).toBe(145000);
+    expect(exported.temperature).toBe(0.85);
+    expect(Array.isArray(exported.prompts)).toBe(true);
+  });
+
+  it('enforces Context Size budget by trimming oldest history and excludes hidden messages', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-budget-'));
+    try {
+      const store = new StoryLogStore(tmpDir);
+      const t1 = store.appendTurn('card-test', { userMessage: 'FIRST_OLD_TURN ' + 'word '.repeat(200), narrative: 'OLD_REPLY ' + 'text '.repeat(200) });
+      const t2 = store.appendTurn('card-test', { userMessage: 'HIDDEN_USER', narrative: 'HIDDEN_AI' });
+      store.setHidden('card-test', [
+        { turnId: t2.turnId, part: 'user', hidden: true },
+        { turnId: t2.turnId, part: 'assistant', hidden: true },
+      ]);
+      store.appendTurn('card-test', { userMessage: 'LATEST_USER', narrative: 'LATEST_REPLY' });
+      const turns = store.readTurns('card-test');
+
+      const config = makeBaseConfig();
+      config.chatCompletion = { openai_max_context: 1200, openai_max_tokens: 100 };
+
+      const bundle = assembleSessionStart({
+        config,
+        card: makeBaseCard(),
+        preset: null,
+        lorebooks: [],
+        session: makeSession(),
+        historyBuilder: (budget, opts) =>
+          store.formatForForkResume(turns, 'Alice', 'Bob', {
+            maxContextTokens: budget,
+            namesBehavior: opts.namesBehavior,
+          }),
+      });
+
+      expect(bundle.systemMessage).toContain('LATEST_REPLY');
+      expect(bundle.systemMessage).not.toContain('HIDDEN_USER');
+      expect(bundle.systemMessage).not.toContain('HIDDEN_AI');
+      expect(bundle.systemMessage).not.toContain('FIRST_OLD_TURN');
+      expect(bundle.tokenReport.contextSize).toBe(1200);
+      expect(bundle.tokenReport.maxResponseTokens).toBe(100);
+      expect(t1.index).toBe(1);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('supports /hide commands, Message ID mapping, swipes, and ST .jsonl preserveMessageIds import', () => {
+    expect(parseHideCommand('/hide 3')).toEqual({ action: 'hide', range: [3, 3] });
+    expect(parseHideCommand('/hide 10-4')).toEqual({ action: 'hide', range: [4, 10] });
+    expect(parseHideCommand('/unhide 1-5')).toEqual({ action: 'unhide', range: [1, 5] });
+    expect(parseHideCommand('/unhide')).toEqual({ action: 'unhide' });
+    expect(parseHideCommand('hello')).toBeNull();
+    expect(formatTokenCount(estimateTokens('Hello world'))).toMatch(/^\d+t$/);
+
+    const jsonl = [
+      JSON.stringify({ user_name: 'Bob', character_name: 'Alice' }),
+      JSON.stringify({ name: 'Alice', is_user: false, is_system: false, mes: 'Hello {{user}}!' }),
+      JSON.stringify({ name: 'Bob', is_user: true, is_system: true, mes: 'Hidden user msg' }),
+      JSON.stringify({ name: 'Bob', is_user: true, is_system: false, mes: 'Visible user msg' }),
+      JSON.stringify({
+        name: 'Alice',
+        is_user: false,
+        is_system: false,
+        mes: 'Swipe B',
+        swipes: ['Swipe A', 'Swipe B'],
+        swipe_id: 1,
+      }),
+    ].join('\n');
+
+    const imported = parseSillyTavernChatJsonl(jsonl, {
+      greetings: ['Hello {{user}}!'],
+      preserveMessageIds: true,
+    });
+    expect(imported.greetingIndex).toBe(0);
+    expect(imported.hiddenCount).toBe(1);
+    expect(imported.swipeMessageCount).toBe(1);
+    expect(imported.turns).toHaveLength(2);
+    expect(imported.turns[0].userOnly).toBe(true);
+    expect(imported.turns[0].userHidden).toBe(true);
+    expect(imported.turns[1].swipes?.map((s) => s.narrative)).toEqual(['Swipe A', 'Swipe B']);
+    expect(imported.turns[1].swipeId).toBe(1);
+
+    const idMap = buildMessageIdMap(imported.turns, { hasOpening: true });
+    expect(idMap.map((m) => [m.id, m.kind, m.hidden])).toEqual([
+      [0, 'greeting', false],
+      [1, 'user', true],
+      [2, 'user', false],
+      [3, 'assistant', false],
+    ]);
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-swipes-'));
+    try {
+      const store = new StoryLogStore(tmpDir);
+      const t = store.appendTurn('card-test', { userMessage: 'Hi', narrative: 'Reply 1' });
+      store.rollbackToTurn('card-test', t.turnId, false, { keepAsSwipe: true });
+      const t2 = store.appendTurn('card-test', { userMessage: 'Hi', narrative: 'Reply 2' });
+      expect(t2.swipes?.map((s) => s.narrative)).toEqual(['Reply 1', 'Reply 2']);
+      expect(t2.swipeId).toBe(1);
+      const switched = store.selectSwipe('card-test', t2.turnId, 0);
+      expect(switched[0].narrative).toBe('Reply 1');
+      expect(switched[0].swipeId).toBe(0);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('prioritizes V2/V3 entry.extensions.* on import + migration and unescapes double-escaped newlines/quotes', () => {
+    const v3Book = parseLorebookJson({
+      name: 'V3CharBook',
+      entries: [
+        {
+          id: 1,
+          keys: ['hero'],
+          comment: 'Dynamic Lore',
+          content: 'Line 1\\nLine 2 with \\"quotes\\"',
+          enabled: true,
+          constant: false,
+          position: 'after_char',
+          insertion_order: 42,
+          extensions: {
+            position: 7,
+            outlet_name: 'Dynamic',
+            depth: 2,
+            role: 1,
+            selectiveLogic: 3,
+            match_whole_words: true,
+          },
+        },
+      ],
+    });
+    const entry = v3Book.entries[0];
+    expect(entry.position).toBe('outlet');
+    expect(entry.outletName).toBe('Dynamic');
+    expect(entry.depth).toBe(2);
+    expect(entry.role).toBe('user');
+    expect(entry.selectiveLogic).toBe(3);
+    expect(entry.matchWholeWords).toBe(true);
+    expect(entry.content).toBe('Line 1\nLine 2 with "quotes"');
+
+    const staleBook = {
+      ...v3Book,
+      entries: [
+        {
+          ...entry,
+          position: 'after_char' as const,
+          outletName: undefined,
+          content: 'Alpha\\nBeta',
+        },
+      ],
+    };
+    const migrated = migrateLorebookV3Extensions(staleBook);
+    expect(migrated.changed).toBe(true);
+    expect(migrated.book.entries[0].position).toBe('outlet');
+    expect(migrated.book.entries[0].outletName).toBe('Dynamic');
+    expect(migrated.book.entries[0].content).toBe('Alpha\nBeta');
+    expect(unescapeDoubleEscapedLoreContent('<% const x = a.split("\\n"); %>\nHello')).toBe(
+      '<% const x = a.split("\\n"); %>\nHello',
+    );
+  });
+
+  it('renders visual <details> inside custom XML tags and styles prose without breaking HTML attributes', () => {
+    const raw =
+      '<internal_states><details open><summary>Stats</summary><div style="color:gold" onclick="evil()">HP: 100</div></details></internal_states>';
+    const folded = foldUnknownCustomTags(raw, 'fold');
+    expect(folded).toContain('<details open><summary>Stats</summary>');
+    expect(folded).not.toContain('&lt;details');
+    expect(folded).not.toContain('onclick');
+    const segs = splitFloorSegments(folded);
+    expect(segs.some((s) => s.kind === 'html' && s.html.includes('<details open>'))).toBe(true);
+
+    const html = proseTextToStMesHtml(
+      'She said "Hello there," *smiling softly* in \'quiet\' tone <span style="color: #ff0">glow</span> <script>alert(1)</script>',
+      true,
+    );
+    expect(html).toContain('<q>&quot;Hello there,&quot;</q>');
+    expect(html).toContain('<em>smiling softly</em>');
+    expect(html).toContain('<span class="st-single-quote">\'quiet\'</span>');
+    expect(html).toContain('<span style="color: #ff0">glow</span>');
+    expect(html).not.toContain('<script');
+  });
+
+  it('calls OpenAI-Compatible / LM Studio connection profile directly from Node', async () => {
+    let seenBody: Record<string, unknown> | null = null;
+    const srv = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        seenBody = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            model: 'local-vibe-7b',
+            choices: [{ message: { content: 'Rewritten with vivid style.' } }],
+          }),
+        );
+      });
+    });
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    try {
+      const addr = srv.address();
+      if (!addr || typeof addr === 'string') throw new Error('unexpected addr');
+      const result = await generateWithProfile(
+        {
+          id: 'test-lm',
+          name: 'Local LM Studio',
+          type: 'openai_compatible',
+          baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+          modelId: 'local-vibe-7b',
+        },
+        { systemPrompt: 'Translate vibe.', userPrompt: 'hi there' },
+      );
+      expect(result.text).toBe('Rewritten with vivid style.');
+      expect(result.model).toBe('local-vibe-7b');
+      expect((seenBody as { messages?: unknown[] } | null)?.messages).toEqual([
+        { role: 'system', content: 'Translate vibe.' },
+        { role: 'user', content: 'hi there' },
+      ]);
+    } finally {
+      srv.close();
+    }
+  });
+
+  it('ensures all 8 ST pinned system markers, comma-parses regex keywords, auto-sorts WI orders, and inspects chatHistory post-regex', () => {
+    // 1. System markers synthesized in exact prompt_order positions even when omitted from prompts[]
+    const preset = parsePresetJson({
+      prompts: [{ identifier: 'main', name: 'Main Prompt', role: 'system', content: 'SYSTEM' }],
+      prompt_order: [
+        {
+          character_id: 100001,
+          order: [
+            { identifier: 'worldInfoBefore', enabled: true },
+            { identifier: 'main', enabled: true },
+            { identifier: 'chatHistory', enabled: true },
+          ],
+        },
+      ],
+    });
+    expect(preset.prompts.map((p) => p.identifier)).toEqual(['worldInfoBefore', 'main', 'chatHistory']);
+    expect(preset.prompts[0].marker).toBe(true);
+    expect(preset.prompts[2].marker).toBe(true);
+    const full = ensureSystemMarkers(preset.prompts);
+    for (const id of [
+      'worldInfoBefore',
+      'personaDescription',
+      'charDescription',
+      'charPersonality',
+      'scenario',
+      'worldInfoAfter',
+      'dialogueExamples',
+      'chatHistory',
+    ]) {
+      expect(full.some((p) => p.identifier === id && p.marker)).toBe(true);
+    }
+
+    // 2. Comma-separated keywords preserving /regex,with,commas/gi and migrating newlines
+    const keys = parseKeywordList('Them, /zomb(ie|ies){1,2}|undead,infected/gi, Yatsura\nlegacy_line');
+    expect(keys).toEqual(['Them', '/zomb(ie|ies){1,2}|undead,infected/gi', 'Yatsura', 'legacy_line']);
+    expect(formatKeywordList(keys)).toBe('Them, /zomb(ie|ies){1,2}|undead,infected/gi, Yatsura, legacy_line');
+
+    // 3. Auto-sort by numeric order + midpoint recalculation on drag-and-drop
+    const sorted = sortEntriesByOrder([
+      { id: 'c', order: 200 },
+      { id: 'a', order: 10 },
+      { id: 'b', order: 50 },
+    ]);
+    expect(sorted.map((x) => x.id)).toEqual(['a', 'b', 'c']);
+    // Move 'c' (200) between 'a' (10) and 'b' (50) -> order becomes 30
+    const moved = [sorted[0], sorted[2], sorted[1]];
+    expect(recalculateOrdersAfterMove(moved, 1)).toEqual([10, 30, 50]);
+
+    // 4. Inspect -> chatHistory items reflect post-Prompt-Only-regex text and exclude hidden messages
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-inspect-'));
+    try {
+      const store = new StoryLogStore(tmpDir);
+      const t1 = store.appendTurn('card-test', {
+        userMessage: 'Hello there',
+        narrative: '<think>secret</think>Visible reply 1',
+      });
+      const t2 = store.appendTurn('card-test', {
+        userMessage: 'Hidden user',
+        narrative: 'Hidden AI',
+      });
+      store.setHidden('card-test', [
+        { turnId: t2.turnId, part: 'user', hidden: true },
+        { turnId: t2.turnId, part: 'assistant', hidden: true },
+      ]);
+      const items = store.collectBudgetedHistoryItems(
+        store.readTurns('card-test'),
+        'Alice',
+        'Bob',
+        { hasOpening: true, openingText: 'Opening hello', greetingHidden: false },
+        [
+          {
+            scriptName: 'Strip think',
+            findRegex: '/<think>[\\s\\S]*?<\\/think>/g',
+            replaceString: '',
+            disabled: false,
+            placement: [2],
+            promptOnly: true,
+            markdownOnly: false,
+          },
+        ],
+      );
+      expect(t1.index).toBe(1);
+      expect(items.map((i) => [i.name, i.role, i.content])).toEqual([
+        ['chatHistory-0', 'assistant', 'Opening hello'],
+        ['chatHistory-1', 'user', 'Hello there'],
+        ['chatHistory-2', 'assistant', 'Visible reply 1'],
+      ]);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('captures ordered PromptSnapshot itemization, formats raw transcript with/without role headers, reconstructs historical prompts, and copies snapshots on branch fork', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-itemization-'));
+    try {
+      const storage = new TavernStorage(tmpDir);
+      const storyLog = new StoryLogStore(tmpDir);
+      const card = makeBaseCard();
+      card.embeddedLorebook = parseLorebookJson({
+        name: 'CardBook',
+        entries: [
+          {
+            uid: 1,
+            keys: [],
+            constant: true,
+            enabled: true,
+            position: 0,
+            order: 10,
+            comment: 'Before Lore',
+            content: 'BEFORE_WORLD_LORE',
+          },
+          {
+            uid: 2,
+            keys: ['dragon'],
+            constant: false,
+            enabled: true,
+            position: 7,
+            outletName: 'Dynamic',
+            order: 20,
+            comment: 'Dragon Lore',
+            content: 'DRAGON_OUTLET_LORE',
+          },
+        ],
+      });
+      const preset = parsePresetJson({
+        prompts: [
+          { identifier: 'main', name: 'Main Prompt', role: 'system', content: 'MAIN_SYS_PROMPT' },
+          { identifier: 'worldInfoBefore', name: 'Lorebook Before', marker: true },
+          { identifier: 'charDescription', name: 'Char Description', marker: true },
+          { identifier: 'personaDescription', name: 'Persona Description', marker: true },
+          { identifier: 'chatHistory', name: 'Chat History', marker: true },
+          {
+            identifier: 'dynOutlet',
+            name: 'Lorebook Dynamic',
+            role: 'user',
+            content: '{{outlet::Dynamic}}',
+            injection_position: 1,
+            injection_depth: 1,
+            injection_order: 100,
+          },
+          {
+            identifier: 'gmNote',
+            name: 'GM Notebook',
+            role: 'system',
+            content: '<internal_gmnotebook>Keep tension high</internal_gmnotebook>',
+            injection_position: 1,
+            injection_depth: 0,
+            injection_order: 100,
+          },
+        ],
+        prompt_order: [
+          {
+            character_id: 100001,
+            order: [
+              { identifier: 'main', enabled: true },
+              { identifier: 'worldInfoBefore', enabled: true },
+              { identifier: 'charDescription', enabled: true },
+              { identifier: 'personaDescription', enabled: true },
+              { identifier: 'chatHistory', enabled: true },
+              { identifier: 'dynOutlet', enabled: true },
+              { identifier: 'gmNote', enabled: true },
+            ],
+          },
+        ],
+      });
+      storage.saveCard(card);
+      storage.savePreset(preset);
+      storage.saveConfig({
+        activeCardId: card.id,
+        activePresetId: preset.id,
+        userName: 'Bob',
+        userPersona: 'USER_PERSONA_DESC',
+        authorsNoteEnabled: true,
+        authorsNote: 'AUTHORS_NOTE_STEERING',
+      });
+
+      const t1 = storyLog.appendTurn(card.id, {
+        userMessage: 'Tell me about the dragon',
+        narrative: 'The dragon sleeps beneath the mountain.',
+      });
+      const t2 = storyLog.appendTurn(card.id, {
+        userMessage: 'I draw my sword near the dragon',
+        narrative: 'Steel rings out in the cavern.',
+      });
+
+      // 1) Dynamic reconstruction for imported/older message t2 (without saved snapshot)
+      const reconstructed = await getOrReconstructPromptSnapshot(storage, storyLog, {
+        turnId: t2.turnId,
+        messageId: 4,
+      });
+      expect(reconstructed).not.toBeNull();
+      expect(reconstructed!.reconstructed).toBe(true);
+      expect(reconstructed!.targetMessageId).toBe(4);
+
+      const contents = reconstructed!.segments.map((s) => s.content);
+      const idxMain = contents.findIndex((c) => c.includes('MAIN_SYS_PROMPT'));
+      const idxWiBefore = contents.findIndex((c) => c.includes('BEFORE_WORLD_LORE'));
+      const idxCharDesc = contents.findIndex((c) => c.includes('CHAR_DESC'));
+      const idxHist1 = contents.findIndex((c) => c.includes('The dragon sleeps beneath the mountain.'));
+      const idxDynOutlet = contents.findIndex((c) => c.includes('DRAGON_OUTLET_LORE'));
+      const idxAn = contents.findIndex((c) => c.includes('AUTHORS_NOTE_STEERING'));
+      const idxLatestUser = contents.findIndex((c) => c.includes('I draw my sword near the dragon'));
+      const idxGmDepth0 = contents.findIndex((c) => c.includes('<internal_gmnotebook>'));
+
+      // Exact SillyTavern sent order verified top-to-bottom:
+      expect(idxMain).toBeGreaterThanOrEqual(0);
+      expect(idxMain).toBeLessThan(idxWiBefore);
+      expect(idxWiBefore).toBeLessThan(idxCharDesc);
+      expect(idxCharDesc).toBeLessThan(idxHist1);
+      expect(idxHist1).toBeLessThan(idxDynOutlet);
+      expect(idxDynOutlet).toBeLessThan(idxAn);
+      expect(idxAn).toBeLessThan(idxLatestUser);
+      expect(idxLatestUser).toBeLessThan(idxGmDepth0);
+
+      // Summary totals match exact category sum
+      const sum = reconstructed!.summary;
+      expect(sum.worldInfoTokens.before).toBeGreaterThan(0);
+      expect(sum.worldInfoTokens.outlets).toBeGreaterThan(0);
+      expect(sum.characterTokens.description).toBeGreaterThan(0);
+      expect(sum.characterTokens.persona).toBeGreaterThan(0);
+      expect(sum.authorsNoteTokens).toBeGreaterThan(0);
+      expect(sum.depthPromptTokens).toBeGreaterThan(0);
+      expect(sum.chatHistoryCount).toBe(4); // #0 greeting + t1 user + t1 ai + latest user input
+      expect(
+        sum.systemPresetTokens +
+          sum.characterTokens.total +
+          sum.worldInfoTokens.total +
+          sum.chatHistoryTokens +
+          sum.depthAndAnTokens,
+      ).toBe(sum.totalTokens);
+
+      // 2) Raw Prompt Transcript formatting (Role Headers ON vs OFF)
+      const withHeaders = formatRawPromptTranscript(reconstructed!.segments, true);
+      const withoutHeaders = formatRawPromptTranscript(reconstructed!.segments, false);
+      expect(withHeaders).toContain('[SYSTEM]\nMAIN_SYS_PROMPT');
+      expect(withHeaders).toContain('[USER]\nDRAGON_OUTLET_LORE');
+      expect(withHeaders).toContain('[USER]\nI draw my sword near the dragon');
+      expect(withoutHeaders).not.toContain('[SYSTEM]');
+      expect(withoutHeaders).toContain('MAIN_SYS_PROMPT');
+      expect(withoutHeaders).toContain('DRAGON_OUTLET_LORE');
+
+      // 3) Saved snapshot persistence + copy on branch fork + live preview
+      storage.savePromptSnapshot(card.id, t1.turnId, {
+        ...reconstructed!,
+        reconstructed: false,
+        model: 'gemini-2.5-pro',
+      });
+      const loadedSaved = await getOrReconstructPromptSnapshot(storage, storyLog, {
+        turnId: t1.turnId,
+        messageId: 2,
+      });
+      expect(loadedSaved?.reconstructed).toBe(false);
+      expect(loadedSaved?.model).toBe('gemini-2.5-pro');
+
+      const copied = storage.copyPromptSnapshots(card.id, `${card.id}__slot_branch1`, [t1.turnId]);
+      expect(copied).toBe(1);
+      expect(storage.getPromptSnapshot(`${card.id}__slot_branch1`, t1.turnId)?.model).toBe('gemini-2.5-pro');
+
+      const preview = await getOrReconstructPromptSnapshot(storage, storyLog, {
+        previewInput: 'Preview dragon test',
+      });
+      expect(preview?.preview).toBe(true);
+      expect(preview?.segments.some((s) => s.content.includes('Preview dragon test'))).toBe(true);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('supports /del N preserving previous swipes, effective context budget, active WI matchedKeyword, V2 PNG/JSON card & chat exports, and strips <think> from history', () => {
+    // 1) /del parser & swipe preservation
+    expect(parseDeleteCommand('/del')).toEqual({ count: 1 });
+    expect(parseDeleteCommand('/del 3')).toEqual({ count: 3 });
+    expect(parseDeleteCommand('hello')).toBeNull();
+    expect(() => parseDeleteCommand('/del 0')).toThrow();
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-del-swipes-'));
+    try {
+      const store = new StoryLogStore(tmpDir);
+      // Turn 1 with 2 swipes
+      const t1a = store.appendTurn('card-test', { userMessage: 'First prompt', narrative: 'Swipe A' });
+      store.rollbackToTurn('card-test', t1a.turnId, false, { keepAsSwipe: true });
+      const t1b = store.appendTurn('card-test', { userMessage: 'First prompt', narrative: 'Swipe B' });
+      expect(t1b.swipes?.map((s) => s.narrative)).toEqual(['Swipe A', 'Swipe B']);
+      expect(t1b.swipeId).toBe(1);
+
+      // Turn 2 (user + assistant)
+      store.appendTurn('card-test', {
+        userMessage: 'Second prompt',
+        narrative: '<think>Internal thought</think>\nSecond reply',
+        thought: 'Internal thought',
+      });
+
+      // Historical turns ALWAYS strip <think> even with zero regex scripts
+      const histItems = store.collectBudgetedHistoryItems(store.readTurns('card-test'), 'Alice', 'Bob', {}, []);
+      const secondReplyItem = histItems.find((x) => x.content.includes('Second reply'));
+      expect(secondReplyItem?.content).toBe('Second reply');
+      expect(secondReplyItem?.content).not.toContain('Internal thought');
+
+      // `/del 1`: deletes only Second reply, leaving Second prompt as userOnly AND Turn 1 swipes intact
+      const afterDel1 = store.deleteLastMessages('card-test', 1);
+      expect(afterDel1.deletedCount).toBe(1);
+      expect(afterDel1.turns).toHaveLength(2);
+      expect(afterDel1.turns[1].userOnly).toBe(true);
+      expect(afterDel1.turns[1].userMessage).toBe('Second prompt');
+      expect(afterDel1.turns[0].swipes?.map((s) => s.narrative)).toEqual(['Swipe A', 'Swipe B']);
+      expect(afterDel1.turns[0].swipeId).toBe(1);
+
+      // `/del 1` again: deletes Second prompt, leaving Turn 1 and ALL of its < 1/2 > swipes 100% intact!
+      const afterDel2 = store.deleteLastMessages('card-test', 1);
+      expect(afterDel2.deletedCount).toBe(1);
+      expect(afterDel2.turns).toHaveLength(1);
+      expect(afterDel2.turns[0].swipes?.map((s) => s.narrative)).toEqual(['Swipe A', 'Swipe B']);
+      expect(afterDel2.turns[0].swipeId).toBe(1);
+
+      // Chat exporter (.jsonl & .md) preserves swipes and hidden flags
+      const jsonl = exportChatAsSillyTavernJsonl({
+        cardName: 'Alice',
+        userName: 'Bob',
+        openingText: 'Hello Bob!',
+        greetingHidden: true,
+        turns: store.readTurns('card-test'),
+      });
+      const reimported = parseSillyTavernChatJsonl(jsonl, { greetings: ['Hello Bob!'], preserveMessageIds: true });
+      expect(reimported.greetingHidden).toBe(true);
+      expect(reimported.turns[0].swipes?.map((s) => s.narrative)).toEqual(['Swipe A', 'Swipe B']);
+      const md = exportChatAsMarkdown({
+        cardName: 'Alice',
+        userName: 'Bob',
+        openingText: 'Hello Bob!',
+        turns: store.readTurns('card-test'),
+      });
+      expect(md).toContain('# Alice — Chat Transcript');
+      expect(md).toContain('Swipe B');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    // 2) Card V2 JSON + Embedded PNG round-trip
+    const card = makeBaseCard();
+    card.tags = ['fantasy', 'adventure'];
+    card.embeddedLorebook = parseLorebookJson({
+      name: 'AliceBook',
+      entries: [
+        { uid: 1, keys: ['dragon'], constant: false, enabled: true, position: 7, outletName: 'Dynamic', order: 15, comment: 'Dragon Entry', content: 'Fire breathing.' },
+        { uid: 2, keys: [], constant: true, enabled: true, position: 0, order: 5, comment: 'Constant Entry', content: 'Always here.' },
+      ],
+    });
+    const v2Json = toCharacterCardV2Json(card);
+    expect(v2Json.spec).toBe('chara_card_v2');
+    const pngBuf = embedCardV2IntoPng(card);
+    const reparsed = parseCharacterCardPng(pngBuf, 'alice.png');
+    expect(reparsed.name).toBe('Alice');
+    expect(reparsed.tags).toEqual(['fantasy', 'adventure']);
+    expect(reparsed.embeddedLorebook?.entries).toHaveLength(2);
+
+    // 3) Effective Context Budget (145,000 - 6,000 = 139,000) + Active World Info matchedKeyword
+    const bundle = assembleSessionStart({
+      config: {
+        ...makeBaseConfig(),
+        chatCompletion: { openai_max_context: 145000, openai_max_tokens: 6000 },
+      },
+      card,
+      preset: null,
+      lorebooks: [],
+      session: makeSession(),
+      recentTurnTexts: ['We spotted a dragon above the peaks!'],
+      omitDeliveryBlock: true,
+    });
+    expect(bundle.tokenReport.contextSize).toBe(145000);
+    expect(bundle.tokenReport.maxResponseTokens).toBe(6000);
+    expect(bundle.tokenReport.effectiveContextSize).toBe(139000);
+    expect(bundle.promptSnapshot.summary.effectiveContextSize).toBe(139000);
+    expect(bundle.tokenReport.activeWorldInfo).toHaveLength(2);
+    const kwEntry = bundle.tokenReport.activeWorldInfo.find((e) => e.comment === 'Dragon Entry');
+    expect(kwEntry?.strategy).toBe('keyword');
+    expect(kwEntry?.matchedKeyword).toBe('dragon');
+    expect(kwEntry?.outletName).toBe('Dynamic');
+    const constEntry = bundle.tokenReport.activeWorldInfo.find((e) => e.comment === 'Constant Entry');
+    expect(constEntry?.strategy).toBe('constant');
+
+    // 4) Thinking utilities
+    expect(extractThinkingBlocks('<think>plan A</think>\nFinal prose')).toEqual({
+      thought: 'plan A',
+      cleaned: 'Final prose',
+    });
+    expect(stripThinkingBlocks('<thinking>secret</thinking>\nClean text')).toBe('Clean text');
+  });
+
+  it('streams .jsonl chats from disk, stacks Global+Card+Chat lorebooks, merges books, and enforces Global WI Settings & Sticky/Cooldown/Delay/Trigger%', async () => {
+    // 1) Streaming .jsonl parser from disk
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-stream-wi-'));
+    try {
+      const jsonlPath = path.join(tmpDir, 'large-chat.jsonl');
+      const lines = [
+        JSON.stringify({ user_name: 'Bob', character_name: 'Alice', create_date: '2026-01-01' }),
+        JSON.stringify({ name: 'Alice', is_user: false, is_system: false, mes: 'Hello Bob!' }),
+        JSON.stringify({ name: 'Bob', is_user: true, is_system: false, mes: 'Hi Alice' }),
+        JSON.stringify({
+          name: 'Alice',
+          is_user: false,
+          is_system: false,
+          mes: 'Reply V2',
+          swipe_id: 1,
+          swipes: ['Reply V1', 'Reply V2'],
+        }),
+      ];
+      fs.writeFileSync(jsonlPath, lines.join('\n') + '\n', 'utf8');
+      const streamed = await parseSillyTavernChatJsonlStream(jsonlPath, {
+        greetings: ['Hello Bob!'],
+        preserveMessageIds: true,
+      });
+      expect(streamed.greetingIndex).toBe(0);
+      expect(streamed.turns).toHaveLength(1);
+      expect(streamed.turns[0].swipes?.map((s) => s.narrative)).toEqual(['Reply V1', 'Reply V2']);
+      expect(streamed.turns[0].swipeId).toBe(1);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    // 2) Stacked lorebooks (Card Primary + Additional + Chat + Global) + Merge
+    const bookCardPrimary = parseLorebookJson({
+      name: 'CardPrimary',
+      entries: [{ uid: 1, keys: ['cat'], order: 10, content: 'PRIMARY_CAT_LORE', enabled: true }],
+    }, 'CardPrimary', 'book-card-primary');
+    const bookCardExtra = parseLorebookJson({
+      name: 'CardExtra',
+      entries: [{ uid: 1, keys: ['wolf'], order: 20, content: 'EXTRA_WOLF_LORE', enabled: true }],
+    }, 'CardExtra', 'book-card-extra');
+    const bookChat = parseLorebookJson({
+      name: 'ChatBook',
+      entries: [{ uid: 1, keys: ['tavern'], order: 30, content: 'CHAT_TAVERN_LORE', enabled: true }],
+    }, 'ChatBook', 'book-chat');
+    const bookGlobal = parseLorebookJson({
+      name: 'GlobalBook',
+      entries: [{ uid: 1, keys: ['cat'], order: 99, content: 'GLOBAL_CAT_LORE', enabled: true }],
+    }, 'GlobalBook', 'book-global');
+    const byId = new Map([
+      [bookCardPrimary.id, bookCardPrimary],
+      [bookCardExtra.id, bookCardExtra],
+      [bookChat.id, bookChat],
+      [bookGlobal.id, bookGlobal],
+    ]);
+
+    const card = makeBaseCard();
+    card.primaryLorebookId = bookCardPrimary.id;
+    card.additionalLorebookIds = [bookCardExtra.id];
+    const cfg = {
+      ...makeBaseConfig(),
+      activeLorebookIds: [bookGlobal.id],
+      chatLorebookIds: { 'card-test': [bookChat.id] },
+    };
+    const stacked = resolveStackedLorebooks({
+      card,
+      config: cfg,
+      storyKey: 'card-test',
+      getLorebook: (id) => byId.get(id) ?? null,
+    });
+    expect(stacked.lorebooks.map((b) => b.id)).toEqual([
+      'book-card-primary',
+      'book-card-extra',
+      'book-chat',
+      'book-global',
+    ]);
+    expect(stacked.bookSources['book-card-primary']).toBe('character');
+    expect(stacked.bookSources['book-chat']).toBe('chat');
+    expect(stacked.bookSources['book-global']).toBe('global');
+
+    const merged = mergeLorebooks([bookCardPrimary, bookCardExtra], 'Combined Animals');
+    expect(merged.name).toBe('Combined Animals');
+    expect(merged.entries).toHaveLength(2);
+    expect(new Set(merged.entries.map((e) => e.uid)).size).toBe(2);
+
+    // 3) Global WI Settings: Whole-word matching + Insertion Strategy + Budget Overflow
+    const wholeWordScan = scanLorebooks([bookCardPrimary], {
+      recentMessages: ['A caterpillar crawled by.'],
+      currentTurn: 1,
+      cooldownTurns: 0,
+      injectedLorebookTurns: {},
+      globalSettings: { matchWholeWords: true, scanDepth: 5 },
+    });
+    expect(wholeWordScan.triggered).toHaveLength(0);
+
+    const charFirstScan = scanLorebooks([bookCardPrimary, bookGlobal], {
+      recentMessages: ['A stray cat entered.'],
+      currentTurn: 1,
+      cooldownTurns: 0,
+      injectedLorebookTurns: {},
+      bookSources: stacked.bookSources,
+      globalSettings: { insertionStrategy: 'character_first', matchWholeWords: true, budgetCap: 10 },
+    });
+    // Character Lore First prioritizes CardPrimary over GlobalBook even though GlobalBook has higher order
+    expect(charFirstScan.triggered.map((t) => t.bookId)).toEqual(['book-card-primary']);
+    expect(charFirstScan.budgetOverflow).toBe(true);
+
+    // 4) Timed Effects: Delay, Sticky, Cooldown, and Trigger % = 0
+    const timedBook = parseLorebookJson({
+      name: 'TimedBook',
+      entries: [
+        { uid: 1, keys: ['storm'], content: 'STORM_LORE', sticky: 2, cooldown: 2, delay: 2, probability: 100, enabled: true },
+        { uid: 2, keys: ['never'], content: 'NEVER_LORE', probability: 0, enabled: true },
+      ],
+    }, 'TimedBook', 'book-timed');
+
+    // Turn 1: blocked by Delay=2
+    const turn1 = scanLorebooks([timedBook], {
+      recentMessages: ['A storm approaches and never stops.'],
+      currentTurn: 1,
+      cooldownTurns: 0,
+      injectedLorebookTurns: {},
+      globalSettings: { scanDepth: 5 },
+      deterministicProbability: true,
+    });
+    expect(turn1.triggered).toHaveLength(0);
+
+    // Turn 2: Delay satisfied -> triggers & sets sticky until turn 4, cooldown until turn 6
+    const turn2 = scanLorebooks([timedBook], {
+      recentMessages: ['A storm approaches and never stops.'],
+      currentTurn: 2,
+      cooldownTurns: 0,
+      injectedLorebookTurns: {},
+      globalSettings: { scanDepth: 5 },
+      deterministicProbability: true,
+    });
+    expect(turn2.triggered.map((x) => x.entry.uid)).toEqual(['1']);
+    expect(turn2.nextTimedState['book-timed:1']).toEqual({ stickyUntilTurn: 4, cooldownUntilTurn: 6 });
+
+    // Turn 3: keyword absent, but STILL active via Sticky!
+    const turn3 = scanLorebooks([timedBook], {
+      recentMessages: ['Quiet sunny day.'],
+      currentTurn: 3,
+      cooldownTurns: 0,
+      injectedLorebookTurns: {},
+      globalSettings: { scanDepth: 5 },
+      lorebookTimedState: turn2.nextTimedState,
+    });
+    expect(turn3.triggered.map((x) => x.entry.uid)).toEqual(['1']);
+    expect(turn3.triggered[0].matchedKeyword).toContain('Sticky');
+
+    // Turn 5: Sticky expired (4), Cooldown active until 6 -> blocked even when keyword reappears!
+    const turn5 = scanLorebooks([timedBook], {
+      recentMessages: ['Another storm hits!'],
+      currentTurn: 5,
+      cooldownTurns: 0,
+      injectedLorebookTurns: {},
+      globalSettings: { scanDepth: 5 },
+      lorebookTimedState: turn2.nextTimedState,
+    });
+    expect(turn5.triggered).toHaveLength(0);
+    expect(turn5.skippedByCooldown).toContain('book-timed:1');
+  });
+
+  it('enforces Enable Web Search firewall on story-writer and passes Google Search tool on AI Studio & Vertex AI only when ON', async () => {
+    // 1) Defaults to OFF and round-trips through ST preset JSON
+    const defSettings = resolveChatCompletionSettings(null, null);
+    expect(defSettings.enableWebSearch).toBe(false);
+
+    const parsedPreset = parsePresetJson({
+      enable_web_search: true,
+      prompts: [{ identifier: 'main', name: 'Main', role: 'system', content: 'Sys' }],
+    });
+    expect(resolveChatCompletionSettings(null, parsedPreset.samplingMeta).enableWebSearch).toBe(true);
+    const exportedJson = toSillyTavernPresetJson(parsedPreset) as Record<string, unknown>;
+    expect(exportedJson.enable_web_search).toBe(true);
+
+    // 2) PreToolUse firewall on story-writer subagent
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-websearch-fw-'));
+    try {
+      const storage = new TavernStorage(tmpDir);
+      storage.saveConfig({ enabled: true, activeCardId: 'card-test' });
+      const childSession = storage.getSession('writer-sub-1');
+      childSession.isWriterSubagent = true;
+      storage.saveSession(childSession);
+      const baseWriterPayload = {
+        conversationId: 'writer-sub-1',
+        rootConversationId: 'root-conv-1',
+      };
+
+      // When web search is OFF: both PC tools AND search_web are blocked
+      const offRead = handlePreToolUse({ ...baseWriterPayload, toolCall: { name: 'read_file', args: {} } }, storage);
+      expect(offRead.decision).toBe('deny');
+      const offCmd = handlePreToolUse({ ...baseWriterPayload, toolCall: { name: 'run_command', args: {} } }, storage);
+      expect(offCmd.decision).toBe('deny');
+      const offSearch = handlePreToolUse({ ...baseWriterPayload, toolCall: { name: 'search_web', args: {} } }, storage);
+      expect(offSearch.decision).toBe('deny');
+
+      // When web search is ON: search_web is permitted, PC file/edit/terminal tools stay STRICTLY forbidden
+      storage.saveConfig({ chatCompletion: { enable_web_search: true } });
+      const onSearch = handlePreToolUse({ ...baseWriterPayload, toolCall: { name: 'search_web', args: {} } }, storage);
+      expect(onSearch.decision).toBe('allow');
+      const onRead = handlePreToolUse({ ...baseWriterPayload, toolCall: { name: 'read_file', args: {} } }, storage);
+      expect(onRead.decision).toBe('deny');
+      const onWrite = handlePreToolUse({ ...baseWriterPayload, toolCall: { name: 'write_file', args: {} } }, storage);
+      expect(onWrite.decision).toBe('deny');
+      const onCmd = handlePreToolUse({ ...baseWriterPayload, toolCall: { name: 'run_command', args: {} } }, storage);
+      expect(onCmd.decision).toBe('deny');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    // 3) Google AI Studio & Vertex AI payload injects tools: [{ googleSearch: {} }] ONLY when enableWebSearch: true
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (_url: unknown, init?: { body?: string }) => {
+      if (init?.body) capturedBodies.push(JSON.parse(init.body) as Record<string, unknown>);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          candidates: [{ content: { parts: [{ text: 'Grounded reply' }] } }],
+        }),
+        text: async () => '',
+      };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      await generateWithProfile(
+        { id: 'ai', name: 'AI Studio', type: 'google_ai_studio', apiKey: 'k', modelId: 'gemini-2.5-pro' },
+        { systemPrompt: 'sys', userPrompt: 'hi', enableWebSearch: true },
+      );
+      await generateWithProfile(
+        { id: 'ai', name: 'AI Studio', type: 'google_ai_studio', apiKey: 'k', modelId: 'gemini-2.5-pro' },
+        { systemPrompt: 'sys', userPrompt: 'hi', enableWebSearch: false },
+      );
+      await generateWithProfile(
+        {
+          id: 'vx',
+          name: 'Vertex',
+          type: 'vertex_ai',
+          projectId: 'proj',
+          location: 'us-central1',
+          bearerToken: 'tok',
+          modelId: 'gemini-2.5-pro',
+        },
+        { systemPrompt: 'sys', userPrompt: 'hi', enableWebSearch: true },
+      );
+      expect(capturedBodies[0].tools).toEqual([{ googleSearch: {} }]);
+      expect(capturedBodies[1].tools).toBeUndefined();
+      expect(capturedBodies[2].tools).toEqual([{ googleSearch: {} }]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('places AI Lore Notebook below Chat History for KV-cache stability, expands {{scratchpad}}, intercepts <scratchpad_update>, and clones on branch fork', async () => {
+    // 1) Marker order: aiLoreNotebook sits immediately below chatHistory
+    const markers = ensureSystemMarkers([]);
+    const idxHist = markers.findIndex((m) => m.identifier === 'chatHistory');
+    const idxNote = markers.findIndex((m) => m.identifier === 'aiLoreNotebook');
+    expect(idxHist).toBeGreaterThanOrEqual(0);
+    expect(idxNote).toBe(idxHist + 1);
+
+    // 2) Extraction & stripping helpers
+    const extracted = extractScratchpadUpdate(
+      'She drew her blade.\n<scratchpad_update>\nVol 7 Cheat Sheet:\n- Villain weakness: silver\n</scratchpad_update>\n',
+    );
+    expect(extracted.updatedNotebook).toContain('Villain weakness: silver');
+    expect(extracted.cleaned).toBe('She drew her blade.');
+    expect(stripScratchpadUpdateTags('A\n<scratchpad_update>B</scratchpad_update>\nC')).toBe('A\n\nC');
+
+    // 3) Prompt assembly places notebook BELOW Chat History & injects KV-cache self-update instructions only when allowAiSelfUpdates is ON
+    const preset = parsePresetJson({
+      prompts: [
+        { identifier: 'main', name: 'Main', role: 'system', content: 'SYS_TOP' },
+        { identifier: 'chatHistory', name: 'Chat History', marker: true },
+        { identifier: 'aiLoreNotebook', name: 'AI Lore Notebook', marker: true },
+        { identifier: 'macroCheck', name: 'Macro', role: 'system', content: 'MACRO={{scratchpad}}' },
+      ],
+      prompt_order: [
+        {
+          character_id: 100001,
+          order: [
+            { identifier: 'main', enabled: true },
+            { identifier: 'chatHistory', enabled: true },
+            { identifier: 'aiLoreNotebook', enabled: true },
+            { identifier: 'macroCheck', enabled: true },
+          ],
+        },
+      ],
+    });
+    const baseCfg: TavernConfig = {
+      ...makeBaseConfig(),
+      chatCompletion: { enable_web_search: true },
+      aiLoreNotebook: { enabled: true, allowAiSelfUpdates: true, targetTokenBudget: 2000 },
+    };
+    const bundle = assembleSessionStart({
+      config: baseCfg,
+      card: makeBaseCard(),
+      preset,
+      lorebooks: [],
+      session: makeSession(),
+      resumedStoryBlock: 'HISTORY_LINE_1',
+      loreNotebookText: 'VOL7_CHEAT_SHEET',
+      omitDeliveryBlock: false,
+    });
+    const histPos = bundle.systemMessage.indexOf('HISTORY_LINE_1');
+    const notePos = bundle.systemMessage.indexOf('VOL7_CHEAT_SHEET');
+    expect(histPos).toBeGreaterThan(-1);
+    expect(notePos).toBeGreaterThan(histPos);
+    expect(bundle.systemMessage).toContain('MACRO=VOL7_CHEAT_SHEET');
+    expect(bundle.systemMessage).toContain('<scratchpad_update>');
+    expect(bundle.systemMessage).toContain('search_web');
+    expect(bundle.tokenReport.promptTokens.aiLoreNotebook).toBeGreaterThan(0);
+
+    // Read-only mode omits <scratchpad_update> self-update instructions
+    const readOnlyBundle = assembleSessionStart({
+      config: {
+        ...baseCfg,
+        aiLoreNotebook: { enabled: true, allowAiSelfUpdates: false, targetTokenBudget: 2000 },
+      },
+      card: makeBaseCard(),
+      preset,
+      lorebooks: [],
+      session: makeSession(),
+      resumedStoryBlock: 'HISTORY_LINE_1',
+      loreNotebookText: 'VOL7_CHEAT_SHEET',
+      omitDeliveryBlock: true,
+    });
+    expect(readOnlyBundle.systemMessage).toContain('VOL7_CHEAT_SHEET');
+    expect(readOnlyBundle.systemMessage).not.toContain('<scratchpad_update>');
+
+    // 4) commitStoryTurn intercepts <scratchpad_update>, saves to branch notebook, strips from saved prose, and clones on fork
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-lore-notebook-'));
+    try {
+      const storage = new TavernStorage(tmpDir);
+      const storyLog = new StoryLogStore(tmpDir);
+      const card = makeBaseCard();
+      storage.saveCard(card);
+      storage.saveConfig({
+        enabled: true,
+        activeCardId: card.id,
+        aiLoreNotebook: { enabled: true, allowAiSelfUpdates: true, targetTokenBudget: 2000 },
+      });
+
+      const res = await commitStoryTurn(
+        {
+          userMessage: 'We enter the citadel.',
+          narrative: 'Cold wind howled across the ramparts.\n\n<scratchpad_update>Citadel Boss: immune to fire.</scratchpad_update>',
+        },
+        storage,
+        storyLog,
+      );
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.turn.narrative).toBe('Cold wind howled across the ramparts.');
+        expect(res.turn.narrative).not.toContain('<scratchpad_update>');
+        expect(res.turn.displayNarrative ?? '').not.toContain('<scratchpad_update>');
+      }
+      const saved = storage.getBranchLoreNotebook(card.id);
+      expect(saved.content).toBe('Citadel Boss: immune to fire.');
+      expect(saved.lastUpdatedMessageId).toBe(2); // #0 greeting, #1 user, #2 assistant
+
+      // Branch fork copies notebook cleanly
+      storage.copyBranchLoreNotebook(card.id, `${card.id}__slot_fork`);
+      expect(storage.getBranchLoreNotebook(`${card.id}__slot_fork`).content).toBe('Citadel Boss: immune to fire.');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('natively styles <internal_states>, detects all 10 data-sections, formats .tis-row & .tis-scene-header, normalizes legacy styles, and resolves all 5 UI Studio themes', () => {
+    // 1) All 10 section detections
+    expect(detectInternalStateSection('👥 NPC Registry')).toBe('npc');
+    expect(detectInternalStateSection('💭 Character Inner Thoughts')).toBe('thoughts');
+    expect(detectInternalStateSection('❤️ Bonds & Affection')).toBe('bonds');
+    expect(detectInternalStateSection('🎒 Inventory & Gear')).toBe('inventory');
+    expect(detectInternalStateSection('🎲 D&D Combat & Rolls')).toBe('dnd');
+    expect(detectInternalStateSection('🌍 World Simulation')).toBe('worldsim');
+    expect(detectInternalStateSection('🔫 Chekhov Foreshadowing')).toBe('chekhov');
+    expect(detectInternalStateSection('📓 GM Notebook')).toBe('gm');
+    expect(detectInternalStateSection('⚛️ Physics & Momentum')).toBe('physics');
+    expect(detectInternalStateSection('Miscellaneous Notes')).toBe('generic');
+
+    // 2) Full native HTML transform: scene header + outer/inner details + dash rows + legacy style stripping
+    const raw = [
+      '[ 🕰️ 21:45 | 📅 Oct 12 | 📍 Neon Alley ]',
+      'Rain hissed against the asphalt.',
+      '<internal_states>',
+      '<details style="background:red"><summary style="color:yellow">Internal States</summary>',
+      '<details><summary>👥 NPC Registry</summary>',
+      '- <b>Rei</b> | <span style="color:lime">Watching from the rooftop</span>',
+      '- <b>Ken</b> | Reloading sidearm',
+      '</details>',
+      '<details><summary>📓 GM Notebook</summary>',
+      '- <b>Pacing</b> | Escalate ambush next turn',
+      '</details>',
+      '</details>',
+      '</internal_states>',
+    ].join('\n');
+
+    const styled = styleNativeInternalStates(raw, { normalizeLegacyInlineStyles: true });
+    expect(styled).toContain('class="tis-scene-header"');
+    expect(styled).toContain('class="tis-internal-states"');
+    expect(styled).toContain('class="tis-outer-details"');
+    expect(styled).toContain('class="tis-outer-summary"');
+    expect(styled).toContain('class="tis-section" data-section="npc"');
+    expect(styled).toContain('class="tis-section" data-section="gm"');
+    expect(styled).toContain('<div class="tis-row"><b>Rei</b> <span class="tis-sep">|</span> <span>Watching from the rooftop</span></div>');
+    expect(styled).not.toContain('background:red');
+    expect(styled).not.toContain('color:yellow');
+    expect(styled).not.toContain('color:lime');
+
+    // With normalizeLegacyInlineStyles: false, existing inline styles on inner tags are preserved
+    const preserved = styleNativeInternalStates(raw, { normalizeLegacyInlineStyles: false });
+    expect(preserved).toContain('color:lime');
+
+    // 3) UI Studio themes & selector guide
+    expect(BUILT_IN_UI_THEMES).toHaveLength(5);
+    for (const theme of BUILT_IN_UI_THEMES) {
+      const css = resolveUiStudioThemeCss({
+        activeThemeId: theme.id,
+        customCss: '.tis-test-custom { color: cyan; }',
+        normalizeLegacyInlineStyles: true,
+        savedPresets: [],
+      });
+      expect(css).toContain('.tis-internal-states');
+      expect(css).toContain('.tis-test-custom { color: cyan; }');
+    }
+    expect(UI_SELECTOR_GUIDE_MD).toContain('tis-internal-states');
+    expect(UI_SELECTOR_GUIDE_MD).toContain('.tis-scene-header');
+    expect(UI_SELECTOR_GUIDE_MD).toContain('.tis-pop-graphics');
+    expect(UI_SELECTOR_GUIDE_MD).toContain('`gm`');
+  });
+});

@@ -30,11 +30,11 @@ function decodeBase64ToUtf8(b64: string): string {
 export function extractCardJsonFromPngBuffer(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
   if (bytes.length < 8) {
-    throw new Error('无效的 PNG 文件：文件长度不足');
+    throw new Error('Invalid PNG file: file is too short');
   }
   for (let i = 0; i < 8; i += 1) {
     if (bytes[i] !== PNG_SIG[i]) {
-      throw new Error('无效的 PNG 文件：缺少 PNG 文件头签名');
+      throw new Error('Invalid PNG file: missing PNG header signature');
     }
   }
 
@@ -101,7 +101,7 @@ export function extractCardJsonFromPngBuffer(buffer: ArrayBuffer): string {
 
   const rawPayload = textChunks.get('ccv3') ?? textChunks.get('chara');
   if (!rawPayload) {
-    throw new Error('该 PNG 图片中未找到角色卡元数据（缺少 ccv3 或 chara 数据块）');
+    throw new Error('No character card metadata found in this PNG (missing ccv3 or chara chunk)');
   }
 
   const trimmed = rawPayload.trim();

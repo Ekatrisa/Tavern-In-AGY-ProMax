@@ -15,6 +15,13 @@ export interface MacroContext {
   original?: string;
   now?: Date;
   rng?: () => number;
+  /**
+   * World Info Outlet contents grouped by `outletName` (entries sorted by Insertion Order and joined
+   * with newlines). Resolved strictly where `{{outlet::Name}}` appears; missing outlets resolve to ''.
+   */
+  outlets?: Record<string, string>;
+  /** Branch-scoped KV-cache-friendly AI Lore Notebook contents, resolved via `{{scratchpad}}`. */
+  scratchpad?: string;
 }
 
 const TRIM_SENTINEL = '\u0000__TAVERN_TRIM__\u0000';
@@ -113,6 +120,7 @@ function evaluateMacroExpression(expr: string, ctx: MacroContext): string {
   if (lower === 'user') return ctx.user;
   if (lower === 'persona') return ctx.persona ?? '';
   if (lower === 'scenario') return ctx.scenario ?? '';
+  if (lower === 'scratchpad') return ctx.scratchpad ?? '';
   if (lower === 'original') return ctx.original ?? '';
   if (lower === 'newline') return '\n';
   if (lower === 'lastusermessage') return ctx.lastUserMessage ?? '';
@@ -144,6 +152,14 @@ function evaluateMacroExpression(expr: string, ctx: MacroContext): string {
     return evalDiceExpression(rollSpaceMatch[1], ctx.rng ?? Math.random);
   }
 
+  // Legacy SillyTavern comma-form random: {{random:a,b,c}} / {{random a,b,c}}
+  const randomCommaMatch = trimmed.match(/^random(?:\s+|:(?!:))([\s\S]+)$/i);
+  if (randomCommaMatch) {
+    const choices = randomCommaMatch[1].split(',').map((s) => s.trim());
+    const rng = ctx.rng ?? Math.random;
+    return choices[Math.min(choices.length - 1, Math.floor(rng() * choices.length))] ?? '';
+  }
+
   // Colon-delimited macros: {{op::arg1::arg2...}}
   const sepIdx = expr.indexOf('::');
   if (sepIdx !== -1) {
@@ -152,6 +168,16 @@ function evaluateMacroExpression(expr: string, ctx: MacroContext): string {
 
     if (op === 'roll') {
       return evalDiceExpression(rest, ctx.rng ?? Math.random);
+    }
+
+    // World Info Outlet: {{outlet::Name}} -> grouped outlet entries (empty when none triggered)
+    if (op === 'outlet') {
+      const name = rest.trim();
+      if (!ctx.outlets) return '';
+      if (Object.hasOwn(ctx.outlets, name)) return ctx.outlets[name] ?? '';
+      const lowered = name.toLowerCase();
+      const match = Object.keys(ctx.outlets).find((k) => k.toLowerCase() === lowered);
+      return match ? ctx.outlets[match] ?? '' : '';
     }
 
     if (op === 'setvar' || op === 'setglobalvar') {

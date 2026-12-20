@@ -13,7 +13,9 @@ export interface LorebookEntry {
   comment: string;
   enabled: boolean;
   order: number;
-  position: 'before_char' | 'after_char' | 'in_chat';
+  position: LorebookPosition;
+  /** Outlet name for `position === 'outlet'` (ST position 7); injected only via `{{outlet::Name}}` */
+  outletName?: string;
   depth?: number;
   /** SillyTavern in-chat injection role (0=system, 1=user, 2=assistant) */
   role?: 'system' | 'user' | 'assistant';
@@ -23,7 +25,68 @@ export interface LorebookEntry {
   preventRecursion?: boolean;
   delayUntilRecursion?: boolean;
   scanDepth?: number;
+  /** SillyTavern Timed Effects: keep active in context for N turns after trigger (0 = off) */
+  sticky?: number;
+  /** SillyTavern Timed Effects: block re-trigger for N turns after sticky expires (0 = off) */
+  cooldown?: number;
+  /** SillyTavern Timed Effects: only allow activation after turn N (0 = off) */
+  delay?: number;
+  /** SillyTavern Trigger % (1–100; default 100) */
+  probability?: number;
+  /** Whether probability gating is active (default true when probability < 100) */
+  useProbability?: boolean;
 }
+
+export type WorldInfoInsertionStrategy = 'character_first' | 'sorted_evenly' | 'global_first';
+
+export interface WorldInfoGlobalSettings {
+  /** Recent messages scanned by default (default 5) */
+  scanDepth: number;
+  /** Context % budget cap of effective available context (default 43) */
+  contextPercent: number;
+  /** Hard token budget cap (0 = unlimited / use contextPercent only) */
+  budgetCap: number;
+  /** Minimum keyword activations; scans deeper when > 0 (default 0) */
+  minActivations: number;
+  /** Max depth for min-activations fallback (0 = unlimited) */
+  maxDepth: number;
+  /** Max recursion steps (0 = unlimited up to safety limit) */
+  maxRecursionSteps: number;
+  /** Ordering strategy across Character vs Global lorebooks */
+  insertionStrategy: WorldInfoInsertionStrategy;
+  /** Include speaker names in the scanned chat buffer */
+  includeNames: boolean;
+  /** Enable recursive scanning globally */
+  recursiveScan: boolean;
+  /** Global default for Case-Sensitive keyword matching */
+  caseSensitive: boolean;
+  /** Global default for Match Whole Words */
+  matchWholeWords: boolean;
+  /** Score entries by number of matched keywords */
+  useGroupScoring: boolean;
+  /** Surface an overflow indicator when entries are dropped by World Info budget */
+  alertOnOverflow: boolean;
+}
+
+export interface LorebookEntryTimedState {
+  stickyUntilTurn?: number;
+  cooldownUntilTurn?: number;
+}
+
+/**
+ * SillyTavern World Info insertion positions:
+ * 0 before_char · 1 after_char · 2 before_an · 3 after_an · 4 in_chat (@ Depth)
+ * 5 before_example · 6 after_example · 7 outlet
+ */
+export type LorebookPosition =
+  | 'before_char'
+  | 'after_char'
+  | 'before_an'
+  | 'after_an'
+  | 'in_chat'
+  | 'before_example'
+  | 'after_example'
+  | 'outlet';
 
 export interface Lorebook {
   id: string;
@@ -80,6 +143,10 @@ export interface CharacterCard {
   avatar?: string;
   avatarDataUrl?: string;
   embeddedLorebook?: Lorebook;
+  /** Primary standalone World Info lorebook ID linked to this character */
+  primaryLorebookId?: string;
+  /** Additional standalone World Info lorebook IDs linked to this character (active simultaneously) */
+  additionalLorebookIds?: string[];
   regexScripts?: RegexScript[];
   tavernHelperScripts?: TavernHelperScript[];
   customExtensions?: Record<string, unknown>;
@@ -173,7 +240,104 @@ export interface StoryTurn {
   /** Explicit message-variable replacement, including intentionally removed or empty data. */
   statDataReplaced?: boolean;
   options?: Array<{ label: string; category: string; text: string }>;
+  /** Assistant message excluded from AI context (`/hide`, ST `is_system`) but still shown dimmed */
+  hidden?: boolean;
+  /** User message excluded from AI context (`/hide`) */
+  userHidden?: boolean;
+  /** SillyTavern-style alternative assistant replies for this message */
+  swipes?: StorySwipe[];
+  /** Index into `swipes` currently shown/used as `narrative` */
+  swipeId?: number;
+  /** True when a saved exact PromptSnapshot exists on disk for this turn */
+  hasPromptSnapshot?: boolean;
   createdAt: string;
+}
+
+export type PromptSegmentCategory =
+  | 'system_preset'
+  | 'character'
+  | 'world_info'
+  | 'chat_history'
+  | 'depth_an';
+
+export interface PromptSnapshotSegment {
+  role: 'system' | 'user' | 'assistant';
+  label: string;
+  identifier?: string;
+  category: PromptSegmentCategory;
+  subCategory?: string;
+  depth?: number;
+  messageId?: number;
+  tokens: number;
+  content: string;
+}
+
+export interface PromptItemizationSummary {
+  totalTokens: number;
+  contextSize: number;
+  /** SillyTavern effective available prompt window: Math.max(0, contextSize - maxResponseTokens) */
+  effectiveContextSize: number;
+  maxResponseTokens: number;
+  systemPresetTokens: number;
+  characterTokens: {
+    total: number;
+    description: number;
+    personality: number;
+    scenario: number;
+    examples: number;
+    persona: number;
+  };
+  worldInfoTokens: {
+    total: number;
+    before: number;
+    after: number;
+    outlets: number;
+    inChat: number;
+    outletBreakdown: Record<string, number>;
+  };
+  chatHistoryTokens: number;
+  chatHistoryCount: number;
+  depthAndAnTokens: number;
+  authorsNoteTokens: number;
+  depthPromptTokens: number;
+}
+
+export interface ActiveWorldInfoItem {
+  bookId: string;
+  bookName: string;
+  isEmbeddedCard: boolean;
+  uid: string;
+  entryKey: string;
+  comment: string;
+  strategy: 'constant' | 'keyword';
+  matchedKeyword?: string;
+  position: LorebookPosition;
+  outletName?: string;
+  depth?: number;
+  order: number;
+  tokens: number;
+  enabled: boolean;
+}
+
+export interface PromptSnapshot {
+  capturedAt: string;
+  reconstructed?: boolean;
+  preview?: boolean;
+  model?: string;
+  targetMessageId?: number;
+  summary: PromptItemizationSummary;
+  segments: PromptSnapshotSegment[];
+}
+
+export interface StorySwipe {
+  narrative: string;
+  displayNarrative?: string;
+  memorySummary?: string;
+  thought?: string;
+  statData?: Record<string, unknown>;
+  statsSnapshot?: Partial<LiveCharacterState>;
+  options?: Array<{ label: string; category: string; text: string }>;
+  createdAt?: string;
 }
 
 export interface MvuCommand {
@@ -273,6 +437,8 @@ export interface SessionRuntime {
   sessionStartPersonaSignature?: string;
   /** Lorebook entry key (`${bookId}:${uid}`) -> last turn injected */
   injectedLorebookTurns: Record<string, number>;
+  /** Per-entry SillyTavern Timed Effects state (Sticky / Cooldown) keyed by `${bookId}:${uid}` */
+  lorebookTimedState?: Record<string, LorebookEntryTimedState>;
   lastStateInjectedHash: string;
   lastPostHistoryTurn: number;
   recentMessages: string[];
@@ -601,10 +767,31 @@ export interface SessionSnapshot {
   createdAt: string;
 }
 
+export interface ChatSlotMeta {
+  /** Custom branch display name (e.g. "Checkpoint #12" or user-entered name) */
+  name?: string;
+  /** Parent slotId from which this branch was forked */
+  parentSlotId?: string;
+  /** Parent storyKey from which this branch was forked */
+  parentStoryKey?: string;
+  /** SillyTavern Message ID (#N) in the parent branch where this fork occurred */
+  forkMessageId?: number;
+  /** Turn ID in the parent branch where this fork occurred (undefined when forked from #0 greeting) */
+  forkTurnId?: string;
+  /** Kind of message where the fork occurred */
+  forkKind?: 'greeting' | 'user' | 'assistant';
+  createdAt?: string;
+}
+
 export interface ChatSlotSummary {
   slotId: string;
   storyKey: string;
   label: string;
+  name?: string;
+  parentSlotId?: string;
+  forkMessageId?: number;
+  forkTurnId?: string;
+  forkKind?: 'greeting' | 'user' | 'assistant';
   turnCount: number;
   updatedAt: string;
 }
@@ -624,6 +811,38 @@ export type UserPersonaChange =
   | { type: 'create'; name: string; description: string }
   | { type: 'edit'; id: string; name: string; description: string }
   | { type: 'activate' | 'delete'; id: string };
+
+export interface AiLoreNotebookConfig {
+  /** Inject the branch's AI Lore Notebook below Chat History (default false) */
+  enabled: boolean;
+  /** Allow the AI to self-curate via <scratchpad_update> (true) vs Read-Only manual mode (false) */
+  allowAiSelfUpdates: boolean;
+  /** Target token budget guidance for the AI Lore Notebook (default 2000) */
+  targetTokenBudget: number;
+}
+
+export interface BranchLoreNotebook {
+  content: string;
+  updatedAt?: string;
+  lastUpdatedMessageId?: number;
+}
+
+export interface CustomUiThemePreset {
+  id: string;
+  name: string;
+  css: string;
+}
+
+export interface UiStudioConfig {
+  /** Active built-in theme ID (e.g. 'catppuccin-mocha-neon') or custom saved preset ID */
+  activeThemeId: string;
+  /** Live custom CSS injected into <style id="tavern-custom-ui-studio"> */
+  customCss: string;
+  /** Strip legacy inline style="..." attributes inside <internal_states> so older messages adopt the active theme */
+  normalizeLegacyInlineStyles: boolean;
+  /** User-saved custom theme presets */
+  savedPresets: CustomUiThemePreset[];
+}
 
 export interface TavernConfig {
   enabled: boolean;
@@ -686,6 +905,138 @@ export interface TavernConfig {
   tableDatabase?: TableDatabaseConfig;
   /** Pre-generation QRF plot planner configuration (requires directorMode) */
   plotPlanner?: PlotPlannerConfig;
+  /**
+   * Chat Completion settings used when no preset is active (SillyTavern preset JSON keys:
+   * `openai_max_context`, `openai_max_tokens`, `stream_openai`, `squash_system_messages`, `names_behavior`, samplers).
+   */
+  chatCompletion?: Record<string, unknown>;
+  /** Opening greeting (#0) hidden from AI context per storyKey (`/hide 0`) */
+  hiddenGreetings?: Record<string, boolean>;
+  /** Reader font family preset (`clean_sans` | `segoe_ui` | `book_serif` | `literary_serif` | `mono`) */
+  fontFamily?: string;
+  /** Custom prose/dialogue/thought/ambient colors applied to plain text nodes without breaking HTML widgets */
+  proseColor?: string;
+  dialogueColor?: string;
+  thoughtColor?: string;
+  thoughtItalic?: boolean;
+  singleQuoteColor?: string;
+  /** Saved LLM connection profiles (Antigravity Native, Google AI Studio, Vertex AI, OpenAI-Compatible / LM Studio) */
+  connectionProfiles?: ConnectionProfile[];
+  /** Active profile ID used as the Main RP Generator (default: `'antigravity-native'`) */
+  activeConnectionProfileId?: string;
+  /** Customizable Quick Reply / Vibe buttons shown directly above the chat input box */
+  quickReplies?: QuickReplyButton[];
+  /** Optional named-branch & fork-checkpoint metadata keyed by storyKey */
+  chatSlotMeta?: Record<string, ChatSlotMeta>;
+  /** Show collapsible "💭 Thought Process" bar on assistant messages & instruct AGY Native writer to emit <think> (default true) */
+  showModelThinking?: boolean;
+  /** Per-chat/branch linked standalone World Info lorebook IDs (`storyKey -> lorebookId[]`) */
+  chatLorebookIds?: Record<string, string[]>;
+  /** Global SillyTavern World Info / Lorebook Activation Settings */
+  worldInfoSettings?: WorldInfoGlobalSettings;
+  /** KV-Cache-friendly Self-Curated AI Lore Notebook configuration */
+  aiLoreNotebook?: AiLoreNotebookConfig;
+  /** Live Custom UI & HTML Template Studio configuration */
+  uiStudio?: UiStudioConfig;
+}
+
+export function createDefaultAiLoreNotebookConfig(): AiLoreNotebookConfig {
+  return {
+    enabled: false,
+    allowAiSelfUpdates: true,
+    targetTokenBudget: 2000,
+  };
+}
+
+export function resolveAiLoreNotebookConfig(
+  partial?: Partial<AiLoreNotebookConfig> | null,
+): AiLoreNotebookConfig {
+  const def = createDefaultAiLoreNotebookConfig();
+  if (!partial) return def;
+  const budget =
+    typeof partial.targetTokenBudget === 'number' && Number.isFinite(partial.targetTokenBudget)
+      ? Math.max(200, Math.min(32_000, Math.floor(partial.targetTokenBudget)))
+      : def.targetTokenBudget;
+  return {
+    enabled: Boolean(partial.enabled),
+    allowAiSelfUpdates: partial.allowAiSelfUpdates ?? def.allowAiSelfUpdates,
+    targetTokenBudget: budget,
+  };
+}
+
+export function createDefaultUiStudioConfig(): UiStudioConfig {
+  return {
+    activeThemeId: 'catppuccin-mocha-neon',
+    customCss: '',
+    normalizeLegacyInlineStyles: true,
+    savedPresets: [],
+  };
+}
+
+export function resolveUiStudioConfig(partial?: Partial<UiStudioConfig> | null): UiStudioConfig {
+  const def = createDefaultUiStudioConfig();
+  if (!partial) return def;
+  const savedPresets: CustomUiThemePreset[] = Array.isArray(partial.savedPresets)
+    ? partial.savedPresets
+        .filter((p): p is CustomUiThemePreset => Boolean(p && typeof p.id === 'string' && typeof p.name === 'string'))
+        .map((p) => ({ id: p.id.trim(), name: p.name.trim(), css: String(p.css ?? '') }))
+        .filter((p) => p.id && p.name)
+    : [];
+  return {
+    activeThemeId:
+      typeof partial.activeThemeId === 'string' && partial.activeThemeId.trim()
+        ? partial.activeThemeId.trim()
+        : def.activeThemeId,
+    customCss: typeof partial.customCss === 'string' ? partial.customCss : '',
+    normalizeLegacyInlineStyles: partial.normalizeLegacyInlineStyles ?? def.normalizeLegacyInlineStyles,
+    savedPresets,
+  };
+}
+
+export function createDefaultWorldInfoGlobalSettings(): WorldInfoGlobalSettings {
+  return {
+    scanDepth: 5,
+    contextPercent: 43,
+    budgetCap: 0,
+    minActivations: 0,
+    maxDepth: 0,
+    maxRecursionSteps: 0,
+    insertionStrategy: 'character_first',
+    includeNames: true,
+    recursiveScan: true,
+    caseSensitive: false,
+    matchWholeWords: false,
+    useGroupScoring: false,
+    alertOnOverflow: false,
+  };
+}
+
+export function resolveWorldInfoGlobalSettings(
+  partial?: Partial<WorldInfoGlobalSettings> | null,
+): WorldInfoGlobalSettings {
+  const def = createDefaultWorldInfoGlobalSettings();
+  if (!partial) return def;
+  const num = (v: unknown, fallback: number, min: number, max: number) =>
+    typeof v === 'number' && Number.isFinite(v) ? Math.max(min, Math.min(max, Math.floor(v))) : fallback;
+  const strat =
+    partial.insertionStrategy === 'sorted_evenly' || partial.insertionStrategy === 'global_first'
+      ? partial.insertionStrategy
+      : 'character_first';
+  return {
+    scanDepth: num(partial.scanDepth, def.scanDepth, 0, 1000),
+    contextPercent: num(partial.contextPercent, def.contextPercent, 0, 100),
+    budgetCap: num(partial.budgetCap, def.budgetCap, 0, 2_000_000),
+    minActivations: num(partial.minActivations, def.minActivations, 0, 1000),
+    maxDepth: num(partial.maxDepth, def.maxDepth, 0, 10_000),
+    maxRecursionSteps: num(partial.maxRecursionSteps, def.maxRecursionSteps, 0, 20),
+    insertionStrategy: strat,
+    includeNames: partial.includeNames ?? def.includeNames,
+    recursiveScan: partial.recursiveScan ?? def.recursiveScan,
+    caseSensitive: Boolean(partial.caseSensitive),
+    matchWholeWords: Boolean(partial.matchWholeWords),
+    useGroupScoring: Boolean(partial.useGroupScoring),
+    alertOnOverflow: Boolean(partial.alertOnOverflow),
+  };
 }
 
 export function createDefaultImOutputFormat(): ImOutputFormatConfig {
@@ -965,6 +1316,112 @@ export function createDefaultState(): LiveCharacterState {
 export type DirectorSubagentType = 'story-writer' | 'story-writer-enhanced' | 'self';
 export type WriterCommitMode = 'mcp_tool' | 'plain_text_stop_hook';
 
+export type ConnectionBackendType =
+  | 'antigravity_native'
+  | 'google_ai_studio'
+  | 'vertex_ai'
+  | 'openai_compatible';
+
+export type ThinkingLevel = 'off' | 'low' | 'medium' | 'high';
+
+export interface ConnectionProfile {
+  id: string;
+  name: string;
+  type: ConnectionBackendType;
+  /** Google AI Studio / Vertex AI / OpenAI-Compatible API key */
+  apiKey?: string;
+  /** Vertex AI OAuth2 Bearer token (alternative to API key) */
+  bearerToken?: string;
+  /** Vertex AI custom endpoint URL (optional; overrides projectId/location template) */
+  endpoint?: string;
+  /** Vertex AI GCP Project ID */
+  projectId?: string;
+  /** Vertex AI location (e.g. `us-central1` or `global`) */
+  location?: string;
+  /** OpenAI-Compatible / Local LM Studio base URL (e.g. `http://localhost:1234/v1`) */
+  baseUrl?: string;
+  /** Target model ID (e.g. `gemini-2.5-pro`, `local-model`) */
+  modelId?: string;
+  /** Gemini / Vertex thinking level */
+  thinkingLevel?: ThinkingLevel;
+  /** Whether to send Gemini thoughtSignature fields back on multi-turn calls (default false) */
+  sendThoughtSignatures?: boolean;
+}
+
+export interface QuickReplyButton {
+  id: string;
+  label: string;
+  systemPrompt: string;
+  /** Target ConnectionProfile ID (e.g. local LM Studio profile) */
+  profileId: string;
+  enabled?: boolean;
+}
+
+export const ANTIGRAVITY_NATIVE_PROFILE_ID = 'antigravity-native';
+
+export function createDefaultConnectionProfiles(): ConnectionProfile[] {
+  return [
+    {
+      id: ANTIGRAVITY_NATIVE_PROFILE_ID,
+      name: 'Antigravity Native (story-writer)',
+      type: 'antigravity_native',
+    },
+    {
+      id: 'local-lm-studio',
+      name: 'Local LM Studio',
+      type: 'openai_compatible',
+      baseUrl: 'http://localhost:1234/v1',
+      apiKey: '',
+      modelId: '',
+    },
+  ];
+}
+
+export function resolveConnectionProfiles(profiles?: ConnectionProfile[] | null): ConnectionProfile[] {
+  const list = Array.isArray(profiles) && profiles.length > 0 ? [...profiles] : createDefaultConnectionProfiles();
+  if (!list.some((p) => p.id === ANTIGRAVITY_NATIVE_PROFILE_ID)) {
+    list.unshift({
+      id: ANTIGRAVITY_NATIVE_PROFILE_ID,
+      name: 'Antigravity Native (story-writer)',
+      type: 'antigravity_native',
+    });
+  }
+  return list;
+}
+
+export function createDefaultQuickReplies(): QuickReplyButton[] {
+  return [
+    {
+      id: 'qr-vibe-en',
+      label: '✨ Vibe → EN',
+      systemPrompt:
+        'Rewrite and translate the user input into vivid, natural English roleplay prose matching the exact intent, tone, and emotional vibe. Preserve spoken dialogue in double quotes and actions/thoughts in *italics*. Output ONLY the rewritten text with no explanations.',
+      profileId: 'local-lm-studio',
+      enabled: true,
+    },
+    {
+      id: 'qr-polish',
+      label: '🎭 Polish Prose',
+      systemPrompt:
+        'Polish the user roleplay input for richer sensory detail, natural pacing, and expressive dialogue while keeping the exact meaning and player agency intact. Output ONLY the polished text.',
+      profileId: 'local-lm-studio',
+      enabled: true,
+    },
+    {
+      id: 'qr-casual',
+      label: '💬 Naturalize',
+      systemPrompt:
+        'Make this roleplay message sound effortless, grounded, and conversational without sounding robotic or purple. Output ONLY the revised text.',
+      profileId: 'local-lm-studio',
+      enabled: true,
+    },
+  ];
+}
+
+export function resolveQuickReplies(buttons?: QuickReplyButton[] | null): QuickReplyButton[] {
+  return Array.isArray(buttons) ? buttons : createDefaultQuickReplies();
+}
+
 export function resolveDirectorSubagentTypes(
   type?: DirectorSubagentType | string,
 ): {
@@ -1003,6 +1460,15 @@ export function createDefaultConfig(): TavernConfig {
     proseFontSize: 14,
     proseLineHeight: 1.7,
     maxReadingWidth: 0,
+    fontFamily: 'clean_sans',
+    proseColor: '#e2dcd3',
+    dialogueColor: '#99c69b',
+    thoughtColor: '#b9ae9c',
+    thoughtItalic: true,
+    singleQuoteColor: '#d4b483',
+    connectionProfiles: createDefaultConnectionProfiles(),
+    activeConnectionProfileId: ANTIGRAVITY_NATIVE_PROFILE_ID,
+    quickReplies: createDefaultQuickReplies(),
     enableRegexBeautify: true,
     unknownTagMode: 'fold',
     authorsNote: '',

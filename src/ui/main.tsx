@@ -23,7 +23,7 @@ class UiErrorBoundary extends React.Component<{ children: React.ReactNode }, Err
       return (
         <div className="app-shell">
           <div className="card-box">
-            <strong>TavernInAGY 界面渲染异常</strong>
+            <strong>TavernInAGY UI Render Error</strong>
             <div className="muted" style={{ marginTop: 6, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
               {this.state.error.message || String(this.state.error)}
             </div>
@@ -32,7 +32,7 @@ class UiErrorBoundary extends React.Component<{ children: React.ReactNode }, Err
               style={{ marginTop: 10 }}
               onClick={() => this.setState({ error: null })}
             >
-              重试渲染
+              Retry Render
             </button>
           </div>
         </div>

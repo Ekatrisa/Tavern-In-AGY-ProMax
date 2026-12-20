@@ -176,15 +176,15 @@ export function PeriodicAnalyzerSettings({
   return (
     <div className="card-box">
       <div className="row">
-        <strong>周期档案分析（兼容 RUBY v3 配置）</strong>
+        <strong>Periodic Archive Analyzer (RUBY v3 Compatible)</strong>
         <div className="row" style={{ gap: 6 }}>
           <button
             className="btn btn-xs"
             disabled={busy}
             onClick={() => void onRefresh()}
-            title="刷新分析状态与动态档案条目"
+            title="Refresh analyzer status and dynamic archive entries"
           >
-            刷新
+            Refresh
           </button>
           <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12 }}>
             <input
@@ -193,7 +193,7 @@ export function PeriodicAnalyzerSettings({
               disabled={busy}
               onChange={(e) => void savePatch({ enabled: e.currentTarget.checked })}
             />
-            启用
+            Enabled
           </label>
         </div>
       </div>
@@ -201,22 +201,22 @@ export function PeriodicAnalyzerSettings({
       <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
         {hasCardConfig ? (
           <>
-            已识别当前角色卡内嵌配置 · 周期进度：第{' '}
+            Embedded card config detected · Cycle:{' '}
             <strong>
               {status?.currentPosition || 0}/{status?.cycleLength || 0}
             </strong>{' '}
-            位（累计序数 {status?.currentOrdinal || 0}） · 动态档案 {entries.length} 条
-            {(status?.pendingQueueCount ?? 0) > 0 && ` · 待执行队列 ${status?.pendingQueueCount} 项`}
+            (Ordinal {status?.currentOrdinal || 0}) · {entries.length} dynamic entries
+            {(status?.pendingQueueCount ?? 0) > 0 && ` · ${status?.pendingQueueCount} queued`}
           </>
         ) : (
-          <>当前激活角色卡未携带 RUBY 周期分析配置（导入内嵌 RubyAnalyzer 配置的角色卡后自动生效）。</>
+          <>Active character card has no RUBY periodic analyzer config (activates automatically when a card embeds RubyAnalyzer config).</>
         )}
       </div>
 
       {/* Preset selector when card carries multiple analyzer presets */}
       {hasCardConfig && (status?.presets?.length ?? 0) > 1 && (
         <div className="row" style={{ marginTop: 8 }}>
-          <span className="muted" style={{ fontSize: 12 }}>分析方案</span>
+          <span className="muted" style={{ fontSize: 12 }}>Analyzer Preset</span>
           <select
             className="input"
             style={{ maxWidth: 240 }}
@@ -226,7 +226,7 @@ export function PeriodicAnalyzerSettings({
           >
             {status?.presets.map((p) => (
               <option key={p.id} value={p.id}>
-                {p.name}（{p.taskCount} 任务）
+                {p.name} ({p.taskCount} tasks)
               </option>
             ))}
           </select>
@@ -235,7 +235,7 @@ export function PeriodicAnalyzerSettings({
 
       {/* Executor selector */}
       <div className="row" style={{ marginTop: 8 }}>
-        <span className="muted" style={{ fontSize: 12 }}>分析执行器</span>
+        <span className="muted" style={{ fontSize: 12 }}>Executor</span>
         <select
           className="input"
           style={{ maxWidth: 240 }}
@@ -245,15 +245,15 @@ export function PeriodicAnalyzerSettings({
             void savePatch({ executor: e.currentTarget.value as PeriodicAnalyzerExecutor })
           }
         >
-          <option value="subagent">AGY 子智能体（零第三方 Key）</option>
-          <option value="external_api">外部副模型 API（纯后台异步）</option>
+          <option value="subagent">AGY Subagent (No External API Key)</option>
+          <option value="external_api">External Aux Model API (Async Background)</option>
         </select>
       </div>
 
       {cfg.executor === 'subagent' ? (
         <div style={{ marginTop: 8 }}>
           <div className="row">
-            <span className="muted" style={{ fontSize: 12 }}>子智能体档位</span>
+            <span className="muted" style={{ fontSize: 12 }}>Subagent Tier</span>
             <select
               className="input"
               style={{ maxWidth: 200 }}
@@ -265,34 +265,34 @@ export function PeriodicAnalyzerSettings({
                 })
               }
             >
-              <option value="flash">flash（推荐 · 轻量快速）</option>
-              <option value="flash_lite">flash_lite（极速低耗）</option>
-              <option value="pro">pro（强推理大杯）</option>
-              <option value="inherit">inherit（跟随主写手）</option>
+              <option value="flash">flash (Recommended · Fast)</option>
+              <option value="flash_lite">flash_lite (Ultra-Light)</option>
+              <option value="pro">pro (Strong Reasoning)</option>
+              <option value="inherit">inherit (Match Main Writer)</option>
             </select>
           </div>
           <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>
-            在单窗口导演模式下，楼层落笔后若命中到期任务，导演会自动派发一次性分析子智能体（默认{' '}
-            <code>story-analyzer</code>，选用加强版时自动联动加强版分析子体）更新当前周目动态档案并立即销毁，主窗零污染。
+            In Single-Window Director Mode, when a turn completes and triggers scheduled tasks, the director spawns a disposable analyzer subagent (default{' '}
+            <code>story-analyzer</code>, or enhanced variant when Enhanced writer is selected) to update dynamic archives and clean up immediately.
           </div>
         </div>
       ) : (
         <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
           <div className="row">
-            <span className="muted" style={{ fontSize: 12, minWidth: 72 }}>API 地址</span>
+            <span className="muted" style={{ fontSize: 12, minWidth: 72 }}>API URL</span>
             <input
               className="input"
-              placeholder="如 https://api.deepseek.com 或 http://127.0.0.1:11434/v1"
+              placeholder="e.g. https://api.deepseek.com or http://127.0.0.1:11434/v1"
               value={extUrl}
               onChange={(e) => setExtUrl(e.currentTarget.value)}
             />
           </div>
           <div className="row">
-            <span className="muted" style={{ fontSize: 12, minWidth: 72 }}>API 密钥</span>
+            <span className="muted" style={{ fontSize: 12, minWidth: 72 }}>API Key</span>
             <input
               className="input"
               type="password"
-              placeholder={status?.hasExternalApiKey ? '已安全保存在本机（留空保持不变）' : 'sk-...（仅存本机 analyzer-secrets.json）'}
+              placeholder={status?.hasExternalApiKey ? 'Saved locally (leave blank to keep)' : 'sk-... (stored locally in analyzer-secrets.json)'}
               value={extKeyDraft}
               onChange={(e) => setExtKeyDraft(e.currentTarget.value)}
             />
@@ -302,15 +302,15 @@ export function PeriodicAnalyzerSettings({
                 disabled={busy}
                 onClick={() => void savePatch({ clearExternalApiKey: true })}
               >
-                清除
+                Clear
               </button>
             )}
           </div>
           <div className="row">
-            <span className="muted" style={{ fontSize: 12, minWidth: 72 }}>模型名称</span>
+            <span className="muted" style={{ fontSize: 12, minWidth: 72 }}>Model</span>
             <input
               className="input"
-              placeholder="自由填写，如 deepseek-chat / gemini-2.5-flash"
+              placeholder="e.g. deepseek-chat / gemini-2.5-flash"
               value={extModel}
               onChange={(e) => setExtModel(e.currentTarget.value)}
             />
@@ -319,12 +319,12 @@ export function PeriodicAnalyzerSettings({
               disabled={fetchingModels || !extUrl.trim()}
               onClick={() => void handleFetchModels()}
             >
-              {fetchingModels ? '拉取中…' : '拉取模型'}
+              {fetchingModels ? 'Fetching…' : 'Fetch Models'}
             </button>
           </div>
           {modelOptions.length > 0 && (
             <div className="row">
-              <span className="muted" style={{ fontSize: 12, minWidth: 72 }}>快捷选择</span>
+              <span className="muted" style={{ fontSize: 12, minWidth: 72 }}>Quick Pick</span>
               <select
                 className="input"
                 value=""
@@ -332,7 +332,7 @@ export function PeriodicAnalyzerSettings({
                   if (e.currentTarget.value) setExtModel(e.currentTarget.value);
                 }}
               >
-                <option value="">— 从拉取列表填充（共 {modelOptions.length} 个）—</option>
+                <option value="">— Select from fetched models ({modelOptions.length}) —</option>
                 {modelOptions.map((m) => (
                   <option key={m} value={m}>
                     {m}
@@ -367,7 +367,7 @@ export function PeriodicAnalyzerSettings({
                 })
               }
             >
-              <option value="">思考强度：默认</option>
+              <option value="">Reasoning: Default</option>
               <option value="low">low</option>
               <option value="medium">medium</option>
               <option value="high">high</option>
@@ -383,7 +383,7 @@ export function PeriodicAnalyzerSettings({
                   })
                 }
               />
-              DeepSeek 思考
+              DeepSeek Thinking
             </label>
           </div>
           <div className="row" style={{ justifyContent: 'flex-end' }}>
@@ -392,7 +392,7 @@ export function PeriodicAnalyzerSettings({
               disabled={busy}
               onClick={() => void handleSaveExternalApi()}
             >
-              保存外部 API 设置
+              Save External API Settings
             </button>
           </div>
         </div>
@@ -407,7 +407,7 @@ export function PeriodicAnalyzerSettings({
             disabled={busy}
             onChange={(e) => void savePatch({ enableSanitizer: e.currentTarget.checked })}
           />
-          分析结果反八股清洗
+          Anti-Cliché Sanitizer
         </label>
         <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
           <input
@@ -416,7 +416,7 @@ export function PeriodicAnalyzerSettings({
             disabled={busy}
             onChange={(e) => void savePatch({ respectCardFraming: e.currentTarget.checked })}
           />
-          沿用卡片任务格式指令
+          Respect Card Task Format
         </label>
         <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
           <input
@@ -425,12 +425,12 @@ export function PeriodicAnalyzerSettings({
             disabled={busy}
             onChange={(e) => void savePatch({ unlimitedInputChars: e.currentTarget.checked })}
           />
-          无字符上限
+          Unlimited Input Length
         </label>
       </div>
 
       <div className="row" style={{ marginTop: 8, gap: 6, alignItems: 'center' }}>
-        <span className="muted" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>底层总结数据源</span>
+        <span className="muted" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>Summary Data Source</span>
         <select
           className="input"
           value={cfg.summarySource ?? (cfg.useMemorySummary ? 'memory_summary' : 'auto')}
@@ -443,10 +443,10 @@ export function PeriodicAnalyzerSettings({
             });
           }}
         >
-          <option value="auto">自动（优先结构化数据库 / 遵循卡内声明）</option>
-          <option value="table_db">结构化数据库 (shujuku 边界两段替换)</option>
-          <option value="memory_summary">轻量小总结 (memorySummary)</option>
-          <option value="off">关闭（纯增量原文，20 楼窗口）</option>
+          <option value="auto">Auto (Prefer Table DB / Card Declaration)</option>
+          <option value="table_db">Table Database (shujuku boundary replacement)</option>
+          <option value="memory_summary">Lightweight Summary (memorySummary)</option>
+          <option value="off">Off (Raw incremental text, 20-message window)</option>
         </select>
       </div>
 
@@ -467,14 +467,14 @@ export function PeriodicAnalyzerSettings({
               gap: 8,
             }}
           >
-            <span>⚠ 底层结构化数据库未开启，当前将兼容卡内静态条目或回退原文。</span>
+            <span>⚠ Table Database is currently disabled; falling back to static card entries or raw text.</span>
             {onEnableTableDb && (
               <button
                 className="btn btn-xs btn-primary"
                 disabled={busy}
                 onClick={() => void onEnableTableDb()}
               >
-                一键开启结构化数据库
+                Enable Table Database
               </button>
             )}
           </div>
@@ -484,7 +484,7 @@ export function PeriodicAnalyzerSettings({
       {hasCardConfig && tasks.length > 0 && (
         <details style={{ marginTop: 10 }}>
           <summary style={{ cursor: 'pointer', fontSize: 12, fontWeight: 600 }}>
-            分析任务与手动触发（{tasks.length} 项）
+            Analyzer Tasks &amp; Manual Triggers ({tasks.length})
           </summary>
           <div style={{ marginTop: 6, display: 'flex', flexDirection: 'column', gap: 6 }}>
             <div className="row">
@@ -493,16 +493,16 @@ export function PeriodicAnalyzerSettings({
                 disabled={runningSpec !== null}
                 onClick={() => void handleRun(undefined, true)}
               >
-                {runningSpec === '__all__' ? '执行中…' : '▶ 运行全部启用任务'}
+                {runningSpec === '__all__' ? 'Running…' : '▶ Run All Enabled Tasks'}
               </button>
               {status?.lastSnapshot && (
                 <button
                   className="btn btn-xs"
                   disabled={busy}
                   onClick={() => void onRollback()}
-                  title={`恢复 ${status.lastSnapshot.outputKey} 至 ${formatTime(status.lastSnapshot.at)} 之前的内容`}
+                  title={`Restore ${status.lastSnapshot.outputKey} to state before ${formatTime(status.lastSnapshot.at)}`}
                 >
-                  ⏪ 回滚上一版快照
+                  ⏪ Rollback Last Snapshot
                 </button>
               )}
             </div>
@@ -521,8 +521,8 @@ export function PeriodicAnalyzerSettings({
                   <span>
                     <strong>{t.displayName}</strong>{' '}
                     <span className="muted">
-                      位[{t.cyclePositions.join(',')}] · {t.outputConstant ? '蓝灯常驻' : '绿灯触发'}
-                      {t.keywordScanEnabled ? ' · 关键词扫描' : ''} · 书签#{t.bookmark}
+                      Pos[{t.cyclePositions.join(',')}] · {t.outputConstant ? 'Constant (Blue)' : 'Keyword (Green)'}
+                      {t.keywordScanEnabled ? ' · Keyword Scan' : ''} · Bookmark #{t.bookmark}
                     </span>
                   </span>
                 </div>
@@ -531,7 +531,7 @@ export function PeriodicAnalyzerSettings({
                   disabled={runningSpec !== null || !t.enabled}
                   onClick={() => void handleRun(t.taskKey === 'startup' ? 'startup' : String(t.id), false)}
                 >
-                  {runningSpec === (t.taskKey === 'startup' ? 'startup' : String(t.id)) ? '执行中…' : '运行'}
+                  {runningSpec === (t.taskKey === 'startup' ? 'startup' : String(t.id)) ? 'Running…' : 'Run'}
                 </button>
               </div>
             ))}
@@ -543,7 +543,7 @@ export function PeriodicAnalyzerSettings({
       {entries.length > 0 && (
         <details style={{ marginTop: 8 }}>
           <summary style={{ cursor: 'pointer', fontSize: 12, fontWeight: 600 }}>
-            当前周目动态档案条目（{entries.length} 条 · 自动注入下轮上下文）
+            Dynamic Archive Entries ({entries.length} · Auto-injected into next turn)
           </summary>
           <div style={{ marginTop: 6, display: 'flex', flexDirection: 'column', gap: 6 }}>
             {entries.map((entry) => (
@@ -560,8 +560,8 @@ export function PeriodicAnalyzerSettings({
                   <span>
                     <strong>{entry.comment || entry.keys[0]}</strong>{' '}
                     <span className="muted">
-                      ({entry.constant ? '常驻' : '关键词'} · {entry.position}
-                      {entry.position === 'in_chat' ? `@D${entry.depth ?? 4}` : ''} · {entry.content.length}字)
+                      ({entry.constant ? 'Constant' : 'Keyword'} · {entry.position}
+                      {entry.position === 'in_chat' ? `@D${entry.depth ?? 4}` : ''} · {entry.content.length} chars)
                     </span>
                   </span>
                   <div className="row" style={{ gap: 4 }}>
@@ -571,7 +571,7 @@ export function PeriodicAnalyzerSettings({
                         void onUpdateEntry({ uid: entry.uid, enabled: !entry.enabled })
                       }
                     >
-                      {entry.enabled ? '已启' : '已停'}
+                      {entry.enabled ? 'On' : 'Off'}
                     </button>
                     <button
                       className="btn btn-xs"
@@ -584,13 +584,13 @@ export function PeriodicAnalyzerSettings({
                         }
                       }}
                     >
-                      {editingUid === entry.uid ? '取消' : '编辑'}
+                      {editingUid === entry.uid ? 'Cancel' : 'Edit'}
                     </button>
                     <button
                       className="btn btn-xs"
                       onClick={() => void onUpdateEntry({ uid: entry.uid, deleteEntry: true })}
                     >
-                      删除
+                      Delete
                     </button>
                   </div>
                 </div>
@@ -611,7 +611,7 @@ export function PeriodicAnalyzerSettings({
                           setEditingUid(null);
                         }}
                       >
-                        保存条目
+                        Save Entry
                       </button>
                     </div>
                   </div>
@@ -639,14 +639,14 @@ export function PeriodicAnalyzerSettings({
       {logs.length > 0 && (
         <details style={{ marginTop: 8 }}>
           <summary style={{ cursor: 'pointer', fontSize: 12, fontWeight: 600 }}>
-            最近分析日志（{logs.length} 条）
+            Recent Analyzer Logs ({logs.length})
           </summary>
           <div style={{ marginTop: 6, display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11 }}>
             {logs.slice(0, 12).map((l, i) => (
               <div key={`${l.at}-${i}`} className="muted">
-                [{formatTime(l.at)}] {l.ok ? '✓' : '✗'} {l.displayName} ({l.executor === 'subagent' ? '子智能体' : '外部API'})
-                {l.floorsRead ? ` · 楼层 ${l.floorsRead}` : ''}
-                {l.sanitizedSummary ? ` · 清洗: ${l.sanitizedSummary}` : ''}
+                [{formatTime(l.at)}] {l.ok ? '✓' : '✗'} {l.displayName} ({l.executor === 'subagent' ? 'Subagent' : 'External API'})
+                {l.floorsRead ? ` · Messages ${l.floorsRead}` : ''}
+                {l.sanitizedSummary ? ` · Sanitized: ${l.sanitizedSummary}` : ''}
                 {l.reason ? ` · ${l.reason}` : ''}
               </div>
             ))}

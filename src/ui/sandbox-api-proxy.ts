@@ -67,12 +67,12 @@ export function createChatApiFetch(nativeFetch: typeof fetch, proxy: SandboxApiP
       if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error();
     } catch {
       signal?.throwIfAborted();
-      return Response.json({ error: { message: '请求体必须是 JSON 对象' } }, { status: 400 });
+      return Response.json({ error: { message: 'Request body must be a JSON object' } }, { status: 400 });
     }
     let payload: Record<string, unknown> = body;
     if (external) {
       if (external.username || external.password) {
-        return Response.json({ error: { message: '模型 URL 不能包含账号或密码' } }, { status: 400 });
+        return Response.json({ error: { message: 'Model URL must not contain credentials' } }, { status: 400 });
       }
       external.hash = '';
       const authorization = new Headers(init?.headers ?? request?.headers).get('Authorization');
@@ -104,7 +104,7 @@ export function createChatApiFetch(nativeFetch: typeof fetch, proxy: SandboxApiP
       });
       if (!deltas.some(({ delta }) => delta.content || delta.tool_calls?.length || delta.function_call ||
         delta.reasoning || delta.reasoning_content || delta.refusal)) {
-        return Response.json({ error: { message: completion?.error?.message || '接口返回了空的补全结果' } }, { status: 422, headers });
+        return Response.json({ error: { message: completion?.error?.message || 'Endpoint returned an empty completion' } }, { status: 422, headers });
       }
       const chunk = {
         id: completion?.id,
@@ -131,7 +131,7 @@ export async function replyToApiProxy(
     if (!proxy) throw new Error();
     result = await proxy(msg.mode, (msg.payload ?? {}) as Record<string, unknown>);
   } catch {
-    result = { status: 502, body: { error: { message: '侧栏无法连接模型转发工具' } } };
+    result = { status: 502, body: { error: { message: 'Side pane could not reach the model proxy tool' } } };
   }
   frame.postMessage({ type: 'tavern:apiProxyResponse', widgetId: msg.widgetId, requestId: msg.requestId, ...result }, '*');
 }

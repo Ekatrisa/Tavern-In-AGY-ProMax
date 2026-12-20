@@ -73,19 +73,19 @@ export function UserPersonas({ open, pending, refresh, request, onSnapshot }: Pr
   }
   const locked = busy || pending;
   return (
-    <section className="main-scroll persona-panel" aria-label="玩家人设">
+    <section className="main-scroll persona-panel" aria-label="User Personas">
       <div className="row">
-        <strong>{draft ? (draft.id ? '编辑人设' : '新建人设') : '玩家人设'}</strong>
+        <strong>{draft ? (draft.id ? 'Edit Persona' : 'New Persona') : 'User Personas'}</strong>
         {!draft && shelf && <button className="btn btn-primary" disabled={busy}
-          onClick={() => edit({ id: '', name: '', description: '' })}>+ 新建</button>}
+          onClick={() => edit({ id: '', name: '', description: '' })}>+ New</button>}
       </div>
-      {pending && <div className="muted">当前楼层正在生成，完成后可保存或切换。</div>}
+      {pending && <div className="muted">A reply is currently generating. You can save or switch personas once it finishes.</div>}
       {error && <div className="row" role="alert">
         <span>{error}</span>
-        {draft ? <button className="btn" type="button" onClick={() => edit(null)}>放弃编辑并刷新</button> :
-          <button className="btn" type="button" onClick={() => setReload(n => n + 1)}>刷新</button>}
+        {draft ? <button className="btn" type="button" onClick={() => edit(null)}>Discard &amp; Refresh</button> :
+          <button className="btn" type="button" onClick={() => setReload(n => n + 1)}>Refresh</button>}
       </div>}
-      {!shelf && !error && <div className="muted">正在读取人设…</div>}
+      {!shelf && !error && <div className="muted">Loading personas…</div>}
       {shelf && (draft ? (
         <form className="persona-editor" onSubmit={event => {
           event.preventDefault();
@@ -93,34 +93,34 @@ export function UserPersonas({ open, pending, refresh, request, onSnapshot }: Pr
           const fields = { name: draft.name, description: draft.description };
           void submit(draft.id ? { type: 'edit', id: draft.id, ...fields } : { type: 'create', ...fields });
         }}>
-          <label>玩家称呼 <code>{'{{user}}'}</code>
+          <label>Persona Name <code>{'{{user}}'}</code>
             <input className="input" required disabled={busy} autoFocus value={draft.name}
               onChange={e => setDraft({ ...draft, name: e.target.value })} />
           </label>
-          <label>人设描述 <code>{'{{persona}}'}</code>
+          <label>Persona Description <code>{'{{persona}}'}</code>
             <textarea className="textarea" disabled={busy} value={draft.description}
-              placeholder="身份、经历、性格，以及你想让故事知道的事。"
+              placeholder="Identity, background, personality, and anything you want the story to know."
               onChange={e => setDraft({ ...draft, description: e.target.value })} />
           </label>
           <div className="persona-actions">
             <button className="btn btn-primary" disabled={locked || !draft.name.trim() || confirmDelete} type="submit">
-              {draft.id ? '保存' : '创建并使用'}
+              {draft.id ? 'Save' : 'Create & Activate'}
             </button>
-            <button className="btn" type="button" disabled={busy} onClick={() => edit(null)}>取消</button>
+            <button className="btn" type="button" disabled={busy} onClick={() => edit(null)}>Cancel</button>
             {draft.id && draft.id !== shelf.activeId && !confirmDelete &&
               <button className="btn btn-danger" type="button" disabled={locked}
-                onClick={() => setConfirmDelete(true)}>删除</button>}
+                onClick={() => setConfirmDelete(true)}>Delete</button>}
           </div>
           {confirmDelete && <div className="persona-actions" role="alert">
-            <span>删除这份人设？已写入的楼层会保留。</span>
+            <span>Delete this persona? Existing chat messages will be preserved.</span>
             <button className="btn btn-danger" disabled={locked} type="button"
-              onClick={() => void submit({ type: 'delete', id: draft.id })}>确认删除</button>
-            <button className="btn" type="button" disabled={busy} onClick={() => setConfirmDelete(false)}>保留</button>
+              onClick={() => void submit({ type: 'delete', id: draft.id })}>Confirm Delete</button>
+            <button className="btn" type="button" disabled={busy} onClick={() => setConfirmDelete(false)}>Keep</button>
           </div>}
         </form>
       ) : (
         <>
-          <div className="persona-help">所有角色卡共用当前玩家。切换后从下一轮生效，不改写已有楼层。</div>
+          <div className="persona-help">Shared across all character cards. Switching takes effect on the next turn without altering past messages.</div>
           <ul className="persona-list">
             {shelf.profiles.map(profile => {
               const active = profile.id === shelf.activeId;
@@ -129,13 +129,13 @@ export function UserPersonas({ open, pending, refresh, request, onSnapshot }: Pr
                   <div className="row">
                     <strong>{profile.name}</strong>
                     <div className="persona-actions">
-                      {active ? <span>使用中</span> :
+                      {active ? <span>Active</span> :
                         <button className="btn" disabled={locked}
-                          onClick={() => void submit({ type: 'activate', id: profile.id })}>使用</button>}
-                      <button className="btn" disabled={busy} onClick={() => edit(profile)}>编辑</button>
+                          onClick={() => void submit({ type: 'activate', id: profile.id })}>Use</button>}
+                      <button className="btn" disabled={busy} onClick={() => edit(profile)}>Edit</button>
                     </div>
                   </div>
-                  <p>{profile.description || '还没有填写人设描述'}</p>
+                  <p>{profile.description || 'No persona description set yet.'}</p>
                 </li>
               );
             })}

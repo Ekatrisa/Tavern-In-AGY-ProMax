@@ -1,7 +1,24 @@
 import { isDirectMain } from './is-direct-main.js';
+import { resolveChatCompletionSettings } from '../core/chat-completion.js';
 import { TavernStorage } from '../core/storage.js';
 import { resolveStoryKey } from '../core/story-log.js';
 import { readTurnPersona } from '../core/user-personas.js';
+
+const WEB_SEARCH_TOOL_NAMES = new Set(['search_web', 'web_search']);
+const FORBIDDEN_WRITER_TOOLS = new Set([
+  'read_file',
+  'write_file',
+  'edit_file',
+  'multi_replace_file_content',
+  'replace_file_content',
+  'write_to_file',
+  'view_file',
+  'run_command',
+  'find_by_name',
+  'grep_search',
+  'list_dir',
+  'delete_file',
+]);
 
 interface PreToolUseInput {
   conversationId?: string;
@@ -21,18 +38,44 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 export function handlePreToolUse(payload: PreToolUseInput, storage = new TavernStorage()): Result {
   const { toolCall, conversationId, rootConversationId } = payload;
   if (!toolCall || !conversationId || !rootConversationId || conversationId === rootConversationId) return ALLOW;
-  const args = asRecord(toolCall.args);
-  if (!args) return ALLOW;
+  const toolName = toolCall.name ?? '';
+  const childSession = storage.getSession(conversationId);
+  const args = asRecord(toolCall.args) ?? {};
 
-  const eager = toolCall.name === 'mcp_tavern-in-agy_tavern-in-agy_story_commit_turn';
-  const lazy = toolCall.name === 'call_mcp_tool' &&
+  const eager = toolName === 'mcp_tavern-in-agy_tavern-in-agy_story_commit_turn';
+  const lazy = toolName === 'call_mcp_tool' &&
     args.ServerName === 'tavern-in-agy_tavern-in-agy' && args.ToolName === 'story_commit_turn';
+
+  // Strict tool firewall for story-writer subagents:
+  // - Never allow PC file, edit, or terminal tools.
+  // - Allow `search_web` ONLY when the active preset's "Enable Web Search" toggle is ON.
+  if (childSession.isWriterSubagent && !childSession.isAnalyzerSubagent && !eager && !lazy) {
+    if (FORBIDDEN_WRITER_TOOLS.has(toolName)) {
+      return {
+        decision: 'deny',
+        reason: `Tool "${toolName}" is strictly forbidden in RP story-writer mode (no PC file, edit, or terminal access).`,
+      };
+    }
+    if (WEB_SEARCH_TOOL_NAMES.has(toolName)) {
+      const cfg = storage.getConfig();
+      const preset = cfg.activePresetId ? storage.getPreset(cfg.activePresetId) : null;
+      const cc = resolveChatCompletionSettings(cfg.chatCompletion, preset?.samplingMeta);
+      if (!cc.enableWebSearch) {
+        return {
+          decision: 'deny',
+          reason: 'Web Search is disabled in the active Preset. Do not call search_web; write the RP reply directly.',
+        };
+      }
+      return ALLOW;
+    }
+  }
+
   if (!eager && !lazy) return ALLOW;
   const target = eager ? args : asRecord(args.Arguments);
   if (!target) return ALLOW;
 
   // Never mint an ID from the active turn. Look up this specific child, bound once at spawn.
-  const binding = storage.getSession(conversationId).writerTurnBinding;
+  const binding = childSession.writerTurnBinding;
   if (!binding || binding.rootConversationId !== rootConversationId) return ALLOW;
   const config = storage.getConfig();
   const shared = storage.getSession('default');

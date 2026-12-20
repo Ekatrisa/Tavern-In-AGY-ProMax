@@ -2,9 +2,20 @@ import { clearTurnHandoff } from '../core/story-turn-handoff.js';
 import { applyMvuUpdates, computeMvuBlockSignature } from '../core/mvu-engine.js';
 import { readableMvuData } from '../core/mvu-data.js';
 import { closeDanglingCotTags } from '../core/regex-engine.js';
+import { extractThinkingBlocks } from '../core/thinking-utils.js';
+import { extractScratchpadUpdate, stripScratchpadUpdateTags } from '../core/scratchpad-utils.js';
 import { TavernStorage } from '../core/storage.js';
 import { StoryLogStore, resolveStoryKey, storyTurnText } from '../core/story-log.js';
-import type { LiveCharacterState, MvuCommand, StoryTurn, TavernConfig } from '../core/types.js';
+import {
+  resolveAiLoreNotebookConfig,
+  type LiveCharacterState,
+  type MvuCommand,
+  type PromptSnapshot,
+  type StoryTurn,
+  type TavernConfig,
+} from '../core/types.js';
+import { buildMessageIdMap } from '../core/message-ids.js';
+import { resolveActiveOpeningGreeting } from '../core/analyzer-engine.js';
 import { readTurnPersona } from '../core/user-personas.js';
 import { evaluatePostCommitBackgroundWork } from './analyzer-runner.js';
 import { dispatchImTurnOutput } from './im-dispatcher.js';
@@ -34,6 +45,8 @@ export interface CommitStoryTurnInput {
         text?: string | null;
       }
   > | null;
+  /** Optional exact PromptSnapshot captured by direct external/local generation */
+  promptSnapshot?: PromptSnapshot | null;
 }
 
 export type CommitStoryTurnResult =
@@ -113,8 +126,11 @@ export async function commitStoryTurn(
   }
   st.updatedAt = new Date().toISOString();
 
+  // Intercept <scratchpad_update>...</scratchpad_update> across all backends BEFORE MVU/prose persistence
+  // so Chat History remains 100% immutable clean prose and KV-cache prefix stays untouched.
+  const scratchpadExtracted = extractScratchpadUpdate(args.narrative);
   // Close any dangling CoT tags before MVU/memory extraction so mentions inside CoT never bridge across prose
-  const healedNarrativeInput = closeDanglingCotTags(args.narrative);
+  const healedNarrativeInput = closeDanglingCotTags(scratchpadExtracted.cleaned);
   // Apply generic MVU JSONPatch / _.set / _.add / _.insert / _.remove updates if present in narrative
   const activeCardForMvu = config.activeCardId ? storage.getCard(config.activeCardId) : null;
   const mvuCommands: MvuCommand[] = [];
@@ -147,18 +163,58 @@ export async function commitStoryTurn(
     undefined;
   const turnSource = session.lastTurnSource ?? 'chat';
   const turnImTarget = session.lastTurnImTarget;
+  const resolvedPromptSnapshot =
+    args.promptSnapshot ?? storage.consumePendingPromptSnapshot(storyKey) ?? undefined;
   const text = storyTurnText(mvuRes.cleanedText, mvuRes.displayText);
+  // Extract inline <think>/<thinking>/<thought> into turn.thought so it renders cleanly
+  // in the collapsible "💭 Thought Process" bar across all backends.
+  const extractedThinking = extractThinkingBlocks(text.narrative);
+  const combinedThought =
+    [args.thought?.trim() ?? '', extractedThinking.thought ?? ''].filter(Boolean).join('\n\n') || undefined;
+  const cleanedDisplay =
+    text.displayNarrative !== undefined ? stripScratchpadUpdateTags(text.displayNarrative) : undefined;
   const turn = storyLog.appendTurn(storyKey, {
     userMessage: resolvedUserMessage,
     userName,
-    ...text,
+    narrative: extractedThinking.cleaned || text.narrative,
+    ...(cleanedDisplay !== undefined ? { displayNarrative: cleanedDisplay } : {}),
     ...(mvuCommands.length ? { mvuCommands } : {}),
-    thought: args.thought ?? undefined,
+    thought: combinedThought,
     memorySummary: text.memorySummary || args.summary?.trim() || undefined,
     statsSnapshot: { ...st },
     statData: session.statData,
     options: normalizedOptions.length > 0 ? normalizedOptions : undefined,
+    ...(resolvedPromptSnapshot ? { hasPromptSnapshot: true } : {}),
   });
+
+  // Persist AI Lore Notebook update when enabled & self-updates are allowed
+  const nbCfg = resolveAiLoreNotebookConfig(config.aiLoreNotebook);
+  if (scratchpadExtracted.updatedNotebook !== undefined && nbCfg.enabled && nbCfg.allowAiSelfUpdates) {
+    try {
+      const allTurnsNow = storyLog.readTurns(storyKey);
+      const hasOpening = Boolean(
+        activeCardForMvu &&
+          resolveActiveOpeningGreeting(activeCardForMvu, config.activeGreetingIndices?.[storyKey] ?? 0),
+      );
+      const idMap = buildMessageIdMap(allTurnsNow, { hasOpening });
+      const aiMsgEntry = [...idMap].reverse().find((m) => m.turnId === turn.turnId && m.kind === 'assistant');
+      storage.saveBranchLoreNotebook(storyKey, {
+        content: scratchpadExtracted.updatedNotebook,
+        updatedAt: new Date().toISOString(),
+        lastUpdatedMessageId: aiMsgEntry?.id ?? turn.index,
+      });
+    } catch {
+      // non-fatal best-effort notebook persistence
+    }
+  }
+
+  if (resolvedPromptSnapshot) {
+    try {
+      storage.savePromptSnapshot(storyKey, turn.turnId, resolvedPromptSnapshot, turn.swipeId ?? 0);
+    } catch {
+      // non-fatal best-effort prompt snapshot persistence
+    }
+  }
 
   // Consume the pending input and its persona only once the floor is on disk.
   clearTurnHandoff(session);

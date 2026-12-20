@@ -1,5 +1,6 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { batchCardAvatars, getCardLibraryPage, indexCardLibrary, parseCardLibraryPageInput, CardAvatarCache, type CardLibraryEntry } from '../core/card-library';
+import { ActionPopover } from './ActionPopover';
 
 interface LibraryCard extends CardLibraryEntry {
   avatarDataUrl?: string;
@@ -7,6 +8,8 @@ interface LibraryCard extends CardLibraryEntry {
   scenario: string;
   hasEmbeddedLorebook: boolean;
   embeddedLorebookCount: number;
+  primaryLorebookId?: string;
+  additionalLorebookIds?: string[];
 }
 
 interface Props {
@@ -16,14 +19,40 @@ interface Props {
   activateDisabled: boolean;
   deleteDisabled: boolean;
   onSelect: (id: string | null) => void;
+  onEdit?: (id: string) => void;
   onDelete: (id: string) => void;
+  onDuplicate?: (id: string) => void;
+  onExportCard?: (id: string, format: 'json' | 'png') => void;
+  onChangeAvatar?: (id: string, file: File) => void;
+  onLinkLorebooks?: (id: string) => void;
+  onExtractCardLore?: (id: string) => void;
   requestFavorites: (change?: { id: string; favorite: boolean }, signal?: AbortSignal) => Promise<string[]>;
   loadAvatars: (ids: string[], signal: AbortSignal) => Promise<Array<{ id: string; dataUrl: string }>>;
 }
 
-export function CharacterCardLibrary({ cards, activeId, avatarRefresh, activateDisabled, deleteDisabled, onSelect, onDelete, loadAvatars, requestFavorites }: Props) {
+export function CharacterCardLibrary({
+  cards,
+  activeId,
+  avatarRefresh,
+  activateDisabled,
+  deleteDisabled,
+  onSelect,
+  onEdit,
+  onDelete,
+  onDuplicate,
+  onExportCard,
+  onChangeAvatar,
+  onLinkLorebooks,
+  onExtractCardLore,
+  loadAvatars,
+  requestFavorites,
+}: Props) {
   const [input, setInput] = useState('');
   const [query, setQuery] = useState('');
+  const [selectedTag, setSelectedTag] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const avatarInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingAvatarCardId = useRef<string | null>(null);
   const [favoriteIds, setFavoriteIds] = useState<ReadonlySet<string> | null>(null);
   const [onlyFavorites, setOnlyFavorites] = useState(false);
   const [favoriteBusy, setFavoriteBusy] = useState(false);
@@ -42,10 +71,26 @@ export function CharacterCardLibrary({ cards, activeId, avatarRefresh, activateD
   const search = useRef<HTMLInputElement>(null);
   const libraryRef = useRef<HTMLElement>(null);
   const searchId = useId();
-  const index = useMemo(() => indexCardLibrary(cards, activeId), [cards, activeId]);
+  const allTags = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const c of cards) {
+      for (const raw of c.tags ?? []) {
+        const tag = raw.trim();
+        if (!tag) continue;
+        counts.set(tag, (counts.get(tag) ?? 0) + 1);
+      }
+    }
+    return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  }, [cards]);
+  const tagFilteredCards = useMemo(() => {
+    if (!selectedTag) return cards;
+    const needle = selectedTag.toLowerCase();
+    return cards.filter((c) => (c.tags ?? []).some((t) => t.trim().toLowerCase() === needle));
+  }, [cards, selectedTag]);
+  const index = useMemo(() => indexCardLibrary(tagFilteredCards, activeId), [tagFilteredCards, activeId]);
   const favoriteCount = useMemo(
-    () => cards.reduce((count, card) => count + (favoriteIds?.has(card.id) ? 1 : 0), 0),
-    [cards, favoriteIds],
+    () => tagFilteredCards.reduce((count, card) => count + (favoriteIds?.has(card.id) ? 1 : 0), 0),
+    [tagFilteredCards, favoriteIds],
   );
   const { cards: visibleCards, count, page, pageCount, firstId } = useMemo(
     () => getCardLibraryPage(index, query, requestedPage, onlyFavorites ? favoriteIds ?? undefined : undefined),
@@ -179,8 +224,8 @@ export function CharacterCardLibrary({ cards, activeId, avatarRefresh, activateD
   function renderPagination(position: 'top' | 'bottom') {
     const fromBottom = position === 'bottom';
     return (
-      <nav aria-label={fromBottom ? '角色卡底部分页' : '角色卡分页'}>
-        <button type="button" className="btn" disabled={page === 0} onClick={() => goToPage(page - 1, fromBottom)}>上一页</button>
+      <nav aria-label={fromBottom ? 'Character cards bottom pagination' : 'Character cards pagination'}>
+        <button type="button" className="btn" disabled={page === 0} onClick={() => goToPage(page - 1, fromBottom)}>Prev</button>
         <form
           className="character-library-jump"
           onSubmit={(e) => {
@@ -188,20 +233,20 @@ export function CharacterCardLibrary({ cards, activeId, avatarRefresh, activateD
             commitPageJump(fromBottom);
           }}
         >
-          <span className="muted">第</span>
+          <span className="muted">Page</span>
           <input
             type="text"
             inputMode="numeric"
             className="input character-library-page-input"
             value={pageInput}
-            aria-label={fromBottom ? '底部跳转页码' : '跳转页码'}
+            aria-label={fromBottom ? 'Bottom jump to page' : 'Jump to page'}
             onFocus={(e) => e.currentTarget.select()}
             onChange={(e) => setPageInput(e.currentTarget.value)}
           />
-          <span className="muted" aria-live="polite">/ {pageCount} 页</span>
-          <button type="submit" className="btn">跳转</button>
+          <span className="muted" aria-live="polite">/ {pageCount}</span>
+          <button type="submit" className="btn">Go</button>
         </form>
-        <button type="button" className="btn" disabled={page + 1 === pageCount} onClick={() => goToPage(page + 1, fromBottom)}>下一页</button>
+        <button type="button" className="btn" disabled={page + 1 === pageCount} onClick={() => goToPage(page + 1, fromBottom)}>Next</button>
       </nav>
     );
   }
@@ -222,15 +267,15 @@ export function CharacterCardLibrary({ cards, activeId, avatarRefresh, activateD
     }
   }
 
-  if (!cards.length) return <div className="muted">暂未导入角色卡，点击右上角导入标准 PNG/JSON 角色卡。</div>;
+  if (!cards.length) return <div className="muted">No character cards imported yet. Click "+ Import" above to load a standard PNG/JSON character card.</div>;
 
   return (
-    <section ref={libraryRef} className="character-library" aria-label="角色卡列表">
+    <section ref={libraryRef} className="character-library" aria-label="Character Cards">
       <div className="character-library-search" role="search">
-        <label htmlFor={searchId}>搜索角色卡</label>
+        <label htmlFor={searchId}>Search Character Cards</label>
         <div className="character-library-input">
           <input id={searchId} ref={search} type="search" className="input" value={input}
-            placeholder="输入角色名或标签" autoComplete="off"
+            placeholder="Search by name or tag" autoComplete="off"
             onCompositionStart={() => { isComposing.current = true; }}
             onCompositionEnd={(e) => {
               isComposing.current = false;
@@ -249,27 +294,69 @@ export function CharacterCardLibrary({ cards, activeId, avatarRefresh, activateD
               setInput('');
               applySearch('');
               search.current?.focus();
-            }}>清除</button>
+            }}>Clear</button>
           )}
         </div>
       </div>
 
-      <div className="character-library-tabs" role="group" aria-label="角色卡收藏筛选">
-        <button type="button" className="btn" aria-pressed={!onlyFavorites} onClick={() => setFavoriteFilter(false)}>全部</button>
+      <div className="character-library-tabs" role="group" aria-label="Filter Favorite Character Cards">
+        <button type="button" className="btn" aria-pressed={!onlyFavorites} onClick={() => setFavoriteFilter(false)}>All</button>
         <button type="button" className="btn" disabled={favoriteIds === null} aria-pressed={onlyFavorites}
-          onClick={() => setFavoriteFilter(true)}>收藏{favoriteIds && ` · ${favoriteCount}`}</button>
+          onClick={() => setFavoriteFilter(true)}>Favorites{favoriteIds && ` · ${favoriteCount}`}</button>
       </div>
+      {allTags.length > 0 && (
+        <div className="card-tag-bar" role="group" aria-label="Filter by Tag">
+          <button
+            type="button"
+            className={`card-tag-chip${selectedTag === null ? ' active' : ''}`}
+            onClick={() => {
+              setSelectedTag(null);
+              setRequestedPage(0);
+            }}
+          >
+            All Tags
+          </button>
+          {allTags.slice(0, 24).map(([tag, tagCount]) => (
+            <button
+              key={tag}
+              type="button"
+              className={`card-tag-chip${selectedTag === tag ? ' active' : ''}`}
+              onClick={() => {
+                setSelectedTag((prev) => (prev === tag ? null : tag));
+                setRequestedPage(0);
+              }}
+            >
+              #{tag} <span className="muted">{tagCount}</span>
+            </button>
+          ))}
+        </div>
+      )}
+      <input
+        ref={avatarInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/webp,image/gif"
+        hidden
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          const targetId = pendingAvatarCardId.current;
+          e.target.value = '';
+          pendingAvatarCardId.current = null;
+          if (file && targetId && onChangeAvatar) {
+            onChangeAvatar(targetId, file);
+          }
+        }}
+      />
       {favoriteError && (
         <div className="character-library-favorite-error" role="status">
-          <span className="muted">{favoriteError === 'read' ? '没能读取收藏。' : '收藏没保存，再点一次星标。'}</span>
-          {favoriteError === 'read' && <button type="button" className="btn" onClick={() => setFavoriteRetry((n) => n + 1)}>重试</button>}
+          <span className="muted">{favoriteError === 'read' ? 'Failed to load favorites.' : 'Could not save favorite. Click the star to retry.'}</span>
+          {favoriteError === 'read' && <button type="button" className="btn" onClick={() => setFavoriteRetry((n) => n + 1)}>Retry</button>}
         </div>
       )}
 
       <div className="character-library-nav">
         <span className="muted" role="status">
-          {query.trim() ? `找到 ${count} / ${onlyFavorites ? favoriteCount : cards.length} 张`
-            : onlyFavorites ? `已收藏 ${favoriteCount} 张` : `共 ${cards.length} 张`}
+          {query.trim() ? `Found ${count} / ${onlyFavorites ? favoriteCount : cards.length}`
+            : onlyFavorites ? `${favoriteCount} favorited` : `${cards.length} total`}
         </span>
         {pageCount > 1 && renderPagination('top')}
       </div>
@@ -289,24 +376,129 @@ export function CharacterCardLibrary({ cards, activeId, avatarRefresh, activateD
                   </div>
                   <div className="character-library-info">
                     <strong title={card.name}>{card.name}</strong>
-                    {card.scenario && <div className="muted character-library-scenario" title={card.scenario}>情境：{card.scenario}</div>}
+                    {card.scenario && <div className="muted character-library-scenario" title={card.scenario}>Scenario: {card.scenario}</div>}
                     <div className="muted">
-                      {card.hasEmbeddedLorebook ? `内嵌世界书 ${card.embeddedLorebookCount} 条` : '无内嵌世界书'}
+                      {card.hasEmbeddedLorebook ? `Embedded WI (${card.embeddedLorebookCount})` : 'No embedded WI'}
+                      {(card.primaryLorebookId || (card.additionalLorebookIds?.length ?? 0) > 0) &&
+                        ` · ${(card.primaryLorebookId ? 1 : 0) + (card.additionalLorebookIds?.length ?? 0)} linked`}
                     </div>
                   </div>
                   <div className="character-library-actions">
                     <button type="button" className="btn character-library-star"
                       disabled={favoriteBusy || favoriteIds === null} aria-pressed={isFavorite}
-                      aria-label={`${isFavorite ? '取消收藏' : '收藏'} ${card.name}`}
-                      title={isFavorite ? '取消收藏' : '收藏角色卡'} onClick={() => void toggleFavorite(card.id)}>
+                      aria-label={`${isFavorite ? 'Remove favorite' : 'Favorite'} ${card.name}`}
+                      title={isFavorite ? 'Remove from favorites' : 'Add to favorites'} onClick={() => void toggleFavorite(card.id)}>
                       {isFavorite ? '★' : '☆'}
                     </button>
                     <button type="button" className={`btn ${isActive ? 'btn-primary' : ''}`}
                       disabled={activateDisabled} aria-pressed={isActive} onClick={() => onSelect(isActive ? null : card.id)}>
-                      {isActive ? '已激活' : '激活'}
+                      {isActive ? 'Active' : 'Select'}
                     </button>
-                    <button type="button" className="btn btn-danger" disabled={deleteDisabled || favoriteBusy}
-                      aria-label={`删除 ${card.name}`} onClick={() => onDelete(card.id)}>删</button>
+                    {onEdit && (
+                      <button type="button" className="btn"
+                        aria-label={`Edit ${card.name}`} title="View / Edit character card"
+                        onClick={() => onEdit(card.id)}>
+                        Edit
+                      </button>
+                    )}
+                    {confirmDeleteId === card.id ? (
+                      <span className="st-del-confirm">
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-danger"
+                          disabled={deleteDisabled || favoriteBusy}
+                          onClick={() => {
+                            setConfirmDeleteId(null);
+                            onDelete(card.id);
+                          }}
+                        >
+                          Del?
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-xs"
+                          onClick={() => setConfirmDeleteId(null)}
+                        >
+                          No
+                        </button>
+                      </span>
+                    ) : (
+                      <ActionPopover
+                        triggerTitle={`Manage ${card.name}`}
+                        triggerClassName="btn st-more-btn"
+                        items={[
+                          ...(onLinkLorebooks
+                            ? [
+                                {
+                                  id: 'link-wi',
+                                  icon: '🔗',
+                                  label: 'Link to World Info',
+                                  onClick: () => onLinkLorebooks(card.id),
+                                },
+                              ]
+                            : []),
+                          ...(onExtractCardLore && card.hasEmbeddedLorebook
+                            ? [
+                                {
+                                  id: 'extract-wi',
+                                  icon: '📥',
+                                  label: 'Import Card Lore',
+                                  onClick: () => onExtractCardLore(card.id),
+                                },
+                              ]
+                            : []),
+                          ...(onChangeAvatar
+                            ? [
+                                {
+                                  id: 'avatar',
+                                  icon: '🖼️',
+                                  label: 'Upload / Replace Avatar',
+                                  onClick: () => {
+                                    pendingAvatarCardId.current = card.id;
+                                    avatarInputRef.current?.click();
+                                  },
+                                },
+                              ]
+                            : []),
+                          ...(onDuplicate
+                            ? [
+                                {
+                                  id: 'duplicate',
+                                  icon: '📄',
+                                  label: 'Duplicate Card',
+                                  onClick: () => onDuplicate(card.id),
+                                },
+                              ]
+                            : []),
+                          ...(onExportCard
+                            ? [
+                                {
+                                  id: 'export-json',
+                                  icon: '💾',
+                                  label: 'Export Card (.json)',
+                                  dividerBefore: true,
+                                  onClick: () => onExportCard(card.id, 'json'),
+                                },
+                                {
+                                  id: 'export-png',
+                                  icon: '🖼️',
+                                  label: 'Export Card (V2 .png)',
+                                  onClick: () => onExportCard(card.id, 'png'),
+                                },
+                              ]
+                            : []),
+                          {
+                            id: 'delete',
+                            icon: '🗑️',
+                            label: 'Delete Card',
+                            danger: true,
+                            dividerBefore: true,
+                            disabled: deleteDisabled || favoriteBusy,
+                            onClick: () => setConfirmDeleteId(card.id),
+                          },
+                        ]}
+                      />
+                    )}
                   </div>
                 </li>
               );
@@ -320,7 +512,7 @@ export function CharacterCardLibrary({ cards, activeId, avatarRefresh, activateD
         </>
       ) : (
         <div className="muted character-library-empty">
-          {onlyFavorites && !query.trim() ? '还没有收藏的角色卡，回到「全部」点 ☆ 收藏。' : '没有匹配的角色卡，试试其他角色名或标签。'}
+          {onlyFavorites && !query.trim() ? 'No favorite character cards yet. Switch to "All" and click ☆ to favorite one.' : 'No matching character cards. Try another name or tag.'}
         </div>
       )}
     </section>

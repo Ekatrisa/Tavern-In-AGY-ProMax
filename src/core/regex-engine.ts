@@ -326,6 +326,46 @@ function isWrappedFullHtmlDocument(text: string): boolean {
   return /^(?:<!doctype\s+html\b[\s\S]*?<\/html>|<html\b[\s\S]*?<\/html>)$/i.test(candidate);
 }
 
+function containsSafeVisualHtml(text: string): boolean {
+  if (/<(?:script|iframe|object|embed)\b/i.test(text)) {
+    return false;
+  }
+  return /<(?:details|summary|div|span|p|br|b|i|em|strong|ul|ol|li|table|tr|td|th|hr|font)\b/i.test(text);
+}
+
+function containsDetailsWidget(text: string): boolean {
+  if (/<(?:script|iframe|object|embed)\b/i.test(text)) {
+    return false;
+  }
+  return /<details\b[\s\S]*?<\/details\s*>/i.test(text);
+}
+
+/**
+ * Finds the next balanced `<details ...>...</details>` block starting at or after `fromIndex`,
+ * properly handling nested `<details>` tags.
+ */
+function findNextBalancedDetails(input: string, fromIndex: number): { start: number; end: number; html: string } | null {
+  const tokenRe = /<(\/?)details\b[^>]*>/gi;
+  tokenRe.lastIndex = fromIndex;
+  let m: RegExpExecArray | null;
+  let start = -1;
+  let depth = 0;
+  while ((m = tokenRe.exec(input)) !== null) {
+    const isClose = Boolean(m[1]);
+    if (!isClose) {
+      if (depth === 0) start = m.index;
+      depth += 1;
+    } else if (depth > 0) {
+      depth -= 1;
+      if (depth === 0 && start >= 0) {
+        const end = m.index + m[0].length;
+        return { start, end, html: input.slice(start, end) };
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * Generic post-regex fallback for ANY unknown custom XML tags (from unseen presets or cards).
  * - Protects fenced code blocks and full HTML documents from modification.
@@ -405,7 +445,17 @@ export function foldUnknownCustomTags(
       if (!COT_CUSTOM_TAG_RE.test(lower) && isWrappedFullHtmlDocument(restoredInner)) {
         return `\n${trimmedInner}\n`;
       }
+      // If a non-CoT custom wrapper (e.g. <internal_states>) contains visual <details> HTML boxes
+      // (either raw or produced by a display regex), unwrap the custom tag so the visual <details>
+      // widgets render directly instead of being HTML-escaped inside a redundant auto-fold box.
+      if (!COT_CUSTOM_TAG_RE.test(lower) && containsDetailsWidget(restoredInner)) {
+        return `\n${sanitizeStaticHtml(restoredInner)}\n`;
+      }
       const icon = pickTagIcon(lower);
+      if (containsSafeVisualHtml(restoredInner)) {
+        const safeHtml = sanitizeStaticHtml(restoredInner);
+        return `\n<details><summary>${icon} ${escapeHtmlText(rawTag)}</summary><div class="cot-body">${safeHtml}</div></details>\n`;
+      }
       const safeBody = escapeHtmlText(restoredInner).replace(/\n/g, '<br/>');
       return `\n<details><summary>${icon} ${escapeHtmlText(rawTag)}</summary><div class="cot-body">${safeBody}</div></details>\n`;
     });
@@ -431,6 +481,13 @@ export function sanitizeStaticHtml(html: string): string {
       return full;
     })
     .replace(/[\s/]+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(/\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/gi, (full, d?: string, s?: string) => {
+      const val = d ?? s ?? '';
+      if (/@import|javascript:|vbscript:|expression\s*\(|data\s*:\s*text\/html/i.test(val)) {
+        return '';
+      }
+      return full;
+    })
     .replace(/(?:href|src|xlink:href|formaction|action)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi, (full, d?: string, s?: string, u?: string) => {
       const val = d ?? s ?? u ?? '';
       const decoded = val
@@ -593,7 +650,7 @@ function extractHtmlTitle(html: string): string | undefined {
 }
 
 function hasUnclosedContainerTag(fragment: string): boolean {
-  const tags = ['div', 'section', 'article', 'aside', 'blockquote', 'style', 'table'];
+  const tags = ['div', 'section', 'article', 'aside', 'blockquote', 'style', 'table', 'details', 'ul', 'ol'];
   for (const tag of tags) {
     const opens = (fragment.match(new RegExp(`<${tag}\\b[^>]*>`, 'gi')) ?? []).length;
     const closes = (fragment.match(new RegExp(`<\\/${tag}>`, 'gi')) ?? []).length;
@@ -697,29 +754,37 @@ export function splitFloorSegments(input: string): FloorSegment[] {
   if (!input || !input.trim()) return [];
 
   const segments: FloorSegment[] = [];
-  const docAndDetailsRe =
-    /(<!doctype\s+html[\s\S]*?<\/html>|<html\b[\s\S]*?<\/html>)|(<details\b[\s\S]*?<\/details>)/gi;
+  const fullDocRe = /(<!doctype\s+html[\s\S]*?<\/html>|<html\b[\s\S]*?<\/html>)/gi;
 
   let lastIndex = 0;
 
   while (lastIndex < input.length) {
     const fenced = findNextFencedHtmlBlock(input, lastIndex);
 
-    docAndDetailsRe.lastIndex = lastIndex;
-    let docMatch: RegExpExecArray | null = null;
-    while ((docMatch = docAndDetailsRe.exec(input)) !== null) {
+    fullDocRe.lastIndex = lastIndex;
+    const fullDocMatch = fullDocRe.exec(input);
+
+    let detailsMatch: { start: number; end: number; html: string } | null = null;
+    let detailsSearchFrom = lastIndex;
+    while (detailsSearchFrom < input.length) {
+      const candidate = findNextBalancedDetails(input, detailsSearchFrom);
+      if (!candidate) break;
       // If this <details> sits inside an unclosed outer <div>/<section>/etc., skip splitting so the outer wrapper stays intact
-      if (docMatch[2] !== undefined && hasUnclosedContainerTag(input.slice(lastIndex, docMatch.index))) {
+      if (hasUnclosedContainerTag(input.slice(lastIndex, candidate.start))) {
+        detailsSearchFrom = candidate.end;
         continue;
       }
+      detailsMatch = candidate;
       break;
     }
 
-    if (!fenced && !docMatch) break;
+    const docStart = fullDocMatch ? fullDocMatch.index : Number.POSITIVE_INFINITY;
+    const detStart = detailsMatch ? detailsMatch.start : Number.POSITIVE_INFINITY;
+    const fenStart = fenced ? fenced.start : Number.POSITIVE_INFINITY;
+    const nextStart = Math.min(docStart, detStart, fenStart);
+    if (!Number.isFinite(nextStart)) break;
 
-    const useFenced = Boolean(fenced && (!docMatch || fenced.start <= docMatch.index));
-
-    if (useFenced && fenced) {
+    if (fenced && fenStart <= docStart && fenStart <= detStart) {
       if (fenced.start > lastIndex) {
         const before = input.slice(lastIndex, fenced.start).trim();
         if (before) pushTextOrHtml(segments, before);
@@ -731,38 +796,37 @@ export function splitFloorSegments(input: string): FloorSegment[] {
         segments.push({ kind: 'html', html: sanitizeStaticHtml(trimmed) });
       }
       lastIndex = fenced.end;
-    } else if (docMatch) {
-      if (docMatch.index > lastIndex) {
-        const before = input.slice(lastIndex, docMatch.index).trim();
+    } else if (fullDocMatch && docStart <= detStart) {
+      if (fullDocMatch.index > lastIndex) {
+        const before = input.slice(lastIndex, fullDocMatch.index).trim();
         if (before) pushTextOrHtml(segments, before);
       }
-      const fullDocHtml = docMatch[1];
-      const detailsHtml = docMatch[2];
-      if (fullDocHtml !== undefined) {
+      const fullDocHtml = fullDocMatch[1];
+      segments.push({
+        kind: 'widget',
+        html: fullDocHtml.trim(),
+        title: extractHtmlTitle(fullDocHtml),
+      });
+      lastIndex = fullDocMatch.index + fullDocMatch[0].length;
+    } else if (detailsMatch) {
+      if (detailsMatch.start > lastIndex) {
+        const before = input.slice(lastIndex, detailsMatch.start).trim();
+        if (before) pushTextOrHtml(segments, before);
+      }
+      const detailsHtml = detailsMatch.html;
+      if (needsSandboxWidget(detailsHtml)) {
+        const innerDocMatch = detailsHtml.match(/(<!doctype\s+html[\s\S]*?<\/html>|<html\b[\s\S]*?<\/html>)/i);
+        const summaryTitle = extractHtmlTitle(detailsHtml);
+        const widgetHtml = innerDocMatch ? innerDocMatch[1].trim() : detailsHtml.trim();
         segments.push({
           kind: 'widget',
-          html: fullDocHtml.trim(),
-          title: extractHtmlTitle(fullDocHtml),
+          html: widgetHtml,
+          title: summaryTitle || extractHtmlTitle(widgetHtml),
         });
-      } else if (detailsHtml !== undefined) {
-        if (needsSandboxWidget(detailsHtml)) {
-          // If a <details> wrapper encloses a full HTML document (optionally fenced with ```),
-          // unwrap the inner HTML document and preserve <summary> as the widget title.
-          // Keeping <details> closed inside an iframe srcDoc breaks HTML5 <!doctype>/<head>
-          // and causes Chromium's `element.innerText` to return "" on closed-details descendants.
-          const innerDocMatch = detailsHtml.match(/(<!doctype\s+html[\s\S]*?<\/html>|<html\b[\s\S]*?<\/html>)/i);
-          const summaryTitle = extractHtmlTitle(detailsHtml);
-          const widgetHtml = innerDocMatch ? innerDocMatch[1].trim() : detailsHtml.trim();
-          segments.push({
-            kind: 'widget',
-            html: widgetHtml,
-            title: summaryTitle || extractHtmlTitle(widgetHtml),
-          });
-        } else {
-          segments.push({ kind: 'html', html: sanitizeStaticHtml(detailsHtml.trim()) });
-        }
+      } else {
+        segments.push({ kind: 'html', html: sanitizeStaticHtml(detailsHtml.trim()) });
       }
-      lastIndex = docMatch.index + docMatch[0].length;
+      lastIndex = detailsMatch.end;
     }
   }
 
@@ -797,7 +861,7 @@ function pushTextOrHtml(segments: FloorSegment[], chunk: string): void {
   // If chunk contains inline lightweight HTML wrapper tags like <div style=...> or <table>,
   // split on blank lines (preserving multi-line open HTML containers) so surrounding plain prose
   // paragraphs stay `kind: 'text'` and keep Warm Ink Serif Markdown rendering.
-  if (/<(div|section|blockquote|table|aside|article|figure|hr|style)\b/i.test(chunk)) {
+  if (/<(div|section|blockquote|table|aside|article|figure|hr|style|ul|ol|details)\b/i.test(chunk)) {
     const rawParas = chunk.split(/\n{2,}/);
     const mergedParas: string[] = [];
     for (const p of rawParas) {
@@ -817,7 +881,7 @@ function pushTextOrHtml(segments: FloorSegment[], chunk: string): void {
       }
     };
     for (const para of mergedParas) {
-      if (/<(div|section|blockquote|table|aside|article|figure|hr|style)\b/i.test(para)) {
+      if (/<(div|section|blockquote|table|aside|article|figure|hr|style|ul|ol|details)\b/i.test(para)) {
         flushText();
         segments.push({ kind: 'html', html: sanitizeStaticHtml(para) });
       } else {

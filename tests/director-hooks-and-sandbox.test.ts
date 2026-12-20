@@ -30,13 +30,13 @@ describe('card helper runtime and template preview', () => {
       }));
 
     const settings = renderSettings(false);
-    expect(settings).toContain('打开预览');
-    expect(settings).toContain('初始化中');
+    expect(settings).toContain('Open Preview');
+    expect(settings).toContain('initializing');
     expect(settings).not.toContain('<iframe');
     const scriptsOnly = renderSettings(true, []);
-    expect(scriptsOnly).toContain('运行中');
-    expect(scriptsOnly).toContain('重启后台脚本');
-    expect(scriptsOnly).not.toContain('打开预览');
+    expect(scriptsOnly).toContain('running');
+    expect(scriptsOnly).toContain('Restart Background Scripts');
+    expect(scriptsOnly).not.toContain('Open Preview');
     expect(scriptsOnly).not.toContain('<iframe');
   });
 });

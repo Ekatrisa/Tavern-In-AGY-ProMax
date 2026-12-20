@@ -1,12 +1,95 @@
 import crypto from 'node:crypto';
 import type { Preset, PresetPromptItem, RegexScript } from './types.js';
 import { evaluateMacros, type MacroContext } from './macro-engine.js';
+import { estimateTokens } from './tokenizer.js';
 import {
   extractExtensionTavernHelperScripts,
   extractOriginsFromText,
 } from './card-parser.js';
 import { isRegexImportJson } from './regex-parser.js';
 import { isHelperScriptImportJson, parseRegexPlacement } from './tavern-helper-compat.js';
+
+/** Canonical SillyTavern Chat Completion system markers in default prompt order. */
+export const SYSTEM_MARKER_DEFS: ReadonlyArray<{ identifier: string; name: string }> = [
+  { identifier: 'worldInfoBefore', name: 'Lorebook Before' },
+  { identifier: 'personaDescription', name: 'Persona Description' },
+  { identifier: 'charDescription', name: 'Char Description' },
+  { identifier: 'charPersonality', name: 'Char Personality' },
+  { identifier: 'scenario', name: 'Scenario' },
+  { identifier: 'worldInfoAfter', name: 'Lorebook After' },
+  { identifier: 'dialogueExamples', name: 'Chat Examples' },
+  { identifier: 'chatHistory', name: 'Chat History' },
+  { identifier: 'aiLoreNotebook', name: 'AI Lore Notebook' },
+];
+
+export const SYSTEM_MARKER_MAP: ReadonlyMap<string, string> = new Map(
+  SYSTEM_MARKER_DEFS.map((m) => [m.identifier, m.name]),
+);
+
+function makeSystemMarkerItem(identifier: string, enabled = true): PresetPromptItem {
+  return {
+    identifier,
+    name: SYSTEM_MARKER_MAP.get(identifier) ?? identifier,
+    role: 'system',
+    content: '',
+    enabled,
+    marker: true,
+    injectionPosition: 0,
+    injectionDepth: 4,
+    injectionOrder: 100,
+    isSectionHeader: false,
+  };
+}
+
+/**
+ * Ensures all 8 SillyTavern pinned system markers are present in a preset's prompt list
+ * (upgrading any known marker identifier to `marker: true` and inserting missing markers
+ * in their canonical ST order before `chatHistory`, preserving existing prompt order).
+ */
+export function ensureSystemMarkers(prompts: ReadonlyArray<PresetPromptItem>): PresetPromptItem[] {
+  const normalized: PresetPromptItem[] = prompts.map((p) => {
+    if (SYSTEM_MARKER_MAP.has(p.identifier)) {
+      return {
+        ...p,
+        name: p.name?.trim() ? p.name : SYSTEM_MARKER_MAP.get(p.identifier)!,
+        marker: true,
+        isSectionHeader: false,
+      };
+    }
+    return p;
+  });
+
+  const existingIds = new Set(normalized.map((p) => p.identifier));
+  const missingBeforeHistory = SYSTEM_MARKER_DEFS.filter(
+    (m) => m.identifier !== 'chatHistory' && m.identifier !== 'aiLoreNotebook' && !existingIds.has(m.identifier),
+  );
+  const missingChatHistory = !existingIds.has('chatHistory');
+  const missingAiLoreNotebook = !existingIds.has('aiLoreNotebook');
+  if (missingBeforeHistory.length === 0 && !missingChatHistory && !missingAiLoreNotebook) {
+    return normalized;
+  }
+
+  const out = [...normalized];
+  let historyIdx = out.findIndex((p) => p.identifier === 'chatHistory');
+  if (historyIdx === -1) {
+    out.push(makeSystemMarkerItem('chatHistory', true));
+    historyIdx = out.length - 1;
+  }
+  if (missingBeforeHistory.length > 0) {
+    out.splice(
+      historyIdx,
+      0,
+      ...missingBeforeHistory.map((m) => makeSystemMarkerItem(m.identifier, true)),
+    );
+    historyIdx += missingBeforeHistory.length;
+  }
+  // Place `📌 AI Lore Notebook` immediately BELOW `📌 Chat History` by default so updating it
+  // NEVER invalidates the 130k+ Chat History KV prefix cache above it.
+  if (missingAiLoreNotebook) {
+    out.splice(historyIdx + 1, 0, makeSystemMarkerItem('aiLoreNotebook', true));
+  }
+  return out;
+}
 
 const SAMPLING_KEYS = [
   'temperature',
@@ -41,6 +124,10 @@ const SAMPLING_KEYS = [
   'video_inlining',
   'names_behavior',
   'wrap_in_quotes',
+  'top_k_openai',
+  'max_context_unlocked',
+  'continue_prefill',
+  'assistant_prefill',
 ];
 
 function slugifyId(name: string): string {
@@ -94,17 +181,20 @@ export function parsePresetJson(
   const seen = new Set<string>();
 
   const toItem = (p: Record<string, unknown>, enabledOverride?: boolean, unused?: boolean): PresetPromptItem => {
+    const identifier = String(p.identifier ?? '');
     const content = typeof p.content === 'string' ? p.content : '';
-    const marker = Boolean(p.marker);
+    const isKnownMarker = SYSTEM_MARKER_MAP.has(identifier);
+    const marker = Boolean(p.marker) || isKnownMarker;
     const roleRaw = String(p.role ?? 'system');
     const role: 'system' | 'user' | 'assistant' =
       roleRaw === 'user' || roleRaw === 'assistant' ? roleRaw : 'system';
     const extraObj = p.extra && typeof p.extra === 'object' && !Array.isArray(p.extra)
       ? { ...(p.extra as Record<string, unknown>) }
       : undefined;
+    const rawName = typeof p.name === 'string' && p.name.trim() ? p.name : undefined;
     return {
-      identifier: String(p.identifier ?? ''),
-      name: String(p.name ?? p.identifier ?? 'Untitled'),
+      identifier,
+      name: rawName ?? SYSTEM_MARKER_MAP.get(identifier) ?? (identifier || 'Untitled'),
       role,
       content,
       enabled: enabledOverride !== undefined ? enabledOverride : p.enabled !== false,
@@ -121,8 +211,17 @@ export function parsePresetJson(
 
   for (const entry of orderEntries) {
     const ident = typeof entry.identifier === 'string' ? entry.identifier : '';
+    if (!ident) continue;
     const p = promptMap.get(ident);
-    if (!p) continue;
+    if (!p) {
+      // SillyTavern presets often omit stub objects for built-in markers in `prompts[]`
+      // while referencing them in `prompt_order`. Synthesize the marker in its exact position.
+      if (SYSTEM_MARKER_MAP.has(ident) && !seen.has(ident)) {
+        seen.add(ident);
+        ordered.push(makeSystemMarkerItem(ident, Boolean(entry.enabled)));
+      }
+      continue;
+    }
     seen.add(ident);
     ordered.push(toItem(p, Boolean(entry.enabled), false));
   }
@@ -272,6 +371,7 @@ export interface PresetSlots {
   scenario?: string;
   worldInfoAfter?: string;
   dialogueExamples?: string;
+  aiLoreNotebook?: string;
 }
 
 export interface CompilePresetOptions {
@@ -285,6 +385,40 @@ export interface PositionedPromptBlock {
   role: 'system' | 'user' | 'assistant';
   order: number;
   seq: number;
+  identifier?: string;
+  name?: string;
+  source?: 'preset' | 'world_info' | 'script';
+  isOutletOnly?: boolean;
+  outletNames?: string[];
+}
+
+export interface CompiledPresetEntry {
+  identifier: string;
+  name: string;
+  role: 'system' | 'user' | 'assistant';
+  text: string;
+  marker?: boolean;
+  isOutletOnly?: boolean;
+  outletNames?: string[];
+}
+
+const OUTLET_MACRO_RE = /\{\{outlet::([^}]+)\}\}/gi;
+
+function analyzeOutletContent(raw: string): { isOutletOnly: boolean; outletNames: string[] } {
+  const outletNames: string[] = [];
+  OUTLET_MACRO_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = OUTLET_MACRO_RE.exec(raw)) !== null) {
+    const n = m[1].trim();
+    if (n) outletNames.push(n);
+  }
+  if (outletNames.length === 0) return { isOutletOnly: false, outletNames };
+  const remainder = raw
+    .replace(/\{\{\/\/[\s\S]*?\}\}/g, '')
+    .replace(/^\s*\/\/.*$/gm, '')
+    .replace(OUTLET_MACRO_RE, '')
+    .trim();
+  return { isOutletOnly: remainder.length === 0, outletNames };
 }
 
 const IN_CHAT_ROLE_RANK: Record<'user' | 'assistant' | 'system', number> = {
@@ -313,11 +447,17 @@ export function compareInChatDepthBlocks(
 
 export interface CompiledPreset {
   staticText: string;
+  /** Relative blocks before `chatHistory`, with their roles, for Squash System Messages handling */
+  staticEntries: CompiledPresetEntry[];
   postHistoryText: string;
   /** Structured In-Chat (`injection_position === 1`) blocks sorted by official ST depth/role/order rules */
   depthBlocks: PositionedPromptBlock[];
   /** Relative (`injection_position === 0`) blocks positioned after `chatHistory` (PHI / JB / Prefill) */
   trailingPostBlocks: string[];
+  /** Structured metadata for trailing relative blocks positioned after `chatHistory` */
+  trailingPostEntries: CompiledPresetEntry[];
+  /** Rendered token estimate per prompt identifier (post-macro; 0 when the block resolved empty) */
+  blockTokens: Record<string, number>;
   variables: Record<string, string>;
   stats: {
     enabledCount: number;
@@ -345,8 +485,11 @@ export function compilePreset(
   options: CompilePresetOptions = {},
 ): CompiledPreset {
   const staticBlocks: string[] = [];
+  const staticEntries: CompiledPreset['staticEntries'] = [];
   const depthBlocks: PositionedPromptBlock[] = [];
   const trailingPostBlocks: string[] = [];
+  const trailingPostEntries: CompiledPreset['trailingPostEntries'] = [];
+  const blockTokens: Record<string, number> = {};
 
   let afterChatHistory = false;
   let enabledCount = 0;
@@ -369,13 +512,24 @@ export function compilePreset(
       }
 
       const slotValue = resolveSlot(item.identifier, slots);
+      blockTokens[item.identifier] = 0;
       if (slotValue && slotValue.trim().length > 0) {
         const renderedSlot = renderBlock(slotValue);
         if (renderedSlot) {
+          blockTokens[item.identifier] = estimateTokens(renderedSlot);
+          const slotEntry: CompiledPresetEntry = {
+            identifier: item.identifier,
+            name: item.name || SYSTEM_MARKER_MAP.get(item.identifier) || item.identifier,
+            role: 'system',
+            text: renderedSlot,
+            marker: true,
+          };
           if (afterChatHistory) {
             trailingPostBlocks.push(renderedSlot);
+            trailingPostEntries.push(slotEntry);
           } else {
             staticBlocks.push(renderedSlot);
+            staticEntries.push(slotEntry);
           }
         }
       }
@@ -387,7 +541,12 @@ export function compilePreset(
     }
 
     const rendered = renderBlock(item.content);
+    blockTokens[item.identifier] = rendered ? estimateTokens(rendered) : 0;
+    // SillyTavern omits prompt blocks that resolve to empty/whitespace after macro expansion
+    // (e.g. a block containing only {{outlet::Dynamic}} when no Dynamic entries triggered).
     if (!rendered) continue;
+
+    const outletInfo = analyzeOutletContent(item.content);
 
     if (item.injectionPosition === 1) {
       depthBlocks.push({
@@ -396,16 +555,47 @@ export function compilePreset(
         role: item.role,
         order: item.injectionOrder,
         seq: seq++,
+        identifier: item.identifier,
+        name: item.name || item.identifier,
+        source: 'preset',
+        isOutletOnly: outletInfo.isOutletOnly,
+        outletNames: outletInfo.outletNames.length > 0 ? outletInfo.outletNames : undefined,
       });
     } else if (afterChatHistory) {
       if (item.role === 'assistant') {
         prefillCount += 1;
-        trailingPostBlocks.push(formatRoleTaggedBlock('assistant', rendered, true));
+        const txt = formatRoleTaggedBlock('assistant', rendered, true);
+        trailingPostBlocks.push(txt);
+        trailingPostEntries.push({
+          identifier: item.identifier,
+          name: item.name || item.identifier,
+          role: 'assistant',
+          text: txt,
+          isOutletOnly: outletInfo.isOutletOnly,
+          outletNames: outletInfo.outletNames.length > 0 ? outletInfo.outletNames : undefined,
+        });
       } else {
-        trailingPostBlocks.push(formatRoleTaggedBlock(item.role, rendered, false));
+        const txt = formatRoleTaggedBlock(item.role, rendered, false);
+        trailingPostBlocks.push(txt);
+        trailingPostEntries.push({
+          identifier: item.identifier,
+          name: item.name || item.identifier,
+          role: item.role,
+          text: txt,
+          isOutletOnly: outletInfo.isOutletOnly,
+          outletNames: outletInfo.outletNames.length > 0 ? outletInfo.outletNames : undefined,
+        });
       }
     } else {
       staticBlocks.push(rendered);
+      staticEntries.push({
+        identifier: item.identifier,
+        name: item.name || item.identifier,
+        role: item.role,
+        text: rendered,
+        isOutletOnly: outletInfo.isOutletOnly,
+        outletNames: outletInfo.outletNames.length > 0 ? outletInfo.outletNames : undefined,
+      });
     }
   }
 
@@ -418,9 +608,12 @@ export function compilePreset(
 
   return {
     staticText,
+    staticEntries,
     postHistoryText,
     depthBlocks,
     trailingPostBlocks,
+    trailingPostEntries,
+    blockTokens,
     variables: { ...ctx.vars },
     stats: {
       enabledCount,
@@ -457,7 +650,62 @@ function resolveSlot(identifier: string, slots: PresetSlots): string | undefined
       return slots.worldInfoAfter;
     case 'dialogueExamples':
       return slots.dialogueExamples;
+    case 'aiLoreNotebook':
+      return slots.aiLoreNotebook;
     default:
       return undefined;
   }
+}
+
+/**
+ * Serializes a preset back into native SillyTavern Chat Completion preset JSON
+ * (`prompts` + `prompt_order[character_id=100001]` + sampler/context keys + `extensions.regex_scripts`),
+ * preserving every stored sampler and context setting so it re-imports into SillyTavern unchanged.
+ */
+export function toSillyTavernPresetJson(preset: Preset): Record<string, unknown> {
+  const prompts = preset.prompts.map((p) => ({
+    identifier: p.identifier,
+    name: p.name,
+    role: p.role,
+    content: p.content,
+    system_prompt: ['main', 'nsfw', 'jailbreak', 'enhanceDefinitions'].includes(p.identifier),
+    marker: p.marker,
+    injection_position: p.injectionPosition,
+    injection_depth: p.injectionDepth,
+    injection_order: p.injectionOrder,
+    forbid_overrides: Boolean(p.forbidOverrides),
+    enabled: p.enabled,
+    ...(p.extra ? { extra: p.extra } : {}),
+  }));
+  const order = preset.prompts
+    .filter((p) => !p.unused)
+    .map((p) => ({ identifier: p.identifier, enabled: p.enabled }));
+  const regex_scripts = preset.regexScripts.map((r) => ({
+    ...(r.id ? { id: r.id } : {}),
+    scriptName: r.scriptName,
+    findRegex: r.findRegex,
+    replaceString: r.replaceString,
+    trimStrings: r.trimStrings ?? [],
+    placement: r.placement,
+    disabled: r.disabled,
+    markdownOnly: Boolean(r.markdownOnly),
+    promptOnly: Boolean(r.promptOnly),
+    runOnEdit: Boolean(r.runOnEdit),
+    substituteRegex: r.substituteRegex ?? 0,
+    minDepth: r.minDepth ?? null,
+    maxDepth: r.maxDepth ?? null,
+  }));
+  const meta: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(preset.samplingMeta ?? {})) {
+    if (v !== null && v !== undefined) meta[k] = v;
+  }
+  return {
+    ...meta,
+    prompts,
+    prompt_order: [{ character_id: 100001, order }],
+    extensions: {
+      ...(preset.extensions ?? {}),
+      regex_scripts,
+    },
+  };
 }

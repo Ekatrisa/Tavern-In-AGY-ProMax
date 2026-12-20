@@ -1,8 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import type { ChatSlotSummary, MemoryPluginConfig, RegexScript, StoryTurn } from './types.js';
+import type { ChatSlotSummary, MemoryPluginConfig, RegexScript, StorySwipe, StoryTurn } from './types.js';
+import { estimateTokens } from './tokenizer.js';
 import { applyRegexScripts } from './regex-engine.js';
+import { stripThinkingBlocks } from './thinking-utils.js';
+import { stripScratchpadUpdateTags } from './scratchpad-utils.js';
 import { renameWithRetry } from './storage.js';
 import { splitMvuNarrative } from './mvu-engine.js';
 import {
@@ -35,22 +38,70 @@ export function resolveStoryKey(cardId: string, slotId?: string): string {
 }
 
 export function estimateContextTokens(text: string): number {
-  if (!text) return 0;
-  let cjk = 0;
-  let other = 0;
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (
-      (code >= 0x4e00 && code <= 0x9fff) ||
-      (code >= 0x3000 && code <= 0x303f) ||
-      (code >= 0xff00 && code <= 0xffef)
-    ) {
-      cjk += 1;
-    } else {
-      other += 1;
+  return estimateTokens(text);
+}
+
+/** Snapshot of one assistant reply variant (SillyTavern swipe) taken from a turn. */
+export function turnToSwipe(t: StoryTurn): StorySwipe {
+  const s: StorySwipe = { narrative: t.narrative, createdAt: t.createdAt };
+  if (t.displayNarrative !== undefined) s.displayNarrative = t.displayNarrative;
+  if (t.memorySummary) s.memorySummary = t.memorySummary;
+  if (t.thought) s.thought = t.thought;
+  if (t.statData) s.statData = t.statData;
+  if (t.statsSnapshot) s.statsSnapshot = t.statsSnapshot;
+  if (t.options) s.options = t.options;
+  return s;
+}
+
+/** All swipes of a turn with the live content synced into the active slot. */
+export function normalizedSwipes(t: StoryTurn): StorySwipe[] {
+  const list = Array.isArray(t.swipes) && t.swipes.length > 0 ? [...t.swipes] : [];
+  const current = turnToSwipe(t);
+  if (list.length === 0) return [current];
+  const idx = Math.max(0, Math.min(list.length - 1, t.swipeId ?? list.length - 1));
+  list[idx] = current;
+  return list;
+}
+
+/** Returns a copy of `t` showing swipe `idx` as its live narrative. */
+export function applySwipe(t: StoryTurn, idx: number): StoryTurn {
+  return applySwipeList(t, normalizedSwipes(t), idx);
+}
+
+function applySwipeList(t: StoryTurn, swipes: StorySwipe[], idx: number): StoryTurn {
+  const target = Math.max(0, Math.min(swipes.length - 1, idx));
+  const s = swipes[target];
+  const next: StoryTurn = { ...t, swipes, swipeId: target, narrative: s.narrative };
+  next.displayNarrative = s.displayNarrative;
+  next.memorySummary = s.memorySummary;
+  next.thought = s.thought;
+  next.options = s.options;
+  if (s.statData !== undefined) next.statData = s.statData;
+  if (s.statsSnapshot !== undefined) next.statsSnapshot = s.statsSnapshot;
+  for (const k of ['displayNarrative', 'memorySummary', 'thought', 'options'] as const) {
+    if (next[k] === undefined) delete next[k];
+  }
+  return next;
+}
+
+/**
+ * Removes hidden messages (`/hide`, ST `is_system`) from AI context while keeping the visible half
+ * of a partially hidden turn.
+ */
+export function visibleTurnsForContext(turns: StoryTurn[]): StoryTurn[] {
+  const out: StoryTurn[] = [];
+  for (const t of turns) {
+    const userVisible = Boolean(t.userMessage) && !t.userHidden;
+    const aiVisible = !t.userOnly && !t.hidden;
+    if (userVisible && aiVisible) out.push(t);
+    else if (userVisible) out.push({ ...t, userOnly: true });
+    else if (aiVisible) {
+      const copy = { ...t };
+      delete copy.userMessage;
+      out.push(copy);
     }
   }
-  return Math.ceil(cjk * 1.1 + other / 3.8);
+  return out;
 }
 
 export interface ResumeBudgetOptions {
@@ -68,9 +119,21 @@ export interface ResumeBudgetOptions {
   tableDbCoveredOrdinal?: number;
   /** Whether the active story has a non-empty opening greeting (#0 counted as ordinal 1) */
   hasOpeningGreeting?: boolean;
+  /**
+   * SillyTavern "Character Names Behavior": -1 None (role labels only), 0 Default / 1 Completion
+   * (speaker name in the turn header), 2 Message Content (prefix each message with "Name: ").
+   */
+  namesBehavior?: number;
 }
 
 // Keep at most one recently-read archive's snapshots; large archives use the uncached path.
+interface SwipeStash {
+  index: number;
+  userMessage?: string;
+  hidden?: boolean;
+  userHidden?: boolean;
+  swipes: StorySwipe[];
+}
 const SNAPSHOT_CACHE_MAX_FILE_BYTES = 32 * 1024 * 1024;
 const SNAPSHOT_CACHE_TTL_MS = 10_000;
 
@@ -149,8 +212,8 @@ export class StoryLogStore {
       const updatedAt = turns[turns.length - 1]?.createdAt ?? stat?.mtime.toISOString() ?? '';
       const label =
         slotId === 'default'
-          ? `存档 1 · ${turns.length}轮`
-          : `存档 ${extraIndex++} · ${turns.length}轮`;
+          ? `Branch 1 · ${turns.length} turns`
+          : `Branch ${extraIndex++} · ${turns.length} turns`;
       items.push({
         slotId,
         storyKey,
@@ -232,6 +295,19 @@ export class StoryLogStore {
       index: existing.length + 1,
       createdAt: new Date().toISOString(),
     };
+    // SillyTavern swipes: a reply regenerated for the same message joins the stashed alternatives
+    const stash = this.takeSwipeStash(storyKey);
+    if (
+      stash &&
+      !turn.userOnly &&
+      stash.index === turn.index &&
+      (stash.userMessage ?? '').trim() === (turn.userMessage ?? '').trim()
+    ) {
+      turn.swipes = [...stash.swipes, turnToSwipe(turn)];
+      turn.swipeId = turn.swipes.length - 1;
+      if (stash.hidden) turn.hidden = true;
+      if (stash.userHidden) turn.userHidden = true;
+    }
     const p = this.filePath(storyKey);
     let prefix = '';
     if (fs.existsSync(p)) {
@@ -285,6 +361,10 @@ export class StoryLogStore {
       target.narrative = text.narrative;
       target.displayNarrative = text.displayNarrative;
       if (text.memorySummary) target.memorySummary = text.memorySummary;
+      if (Array.isArray(target.swipes) && target.swipes.length > 0) {
+        const sIdx = Math.max(0, Math.min(target.swipes.length - 1, target.swipeId ?? target.swipes.length - 1));
+        target.swipes[sIdx] = turnToSwipe(target);
+      }
       this.rewrite(storyKey, turns);
     }
     return turns;
@@ -303,6 +383,144 @@ export class StoryLogStore {
       this.rewrite(storyKey, turns);
     }
     return turns;
+  }
+
+  /**
+   * Deletes a single individual message (either the user half or the assistant half of a turn)
+   * without touching any other turn or its existing `< 1/N >` swipes.
+   */
+  deleteSingleMessage(
+    storyKey: string,
+    target: { turnId: string; part: 'user' | 'assistant' },
+  ): StoryTurn[] {
+    const turns = this.readTurns(storyKey);
+    const idx = turns.findIndex((t) => t.turnId === target.turnId);
+    if (idx < 0) return turns;
+
+    const current = turns[idx];
+    let nextTurns: StoryTurn[];
+    if (target.part === 'user') {
+      if (current.userOnly) {
+        nextTurns = [...turns.slice(0, idx), ...turns.slice(idx + 1)];
+      } else {
+        const updated: StoryTurn = { ...current };
+        delete updated.userMessage;
+        delete updated.userHidden;
+        delete updated.userName;
+        nextTurns = [...turns.slice(0, idx), updated, ...turns.slice(idx + 1)];
+      }
+    } else {
+      if (current.userMessage) {
+        const updated: StoryTurn = {
+          turnId: current.turnId,
+          index: current.index,
+          userOnly: true,
+          userMessage: current.userMessage,
+          ...(current.userName ? { userName: current.userName } : {}),
+          ...(current.userHidden ? { userHidden: true } : {}),
+          narrative: '',
+          createdAt: current.createdAt,
+        };
+        nextTurns = [...turns.slice(0, idx), updated, ...turns.slice(idx + 1)];
+      } else {
+        nextTurns = [...turns.slice(0, idx), ...turns.slice(idx + 1)];
+      }
+    }
+
+    const reindexed = nextTurns.map((t, i) => ({ ...t, index: i + 1 }));
+    this.rewrite(storyKey, reindexed);
+    return reindexed;
+  }
+
+  /**
+   * Deletes a specific message and every message after it ("Delete from here"),
+   * leaving all earlier messages and all of their `< 1/N >` swipes 100% intact.
+   */
+  deleteFromMessage(
+    storyKey: string,
+    target: { turnId: string; part: 'user' | 'assistant' },
+  ): StoryTurn[] {
+    const turns = this.readTurns(storyKey);
+    const idx = turns.findIndex((t) => t.turnId === target.turnId);
+    if (idx < 0) return turns;
+
+    let kept: StoryTurn[];
+    if (target.part === 'user') {
+      kept = turns.slice(0, idx);
+    } else {
+      const current = turns[idx];
+      if (current.userMessage) {
+        const userTail: StoryTurn = {
+          turnId: current.turnId,
+          index: idx + 1,
+          userOnly: true,
+          userMessage: current.userMessage,
+          ...(current.userName ? { userName: current.userName } : {}),
+          ...(current.userHidden ? { userHidden: true } : {}),
+          narrative: '',
+          createdAt: current.createdAt,
+        };
+        kept = [...turns.slice(0, idx), userTail];
+      } else {
+        kept = turns.slice(0, idx);
+      }
+    }
+
+    const reindexed = kept.map((t, i) => ({ ...t, index: i + 1 }));
+    this.rewrite(storyKey, reindexed);
+    return reindexed;
+  }
+
+  /**
+   * SillyTavern `/del` and `/del N`: deletes the last `count` individual messages (user or assistant)
+   * from the tail of the chat log, leaving the previous surviving message and ALL of its
+   * `< 1/N >` swipes 100% intact.
+   */
+  deleteLastMessages(
+    storyKey: string,
+    count = 1,
+  ): { turns: StoryTurn[]; deletedCount: number } {
+    const turns = this.readTurns(storyKey);
+    const targetCount = Math.max(1, Math.floor(count));
+    let remaining = targetCount;
+    let deletedCount = 0;
+
+    while (remaining > 0 && turns.length > 0) {
+      const last = turns[turns.length - 1];
+      if (!last.userOnly) {
+        // Tail message is an assistant message
+        remaining -= 1;
+        deletedCount += 1;
+        if (last.userMessage) {
+          turns[turns.length - 1] = {
+            turnId: last.turnId,
+            index: last.index,
+            userOnly: true,
+            userMessage: last.userMessage,
+            ...(last.userName ? { userName: last.userName } : {}),
+            ...(last.userHidden ? { userHidden: true } : {}),
+            narrative: '',
+            createdAt: last.createdAt,
+          };
+        } else {
+          turns.pop();
+        }
+      } else if (last.userMessage) {
+        // Tail message is a standalone user message
+        remaining -= 1;
+        deletedCount += 1;
+        turns.pop();
+      } else {
+        // Degenerate empty turn
+        turns.pop();
+      }
+    }
+
+    const reindexed = turns.map((t, i) => ({ ...t, index: i + 1 }));
+    if (deletedCount > 0) {
+      this.rewrite(storyKey, reindexed);
+    }
+    return { turns: reindexed, deletedCount };
   }
 
   editTurnSummary(storyKey: string, turnId: string, memorySummary: string): StoryTurn[] {
@@ -351,14 +569,132 @@ export class StoryLogStore {
    * - inclusive=true: keeps turns up to and including `turnId` (drops everything after)
    * - inclusive=false: deletes `turnId` and everything after (for re-rolling that turn)
    */
-  rollbackToTurn(storyKey: string, turnId: string, inclusive: boolean): StoryTurn[] {
+  rollbackToTurn(
+    storyKey: string,
+    turnId: string,
+    inclusive: boolean,
+    options: { keepAsSwipe?: boolean } = {},
+  ): StoryTurn[] {
     const turns = this.readTurns(storyKey);
     const idx = turns.findIndex((t) => t.turnId === turnId);
     if (idx === -1) return turns;
     const kept = inclusive ? turns.slice(0, idx + 1) : turns.slice(0, idx);
     const reindexed = kept.map((t, i) => ({ ...t, index: i + 1 }));
+    if (!inclusive && options.keepAsSwipe && !turns[idx].userOnly) {
+      const removed = turns[idx];
+      this.writeSwipeStash(storyKey, {
+        index: idx + 1,
+        userMessage: removed.userMessage,
+        hidden: removed.hidden,
+        userHidden: removed.userHidden,
+        swipes: normalizedSwipes(removed),
+      });
+    } else {
+      this.takeSwipeStash(storyKey);
+    }
     this.rewrite(storyKey, reindexed);
     return reindexed;
+  }
+
+  private swipeStashPath(storyKey: string): string {
+    return path.join(this.storiesDir, `${safeKey(storyKey)}.swipes.json`);
+  }
+
+  private writeSwipeStash(storyKey: string, data: SwipeStash): void {
+    fs.writeFileSync(this.swipeStashPath(storyKey), JSON.stringify(data), 'utf8');
+  }
+
+  /** Reads and deletes the pending swipe stash (if any). */
+  private takeSwipeStash(storyKey: string): SwipeStash | null {
+    const p = this.swipeStashPath(storyKey);
+    if (!fs.existsSync(p)) return null;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(p, 'utf8')) as SwipeStash;
+      return parsed && Array.isArray(parsed.swipes) ? parsed : null;
+    } catch {
+      return null;
+    } finally {
+      try {
+        fs.unlinkSync(p);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  /** Whether a regenerated reply is pending to be merged as a new swipe. */
+  hasPendingSwipe(storyKey: string): boolean {
+    return fs.existsSync(this.swipeStashPath(storyKey));
+  }
+
+  /** Restores the stashed swipes as-is (e.g. when a regeneration is cancelled). */
+  restorePendingSwipe(storyKey: string): StoryTurn[] {
+    const stash = this.takeSwipeStash(storyKey);
+    const turns = this.readTurns(storyKey);
+    if (!stash || stash.index !== turns.length + 1 || stash.swipes.length === 0) return turns;
+    const last = stash.swipes.length - 1;
+    const base: StoryTurn = {
+      turnId: `turn-${Date.now()}-${stash.index}`,
+      index: stash.index,
+      narrative: '',
+      createdAt: new Date().toISOString(),
+      swipes: stash.swipes,
+      swipeId: last,
+    };
+    if (stash.userMessage) base.userMessage = stash.userMessage;
+    if (stash.hidden) base.hidden = true;
+    if (stash.userHidden) base.userHidden = true;
+    const restored = applySwipe(base, last);
+    const next = [...turns, restored];
+    this.rewrite(storyKey, next);
+    return next;
+  }
+
+  /** Switches the live reply of a turn to another swipe (`< i/N >`). */
+  selectSwipe(storyKey: string, turnId: string, swipeIndex: number): StoryTurn[] {
+    const turns = this.readTurns(storyKey);
+    const idx = turns.findIndex((t) => t.turnId === turnId);
+    if (idx === -1) throw new Error(`Message not found: ${turnId}`);
+    turns[idx] = applySwipe(turns[idx], swipeIndex);
+    this.rewrite(storyKey, turns);
+    return turns;
+  }
+
+  /** Deletes one swipe from a turn (keeps at least one). */
+  deleteSwipe(storyKey: string, turnId: string, swipeIndex: number): StoryTurn[] {
+    const turns = this.readTurns(storyKey);
+    const idx = turns.findIndex((t) => t.turnId === turnId);
+    if (idx === -1) throw new Error(`Message not found: ${turnId}`);
+    const swipes = normalizedSwipes(turns[idx]);
+    if (swipes.length <= 1) return turns;
+    swipes.splice(Math.max(0, Math.min(swipes.length - 1, swipeIndex)), 1);
+    turns[idx] = applySwipeList(turns[idx], swipes, Math.min(swipeIndex, swipes.length - 1));
+    this.rewrite(storyKey, turns);
+    return turns;
+  }
+
+  /**
+   * Applies `/hide` / `/unhide` flags. `entries` addresses either the user half (`part: 'user'`)
+   * or the assistant half (`part: 'assistant'`) of a turn.
+   */
+  setHidden(
+    storyKey: string,
+    entries: Array<{ turnId: string; part: 'user' | 'assistant'; hidden: boolean }>,
+  ): StoryTurn[] {
+    const turns = this.readTurns(storyKey);
+    const byId = new Map(turns.map((t) => [t.turnId, t]));
+    let changed = false;
+    for (const e of entries) {
+      const t = byId.get(e.turnId);
+      if (!t) continue;
+      const key = e.part === 'user' ? 'userHidden' : 'hidden';
+      if (Boolean(t[key]) === e.hidden) continue;
+      if (e.hidden) t[key] = true;
+      else delete t[key];
+      changed = true;
+    }
+    if (changed) this.rewrite(storyKey, turns);
+    return turns;
   }
 
   formatForForkResume(
@@ -374,9 +710,21 @@ export class StoryLogStore {
         ? { maxTurns: budgetOrMaxTurns }
         : budgetOrMaxTurns;
     const maxContextTokens = opts.maxContextTokens ?? 150_000;
-    const maxContextBytes = opts.maxContextBytes ?? 480_000;
+    const maxContextBytes = opts.maxContextBytes ?? Math.max(480_000, maxContextTokens * 4);
+    // Hidden messages (`/hide`, ST is_system) never reach the AI context
+    const visibleTurns = visibleTurnsForContext(turns);
+    if (visibleTurns.length === 0) return '';
     const candidateTurns =
-      opts.maxTurns && opts.maxTurns > 0 ? turns.slice(-opts.maxTurns) : turns;
+      opts.maxTurns && opts.maxTurns > 0 ? visibleTurns.slice(-opts.maxTurns) : visibleTurns;
+    const namesBehavior = opts.namesBehavior ?? 0;
+    // Character Names Behavior: header + body formatting for one message
+    const fmt = (t: StoryTurn, speaker: 'user' | 'char', text: string): string => {
+      const name = speaker === 'user' ? t.userName || userName : charName;
+      const role = speaker === 'user' ? 'user' : 'assistant';
+      if (namesBehavior === -1) return `\n### Turn ${t.index} [${role}]\n${text}`;
+      if (namesBehavior === 2) return `\n### Turn ${t.index} [${role}]\n${name}: ${text}`;
+      return `\n### Turn ${t.index} (${name})\n${text}`;
+    };
 
     const memCfg = resolveMemoryPluginConfig(opts.memoryPlugin);
     const resumeMacroCtx = (turn: StoryTurn) => ({
@@ -413,7 +761,7 @@ export class StoryLogStore {
                   macroCtx: resumeMacroCtx(t),
                 })
               : t.userMessage;
-          parts.push(`\n### Turn ${t.index} (${t.userName || userName})\n${userText}`);
+          parts.push(fmt(t, 'user', userText));
         }
         if (!t.userOnly) {
           const strippedNarrative = stripMemorySummaryTags(t.narrative);
@@ -426,7 +774,7 @@ export class StoryLogStore {
                   macroCtx: resumeMacroCtx(t),
                 })
               : strippedNarrative;
-          parts.push(`\n### Turn ${t.index} (${charName})\n${aiText}`);
+          parts.push(fmt(t, 'char', aiText));
         }
 
         const block = parts.join('\n');
@@ -549,19 +897,21 @@ export class StoryLogStore {
                 macroCtx: resumeMacroCtx(t),
               })
             : t.userMessage;
-        parts.push(`\n### Turn ${t.index} (${t.userName || userName})\n${userText}`);
+        parts.push(fmt(t, 'user', userText));
       }
       if (!t.userOnly) {
+        // ALWAYS strip <think>...</think> & <scratchpad_update> blocks from historical turns
+        const cleanNarrative = stripScratchpadUpdateTags(stripThinkingBlocks(t.narrative));
         const aiText =
           regexScripts.length > 0
-            ? applyRegexScripts(t.narrative, regexScripts, {
+            ? applyRegexScripts(cleanNarrative, regexScripts, {
                 placement: 2,
                 target: 'prompt',
                 depth: aiDepth,
                 macroCtx: resumeMacroCtx(t),
               })
-            : t.narrative;
-        parts.push(`\n### Turn ${t.index} (${charName})\n${aiText}`);
+            : cleanNarrative;
+        parts.push(fmt(t, 'char', aiText));
       }
 
       const block = parts.join('\n');
@@ -586,6 +936,159 @@ export class StoryLogStore {
       'Continue seamlessly from the exact edited/rolled-back story state below:',
     ];
     return [...header, ...selectedBlocks].join('\n');
+  }
+
+  /**
+   * Returns individual post-Prompt-Only-regex chat history items included within the Context Size
+   * token budget (mirroring `formatForForkResume` in chronological order) for the SillyTavern
+   * "Inspect -> Prompt List" drawer.
+   */
+  collectBudgetedHistoryItems(
+    turns: StoryTurn[],
+    charName: string,
+    userName: string,
+    opts: {
+      maxContextTokens?: number;
+      maxContextBytes?: number;
+      namesBehavior?: number;
+      hasOpening?: boolean;
+      openingText?: string;
+      greetingHidden?: boolean;
+    } = {},
+    regexScripts: RegexScript[] = [],
+  ): Array<{
+    name: string;
+    role: 'user' | 'assistant';
+    messageId: number;
+    tokens: number;
+    content: string;
+  }> {
+    const maxContextTokens = opts.maxContextTokens ?? 150_000;
+    const maxContextBytes = opts.maxContextBytes ?? Math.max(480_000, maxContextTokens * 4);
+    const namesBehavior = opts.namesBehavior ?? 0;
+
+    // Assign exact SillyTavern Message IDs (#0 greeting, then sequential per message)
+    let nextId = opts.hasOpening ? 1 : 0;
+    const annotated = turns.map((t) => {
+      const userId = t.userMessage ? nextId++ : undefined;
+      const aiId = !t.userOnly ? nextId++ : undefined;
+      return { turn: t, userId, aiId };
+    });
+
+    const visibleAnnotated = annotated.filter(({ turn: t }) => {
+      const userVis = Boolean(t.userMessage) && !t.userHidden;
+      const aiVis = !t.userOnly && !t.hidden;
+      return userVis || aiVis;
+    });
+
+    const resumeMacroCtx = (turn: StoryTurn) => ({
+      char: charName,
+      user: turn.userName || userName,
+      persona: '',
+      scenario: '',
+      vars: {} as Record<string, string>,
+    });
+
+    const fmtBlock = (t: StoryTurn, speaker: 'user' | 'char', text: string): string => {
+      const name = speaker === 'user' ? t.userName || userName : charName;
+      const role = speaker === 'user' ? 'user' : 'assistant';
+      if (namesBehavior === -1) return `\n### Turn ${t.index} [${role}]\n${text}`;
+      if (namesBehavior === 2) return `\n### Turn ${t.index} [${role}]\n${name}: ${text}`;
+      return `\n### Turn ${t.index} (${name})\n${text}`;
+    };
+
+    type Item = { role: 'user' | 'assistant'; messageId: number; tokens: number; content: string };
+    const selectedTurnItems: Item[][] = [];
+    let usedTokens = 0;
+    let usedBytes = 0;
+    let msgDepth = 0;
+
+    for (let i = visibleAnnotated.length - 1; i >= 0; i--) {
+      const { turn: t, userId, aiId } = visibleAnnotated[i];
+      const userVisible = Boolean(t.userMessage) && !t.userHidden;
+      const aiVisible = !t.userOnly && !t.hidden;
+      const aiDepth = msgDepth;
+      if (aiVisible) msgDepth++;
+      const userDepth = userVisible ? msgDepth++ : aiDepth + 1;
+
+      const blockParts: string[] = [];
+      const turnItems: Item[] = [];
+
+      if (userVisible && t.userMessage) {
+        const userText =
+          regexScripts.length > 0
+            ? applyRegexScripts(t.userMessage, regexScripts, {
+                placement: 1,
+                target: 'prompt',
+                depth: userDepth,
+                macroCtx: resumeMacroCtx(t),
+              })
+            : t.userMessage;
+        blockParts.push(fmtBlock(t, 'user', userText));
+        turnItems.push({
+          role: 'user',
+          messageId: userId ?? t.index,
+          tokens: estimateContextTokens(userText),
+          content: userText,
+        });
+      }
+      if (aiVisible) {
+        // ALWAYS strip <think>...</think> & <scratchpad_update> blocks from historical turns
+        const cleanNarrative = stripScratchpadUpdateTags(stripThinkingBlocks(t.narrative));
+        const aiText =
+          regexScripts.length > 0
+            ? applyRegexScripts(cleanNarrative, regexScripts, {
+                placement: 2,
+                target: 'prompt',
+                depth: aiDepth,
+                macroCtx: resumeMacroCtx(t),
+              })
+            : cleanNarrative;
+        blockParts.push(fmtBlock(t, 'char', aiText));
+        turnItems.push({
+          role: 'assistant',
+          messageId: aiId ?? t.index,
+          tokens: estimateContextTokens(aiText),
+          content: aiText,
+        });
+      }
+
+      const block = blockParts.join('\n');
+      const blockTokens = estimateContextTokens(block);
+      const blockBytes = Buffer.byteLength(block, 'utf8');
+
+      if (
+        selectedTurnItems.length > 0 &&
+        (usedTokens + blockTokens > maxContextTokens || usedBytes + blockBytes > maxContextBytes)
+      ) {
+        break;
+      }
+      selectedTurnItems.push(turnItems);
+      usedTokens += blockTokens;
+      usedBytes += blockBytes;
+    }
+
+    selectedTurnItems.reverse();
+    const out: Array<{ name: string; role: 'user' | 'assistant'; messageId: number; tokens: number; content: string }> = [];
+    if (opts.hasOpening && !opts.greetingHidden && opts.openingText?.trim()) {
+      out.push({
+        name: 'chatHistory-0',
+        role: 'assistant',
+        messageId: 0,
+        tokens: estimateContextTokens(opts.openingText),
+        content: opts.openingText,
+      });
+    }
+    let seq = out.length;
+    for (const group of selectedTurnItems) {
+      for (const item of group) {
+        out.push({
+          name: `chatHistory-${seq++}`,
+          ...item,
+        });
+      }
+    }
+    return out;
   }
 
   replaceTurns(storyKey: string, turns: StoryTurn[]): StoryTurn[] {

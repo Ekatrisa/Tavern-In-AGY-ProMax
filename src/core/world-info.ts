@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { parseLorebookJson } from './lorebook-engine.js';
+import { LOREBOOK_POSITION_CODES, parseLorebookJson, sortEntriesByOrder } from './lorebook-engine.js';
 import type { Lorebook, LorebookEntry } from './types.js';
 
 export type WorldInfoDocument = Record<string, unknown> & { entries: Record<string, Record<string, unknown>> };
@@ -11,18 +11,62 @@ export function worldInfoEntryKey(entry: LorebookEntry): string {
 function nativeEntry(entry: LorebookEntry): Record<string, unknown> {
   const original = entry.nativeFields ?? {};
   const uid = /^(0|[1-9]\d*)$/.test(entry.uid) && Number.isSafeInteger(Number(entry.uid)) ? Number(entry.uid) : entry.uid;
-  const position = entry.position === 'before_char' ? 0 : entry.position === 'in_chat' ? 4 : 1;
-  const originalPosition = typeof original.position === 'number' ? original.position : undefined;
+  const position = LOREBOOK_POSITION_CODES[entry.position] ?? 1;
+  const role = entry.role === 'user' ? 1 : entry.role === 'assistant' ? 2 : 0;
+  const outletName = entry.position === 'outlet' ? (entry.outletName ?? '') : (entry.outletName ?? undefined);
+  // Keep card-embedded (character_book) `extensions` mirrors in sync so V2/V3 exports stay faithful.
+  const originalExt = original.extensions && typeof original.extensions === 'object' && !Array.isArray(original.extensions)
+    ? original.extensions as Record<string, unknown>
+    : undefined;
+  const extensions = originalExt
+    ? {
+        ...originalExt,
+        position,
+        depth: entry.depth ?? originalExt.depth,
+        role,
+        selectiveLogic: entry.selectiveLogic,
+        ...(entry.matchWholeWords !== undefined
+          ? { match_whole_words: entry.matchWholeWords }
+          : 'match_whole_words' in originalExt
+            ? { match_whole_words: null }
+            : {}),
+        ...(entry.caseSensitive !== undefined
+          ? { case_sensitive: entry.caseSensitive }
+          : 'case_sensitive' in originalExt
+            ? { case_sensitive: null }
+            : {}),
+        ...(outletName !== undefined ? { outlet_name: outletName } : {}),
+        ...(entry.scanDepth !== undefined
+          ? { scan_depth: entry.scanDepth }
+          : 'scan_depth' in originalExt
+            ? { scan_depth: null }
+            : {}),
+        ...(entry.sticky !== undefined && (entry.sticky > 0 || 'sticky' in originalExt) ? { sticky: entry.sticky } : {}),
+        ...(entry.cooldown !== undefined && (entry.cooldown > 0 || 'cooldown' in originalExt) ? { cooldown: entry.cooldown } : {}),
+        ...(entry.delay !== undefined && (entry.delay > 0 || 'delay' in originalExt) ? { delay: entry.delay } : {}),
+        ...(entry.probability !== undefined && (entry.probability !== 100 || 'probability' in originalExt) ? { probability: entry.probability } : {}),
+        ...(entry.useProbability !== undefined && 'useProbability' in originalExt ? { useProbability: entry.useProbability } : {}),
+      }
+    : outletName !== undefined
+      ? { outlet_name: outletName }
+      : undefined;
   return {
     ...original,
     uid: original.uid ?? uid, key: entry.keys, keysecondary: entry.secondaryKeys,
     comment: entry.comment, content: entry.content, disable: !entry.enabled,
     constant: entry.constant, selective: entry.selective, selectiveLogic: entry.selectiveLogic,
-    order: entry.order, position: position === 1 && originalPosition !== 0 && originalPosition !== 4 ? originalPosition ?? 1 : position,
-    depth: entry.depth, role: entry.role === 'user' ? 1 : entry.role === 'assistant' ? 2 : 0,
-    caseSensitive: entry.caseSensitive, matchWholeWords: entry.matchWholeWords,
+    order: entry.order, position,
+    depth: entry.depth, role,
+    ...(outletName !== undefined ? { outletName } : {}),
+    ...(extensions ? { extensions } : {}),
+    caseSensitive: entry.caseSensitive ?? null, matchWholeWords: entry.matchWholeWords ?? null,
     excludeRecursion: entry.excludeRecursion, preventRecursion: entry.preventRecursion,
-    delayUntilRecursion: entry.delayUntilRecursion, scanDepth: entry.scanDepth,
+    delayUntilRecursion: entry.delayUntilRecursion, scanDepth: entry.scanDepth ?? null,
+    ...(entry.sticky !== undefined && (entry.sticky > 0 || 'sticky' in original) ? { sticky: entry.sticky } : {}),
+    ...(entry.cooldown !== undefined && (entry.cooldown > 0 || 'cooldown' in original) ? { cooldown: entry.cooldown } : {}),
+    ...(entry.delay !== undefined && (entry.delay > 0 || 'delay' in original) ? { delay: entry.delay } : {}),
+    ...(entry.probability !== undefined && (entry.probability !== 100 || 'probability' in original) ? { probability: entry.probability } : {}),
+    ...(entry.useProbability !== undefined && (entry.useProbability || 'useProbability' in original) ? { useProbability: entry.useProbability } : {}),
   };
 }
 
@@ -30,7 +74,7 @@ export function nativeWorldInfo(book: Lorebook): WorldInfoDocument {
   return {
     ...(book.nativeFields ?? { name: book.name, description: book.description, scan_depth: book.scanDepth,
       token_budget: book.tokenBudget, recursive_scanning: book.recursiveScanning, max_recursion_steps: book.maxRecursionSteps }),
-    entries: Object.fromEntries(book.entries.map(entry => [worldInfoEntryKey(entry), nativeEntry(entry)])),
+    entries: Object.fromEntries(sortEntriesByOrder(book.entries).map(entry => [worldInfoEntryKey(entry), nativeEntry(entry)])),
   };
 }
 

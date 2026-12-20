@@ -414,21 +414,72 @@ function escapeHtmlBasic(s: string): string {
     .replace(/"/g, '&quot;');
 }
 
+const SAFE_INLINE_HTML_TAGS = new Set([
+  'details', 'summary', 'div', 'span', 'p', 'br', 'b', 'i', 'em', 'strong',
+  'u', 's', 'del', 'sub', 'sup', 'mark', 'small', 'ul', 'ol', 'li',
+  'table', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th', 'hr', 'font',
+  'blockquote', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'pre', 'q', 'a', 'img',
+  'center', 'section', 'article', 'aside', 'figure', 'figcaption',
+]);
+
+function sanitizeSafeTagToken(tag: string): string {
+  return tag
+    .replace(/[\s/]+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(/\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/gi, (full, d?: string, s?: string) => {
+      const val = d ?? s ?? '';
+      if (/@import|javascript:|vbscript:|expression\s*\(|data\s*:\s*text\/html/i.test(val)) return '';
+      return full;
+    })
+    .replace(/(?:href|src|xlink:href|formaction|action)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi, (full, d?: string, s?: string, u?: string) => {
+      const val = (d ?? s ?? u ?? '').replace(/[\u0000-\u0020]+/g, '').toLowerCase();
+      if (val.startsWith('javascript:') || val.startsWith('vbscript:') || val.startsWith('data:text/html')) return '';
+      return full;
+    });
+}
+
 export function proseTextToStMesHtml(text: string, separateLines = false): string {
-  // Code spans can contain literal HTML comments. Escape every input fragment before adding markup.
-  const formatText = (part: string) => escapeHtmlBasic(part)
+  // Style plain text nodes (spoken dialogue, *thoughts*, 'ambient', **bold**) without touching safe HTML tags or attributes.
+  const formatText = (part: string) => {
+    if (!part) return '';
+    return escapeHtmlBasic(part)
       .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
       .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>')
-      .replace(/“[^”\n]+”|「[^」\n]+」|『[^』\n]+』/g, '<q>$&</q>');
-  let escaped = '';
+      .replace(/“[^”\n]+”|「[^」\n]+」|『[^』\n]+』|&quot;(?:(?!&quot;)[^\n])+?&quot;/g, '<q>$&</q>')
+      .replace(/‘[^’\n]+’/g, '<span class="st-single-quote">$&</span>')
+      .replace(/(^|[\s(\[—–-])'([^'\n]+?)'(?=$|[\s.,!?;:)\]—–<-])/g, '$1<span class="st-single-quote">\'$2\'</span>');
+  };
+
+  // Strip dangerous executable blocks before tokenizing safe visual HTML vs plain text
+  const stripped = text
+    .replace(/<(script|iframe|object|embed)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
+    .replace(/<(script|iframe|object|embed)\b[^>]*\/?>/gi, '');
+
+  const tokenRe =
+    /<!--[\s\S]*?-->|(?<!`)(`+)(?!`)([\s\S]*?)(?<!`)\1(?!`)|<\/?([a-zA-Z][a-zA-Z0-9]*)(?:\s+(?:[^>"']|"[^"]*"|'[^']*')*)?\s*\/?>/g;
+
+  let processed = '';
   let offset = 0;
-  for (const token of text.matchAll(/<!--[\s\S]*?-->|(?<!`)(`+)(?!`)([\s\S]*?)(?<!`)\1(?!`)/g)) {
-    escaped += formatText(text.slice(offset, token.index));
-    if (token[1]) escaped += '<code>' + escapeHtmlBasic(token[2].replace(/\r?\n/g, ' ')) + '</code>';
-    offset = token.index + token[0].length;
+  for (const token of stripped.matchAll(tokenRe)) {
+    const idx = token.index ?? 0;
+    processed += formatText(stripped.slice(offset, idx));
+    if (token[1]) {
+      // Inline code span
+      processed += '<code>' + escapeHtmlBasic(token[2].replace(/\r?\n/g, ' ')) + '</code>';
+    } else if (token[3]) {
+      const tagName = token[3].toLowerCase();
+      if (SAFE_INLINE_HTML_TAGS.has(tagName)) {
+        processed += sanitizeSafeTagToken(token[0]);
+      } else {
+        // Non-HTML angle bracket token (e.g. <ordinary>) stays safely escaped as text
+        processed += escapeHtmlBasic(token[0]);
+      }
+    }
+    // HTML comments are omitted (matching SillyTavern)
+    offset = idx + token[0].length;
   }
-  escaped += formatText(text.slice(offset));
-  const lines = escaped.split(/\r?\n/);
+  processed += formatText(stripped.slice(offset));
+
+  const lines = processed.split(/\r?\n/);
   const blocks: string[] = [];
   let para: string[] = [];
 
@@ -438,6 +489,9 @@ export function proseTextToStMesHtml(text: string, separateLines = false): strin
     blocks.push(`<p>${joined}</p>`);
     para = [];
   };
+
+  const isBlockHtmlLine = (line: string) =>
+    /^<\/?(?:details|summary|div|p|ul|ol|li|table|thead|tbody|tfoot|tr|td|th|hr|blockquote|h[1-6]|pre|section|article|aside|figure|figcaption|center)\b/i.test(line);
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
@@ -453,6 +507,11 @@ export function proseTextToStMesHtml(text: string, separateLines = false): strin
     if (trimmed.startsWith('&gt;')) {
       flushPara();
       blocks.push('<blockquote class="story-quote">' + trimmed.replace(/^&gt;\s*/, '') + '</blockquote>');
+      continue;
+    }
+    if (isBlockHtmlLine(trimmed)) {
+      flushPara();
+      blocks.push(trimmed);
       continue;
     }
     para.push(trimmed);
@@ -661,7 +720,7 @@ export function sanitizeHelperScriptForInlineStage(content: string, resolver = '
             if (remote) imports.push('const ' + local + ' = await window.__tavernImportModule(' + safeJsonForInlineScript(url.href) + ');', ...remote);
             else imports.push("throw new Error('Invalid helper import');");
           } else if (clause) {
-            imports.push('throw new Error(' + safeJsonForInlineScript('无效的模块来源 ' + specifier) + ');');
+            imports.push('throw new Error(' + safeJsonForInlineScript('Invalid module source: ' + specifier) + ');');
           }
         }
       } else if (statement[1]) {
@@ -748,7 +807,7 @@ const INLINE_MODULE_IMPORTER_SNIPPET = `
     window.__tavernImportModule = function(specifier) {
       const url = new URL(specifier);
       if (url.protocol !== 'https:' || url.username || url.password) {
-        return Promise.reject(new Error('无效的模块来源 ' + specifier));
+        return Promise.reject(new Error('Invalid module source: ' + specifier));
       }
       const target = url.href;
       if (modules.has(target)) return modules.get(target);
@@ -938,7 +997,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
           if (signal) signal.removeEventListener('abort', abort);
         }
         function abort(){ finish(); reject(signal.reason); }
-        const timer = setTimeout(function(){ finish(); reject(new Error('外部模型转发超时')); }, mode === 'generate' ? 190000 : 40000);
+        const timer = setTimeout(function(){ finish(); reject(new Error('External model proxy request timed out')); }, mode === 'generate' ? 190000 : 40000);
         apiRequests.set(requestId, function(result){ finish(); resolve(result); });
         if (signal && signal.aborted) return abort();
         if (signal) signal.addEventListener('abort', abort, { once: true });
@@ -1777,11 +1836,11 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     // The prose beautifier runs in an isolated (cross-origin) iframe with no host bridge; fail fast
     // instead of leaving the script waiting on the 15s fallback timer.
     if (${Boolean(opts.liteProseMode)}) {
-      console.warn('[TavernHelper] 正文美化沙箱不支持楼层写回，请改在卡片脚本中调用。');
+      console.warn('[TavernHelper] Prose beautifier sandbox does not support message writeback; call from card helper scripts instead.');
       return Promise.resolve(ops.map(function(){ return { ok: false, reason: 'no-host' }; }));
     }
     if (!window.parent || window.parent === window) {
-      console.warn('[TavernHelper] 楼层写回不可用：当前 iframe 没有宿主桥接。');
+      console.warn('[TavernHelper] Message writeback unavailable: current iframe has no host bridge.');
       return Promise.resolve(ops.map(function(){ return { ok: false, reason: 'no-host' }; }));
     }
     return new Promise(function(resolve){
@@ -1789,7 +1848,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       // Never reject: a timeout in a decorative iframe must not break the card script.
       const timer = setTimeout(function(){
         PENDING_MSG_REQS.delete(reqId);
-        console.warn('[TavernHelper] 楼层写回超时，宿主未响应。');
+        console.warn('[TavernHelper] Message writeback timed out: host did not respond.');
         resolve(ops.map(function(){ return { ok: false, reason: 'timeout' }; }));
       }, 15000);
       PENDING_MSG_REQS.set(reqId, {
@@ -1804,7 +1863,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       } catch(e){
         clearTimeout(timer);
         PENDING_MSG_REQS.delete(reqId);
-        console.warn('[TavernHelper] 楼层写回不可用：' + String(e));
+        console.warn('[TavernHelper] Message writeback unavailable: ' + String(e));
         resolve(ops.map(function(){ return { ok: false, reason: 'no-host' }; }));
       }
     });
@@ -1874,7 +1933,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     for (let i = 0; i < results.length; i++){
       const res = results[i];
       if (res && res.ok === false && res.reason && res.reason !== 'timeout' && res.reason !== 'no-host') {
-        console.warn('[TavernHelper] ' + label + ' 未生效：' + res.reason);
+        console.warn('[TavernHelper] ' + label + ' failed: ' + res.reason);
       }
     }
   }
@@ -1921,7 +1980,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   }
 
   function rotateChatMessages(){
-    console.warn('[TavernHelper] rotateChatMessages 未支持：TavernInAGY 的楼层顺序由 JSONL 故事日志决定。');
+    console.warn('[TavernHelper] rotateChatMessages is not supported: TavernInAGY floor order is governed by the JSONL story log.');
     return Promise.resolve();
   }
 
@@ -2261,11 +2320,11 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
           } catch {}
         }
         if (!staged.trim()) {
-          console.warn('[TavernSlash] /trigger 需要先用 createChatMessages 或 /setinput 提供输入文本。');
+          console.warn('[TavernSlash] /trigger requires input text via createChatMessages or /setinput first.');
           continue;
         }
         const waitForReply = /\\bawait\\s*=\\s*true\\b/i.test(part);
-        if (waitForReply) console.warn('[TavernSlash] /trigger await=true 暂无法等待生成结束，已按非等待方式发送。');
+        if (waitForReply) console.warn('[TavernSlash] /trigger await=true cannot wait for generation completion; sent without waiting.');
         // A preceding /setinput would win the host's first-match dispatch, so fold it into this send.
         for (let f = forwarded.length - 1; f >= 0; f--){
           if (/^\\/setinput\\b/i.test(forwarded[f])) forwarded.splice(f, 1);
@@ -2595,7 +2654,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
 
   // ---- Script-driven completion (TavernHelper.generate / generateRaw) ----
   // TavernInAGY has no default backend completion channel, so both functions require the card to
-  // supply an OpenAI-compatible endpoint via custom_api (opt-in: 设置 → 允许外部模型 API 转发).
+  // supply an OpenAI-compatible endpoint via custom_api (opt-in: Settings -> Allow external model API proxy).
   function pickFirstString(){
     for (let i = 0; i < arguments.length; i++){
       const value = arguments[i];
@@ -2661,7 +2720,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         } else if (key === 'world_info_before' || key === 'world_info_after' || key === 'persona_description' || key === 'dialogue_examples') {
           // Not assembled here: TavernInAGY injects world info through its own prompt pipeline.
         } else {
-          console.warn('[TavernHelper] generate: 未支持的 ordered_prompts 标识 ' + item);
+          console.warn('[TavernHelper] generate: unsupported ordered_prompts identifier ' + item);
         }
         continue;
       }
@@ -2675,7 +2734,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     const api = resolveCustomApi(request.custom_api, request);
     const label = isRaw ? 'generateRaw' : 'generate';
     if (!api.custom_url) {
-      const reason = label + ' 需要卡片在 custom_api.apiurl 中填写外部模型地址；TavernInAGY 不提供默认补全通道。';
+      const reason = label + ' requires custom_api.apiurl to specify an external model endpoint; TavernInAGY does not provide a default completion channel.';
       console.warn('[TavernHelper] ' + reason);
       throw new Error(reason);
     }
@@ -2691,7 +2750,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         content: substitudeMacros(injection.content),
       });
     }
-    if (messages.length === 0) throw new Error(label + ' 没有可发送的消息');
+    if (messages.length === 0) throw new Error(label + ' has no messages to send');
     try { await emitPairAndWait(iframe_events.GENERATION_STARTED, null, generationId); } catch(e){}
     let text = '';
     let failure = '';
@@ -2721,7 +2780,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     }
     try { await emitPairAndWait(iframe_events.GENERATION_ENDED, null, text, generationId); } catch(e){}
     if (failure) {
-      console.warn('[TavernHelper] ' + label + ' 失败：' + failure);
+      console.warn('[TavernHelper] ' + label + ' failed: ' + failure);
       throw new Error(failure);
     }
     return text;

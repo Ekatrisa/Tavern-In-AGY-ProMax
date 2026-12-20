@@ -21,7 +21,7 @@ interface Props {
 // code merely because the author marked it enabled, even on an ID match.
 export function prepareGlobalHelperImport(text: string, filename: string): string {
   const raw = JSON.parse(text.replace(/^\uFEFF/, ''));
-  if (!isHelperScriptImportJson(raw)) throw new Error('请选择独立的助手脚本 JSON，而不是预设或正则文件。');
+  if (!isHelperScriptImportJson(raw)) throw new Error('Please select a standalone helper script JSON, not a preset or regex file.');
   const items = parseHelperScriptImportJson(raw, filename.replace(/\.json$/i, ''), { preserveMissingId: true });
   return JSON.stringify(items.map(script => ({ ...script, enabled: false })));
 }
@@ -38,11 +38,11 @@ export function GlobalHelperManager({ scripts, busy, onImport, onToggle, onDelet
       <div className="regex-manager-header">
         <button type="button" className="section-header regex-manager-title" aria-expanded={open}
           aria-controls={listId} onClick={() => setOpen(!open)}>
-          <span className="st-prompt-name">{open ? '▾' : '▸'} 全局助手脚本</span>
+          <span className="st-prompt-name">{open ? '▾' : '▸'} Global Helper Scripts</span>
           <span className="muted">{scripts.filter(s => s.enabled).length}/{scripts.length}</span>
         </button>
         <button type="button" className="btn btn-xs" disabled={busy} onClick={() => input.current?.click()}>
-          + 导入助手 JSON
+          + Import Helper JSON
         </button>
         <input ref={input} type="file" accept=".json,application/json" hidden disabled={busy}
           onChange={e => {
@@ -52,25 +52,25 @@ export function GlobalHelperManager({ scripts, busy, onImport, onToggle, onDelet
           }} />
       </div>
       {pending && (
-        <div className="regex-import-choice" role="group" aria-label="确认全局助手操作">
+        <div className="regex-import-choice" role="group" aria-label="Confirm Global Helper Action">
           <div>{deleting
-            ? stillCurrent ? `从所有角色中移除「${deleting.name}」？` : '脚本已变更，请重新选择。'
-            : `导入「${pending.name}」？相同 ID（无 ID 时按名称）将更新。导入的脚本默认关闭。`}</div>
+            ? stillCurrent ? `Remove "${deleting.name}" from all characters?` : 'Script list changed. Please select again.'
+            : `Import "${pending.name}"? Matching IDs (or names when ID is absent) will be updated. Imported scripts are disabled by default.`}</div>
           <div className="regex-manager-actions">
-            <button type="button" className="btn btn-xs" disabled={busy} onClick={() => setPending(null)}>取消</button>
+            <button type="button" className="btn btn-xs" disabled={busy} onClick={() => setPending(null)}>Cancel</button>
             <button type="button" className={`btn btn-xs${deleting ? ' btn-danger' : ''}`} disabled={busy || !stillCurrent}
               onClick={async () => {
                 setPending(null);
                 if ('index' in pending) onDelete(pending);
                 else if (await onImport(pending)) setOpen(true);
               }}>
-              {deleting ? '确认移除' : '确认导入'}
+              {deleting ? 'Confirm Remove' : 'Confirm Import'}
             </button>
           </div>
         </div>
       )}
       <div id={listId} hidden={!open}>
-        <div className="muted">启用后适用于所有角色，能读取和修改对话数据。请只启用可信脚本。</div>
+        <div className="muted">Applies to all characters when enabled and can read/modify chat data. Only enable trusted scripts.</div>
         <div className="st-prompt-list">
           {scripts.map(script => (
             <div key={script.id} className={`st-prompt-row regex-rule-row${script.enabled ? '' : ' disabled'}`}>
@@ -80,11 +80,11 @@ export function GlobalHelperManager({ scripts, busy, onImport, onToggle, onDelet
               <div className="st-prompt-right">
                 <label className="st-switch">
                   <input type="checkbox" disabled={busy || !!pending} checked={script.enabled}
-                    aria-label={`启用全局助手 ${script.name}`} onChange={e => onToggle(script, e.currentTarget.checked)} />
+                    aria-label={`Enable global helper ${script.name}`} onChange={e => onToggle(script, e.currentTarget.checked)} />
                   <span className="st-slider" />
                 </label>
                 <button type="button" className="btn btn-xs btn-danger" disabled={busy || !!pending}
-                  aria-label={`移除全局助手 ${script.name}`} onClick={() => setPending(script)}>移除</button>
+                  aria-label={`Remove global helper ${script.name}`} onClick={() => setPending(script)}>Remove</button>
               </div>
             </div>
           ))}

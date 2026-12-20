@@ -7,12 +7,14 @@ import {
   assembleSessionStart,
   hashText,
   splitIntoInjectChunks,
+  type HistoryBuilder,
 } from '../core/prompt-assembler.js';
 import { hasEjsInAssets, initEjsSandbox } from '../core/ejs-engine.js';
 import { applyMvuUpdates, computeMvuBlockSignature } from '../core/mvu-engine.js';
 import { resolveRegexScripts } from '../core/regex-engine.js';
 import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
 import { mergeChatAnalysisLorebooks, resolveActiveOpeningGreeting } from '../core/analyzer-engine.js';
+import { resolveStackedLorebooks } from '../core/lorebook-engine.js';
 import { resolveMemoryPluginConfig } from '../core/memory-engine.js';
 import { getEffectiveDbBoundaryOrdinal } from '../core/table-db-engine.js';
 import {
@@ -20,6 +22,7 @@ import {
   resolvePeriodicAnalyzerConfig,
   resolveTableDatabaseConfig,
   type Lorebook,
+  type StoryTurn,
 } from '../core/types.js';
 import {
   enqueuePlotPlanSubagentJob,
@@ -472,12 +475,14 @@ export function handlePreInvocation(
   }
 
   const preset = config.activePresetId ? storage.getPreset(config.activePresetId) : null;
-  const lorebooks: Lorebook[] = config.activeLorebookIds
-    .map((id) => storage.getLorebook(id))
-    .filter((b): b is Lorebook => b !== null);
-
   const activeSlot = config.activeChatSlots?.[card.id] || 'default';
   const storyKey = resolveStoryKey(card.id, activeSlot);
+  const { lorebooks } = resolveStackedLorebooks({
+    card,
+    config,
+    storyKey,
+    getLorebook: (id) => storage.getLorebook(id),
+  });
   const chatAnalysisLorebook = analyzerEnabled
     ? storage.getChatAnalysisLorebook(storyKey)
     : null;
@@ -575,7 +580,7 @@ export function handlePreInvocation(
     session.sessionStartPresetId !== currentPresetId ||
     session.sessionStartPersonaSignature !== personaSignature
   ) {
-    let resumedStoryBlock = '';
+    let historyTurns: StoryTurn[] = [];
     const storyLog = new StoryLogStore(storage.rootDir);
     const activeRegexScripts = resolveRegexScripts(storage.getGlobalRegexScripts(), preset, card);
     // Peek before consuming: a fork staged for a DIFFERENT card must stay on disk so switching back
@@ -603,45 +608,35 @@ export function handlePreInvocation(
       if (pendingFork.statData) {
         session.statData = { ...pendingFork.statData };
       }
-      resumedStoryBlock = storyLog.formatForForkResume(
-        pendingFork.turns,
-        card.name,
-        config.legacyUserName || config.userName || 'User',
-        {
-          maxContextTokens: 150_000,
-          memoryPlugin: config.memoryPlugin,
-          tableDbTakeoverActive: preTakeoverActive,
-          tableDbCoveredOrdinal: preDbCoveredOrdinal,
-          hasOpeningGreeting: preHasOpening,
-        },
-        activeRegexScripts,
-      );
+      historyTurns = pendingFork.turns;
     } else {
-      const existingTurns = loadedTurns ?? storyLog.readTurns(storyKey);
-      if (existingTurns.length > 0) {
-        resumedStoryBlock = storyLog.formatForForkResume(
-          existingTurns,
-          card.name,
-          config.legacyUserName || config.userName || 'User',
-          {
-            maxContextTokens: 150_000,
-            memoryPlugin: config.memoryPlugin,
-            tableDbTakeoverActive: preTakeoverActive,
-            tableDbCoveredOrdinal: preDbCoveredOrdinal,
-            hasOpeningGreeting: preHasOpening,
-          },
-          activeRegexScripts,
-        );
-      }
+      historyTurns = loadedTurns ?? storyLog.readTurns(storyKey);
     }
+    const historyBuilder: HistoryBuilder | undefined =
+      historyTurns.length > 0
+        ? (budgetTokens, opts) =>
+            storyLog.formatForForkResume(
+              historyTurns,
+              card.name,
+              config.legacyUserName || config.userName || 'User',
+              {
+                // Strictly controlled by Context Size (tokens) and manual /hide state (no sliding-window message truncation)
+                maxContextTokens: budgetTokens,
+                hasOpeningGreeting: preHasOpening,
+                namesBehavior: opts.namesBehavior,
+              },
+              activeRegexScripts,
+            )
+        : undefined;
 
     const startBundle = assembleSessionStart({
-      config,
+      config: { ...config, memoryPlugin: undefined },
       card: effectiveCard,
       preset,
       lorebooks: effectivePreLorebooks,
       session,
-      resumedStoryBlock,
+      historyBuilder,
+      greetingHidden: Boolean(config.hiddenGreetings?.[storyKey]),
       // Scan with the same buffer PreInvocation is about to use, so this fallback bundle honors
       // keyword-triggered entries and their SillyTavern slots instead of injecting constants only.
       recentTurnTexts: scanMessages,
@@ -670,7 +665,7 @@ export function handlePreInvocation(
   const scriptInjectedPrompts = hasFreshNonDirectorScriptPrompts ? shared.stagedScriptPrompts : undefined;
 
   const bundle = assemblePreInvocation({
-    config,
+    config: { ...config, memoryPlugin: undefined },
     card: effectiveCard,
     preset,
     lorebooks: effectivePreLorebooks,

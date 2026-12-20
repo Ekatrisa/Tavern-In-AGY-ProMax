@@ -67,11 +67,11 @@ export function RegexManager({
           onClick={() => setOpen(value => !value)}
         >
           <span className="st-prompt-name" title={title}>{open ? '▾' : '▸'} {title}</span>
-          <span className="muted" title="启用／总条目（含分组）">{enabledCount}/{rules.length}</span>
+          <span className="muted" title="Enabled / Total (including sections)">{enabledCount}/{rules.length}</span>
         </button>
         <div className="regex-manager-actions">
           <button type="button" className="btn btn-xs" disabled={disabled} onClick={() => fileInput.current?.click()}>
-            + 导入正则 JSON
+            + Import Regex JSON
           </button>
           <input
             ref={fileInput}
@@ -91,38 +91,38 @@ export function RegexManager({
             disabled={disabled || rules.length === 0}
             onClick={() => setConfirmation({
               mutation: { action: 'clear' },
-              message: `清空「${title}」的全部 ${rules.length} 条正则？`,
+              message: `Clear all ${rules.length} regex scripts in "${title}"?`,
               revision,
             })}
           >
-            清空
+            Clear
           </button>
         </div>
       </div>
 
       {pendingImport && (
-        <div className="regex-import-choice" role="group" aria-label="导入方式">
-          <div>已识别正则文件 <strong>{pendingImport.fileName}</strong>，共 {pendingImport.count} 条。此处已有 {rules.length} 条。</div>
+        <div className="regex-import-choice" role="group" aria-label="Import Mode">
+          <div>Detected regex file <strong>{pendingImport.fileName}</strong> ({pendingImport.count} scripts). Currently {rules.length} scripts here.</div>
           <div className="regex-manager-actions">
             <button type="button" className="btn btn-xs" disabled={disabled} onClick={() => { setOpen(true); onImport('append'); }}>
-              追加合并
+              Append
             </button>
             <button type="button" className="btn btn-xs btn-danger" disabled={disabled} onClick={() => { setOpen(true); onImport('replace'); }}>
-              覆盖替换
+              Replace
             </button>
-            <button type="button" className="btn btn-xs" disabled={disabled} onClick={onCancelImport}>取消</button>
+            <button type="button" className="btn btn-xs" disabled={disabled} onClick={onCancelImport}>Cancel</button>
           </div>
         </div>
       )}
 
       <div id={listId} hidden={!open}>
         {rules.length === 0 ? (
-          <div className="muted">这里还没有正则脚本。</div>
+          <div className="muted">No regex scripts yet.</div>
         ) : (
           <div className="st-prompt-list">
             {rules.map(rule => {
-              const mode = rule.markdownOnly && !rule.promptOnly ? '仅显示'
-                : rule.promptOnly && !rule.markdownOnly ? '仅注入' : '双向';
+              const mode = rule.markdownOnly && !rule.promptOnly ? 'Display Only'
+                : rule.promptOnly && !rule.markdownOnly ? 'Prompt Only' : 'Both';
               const hasDepth = rule.minDepth !== null || rule.maxDepth !== null;
               return (
                 <div key={rule.index} className={`st-prompt-row regex-rule-row${rule.isSectionHeader ? ' regex-section-row' : rule.disabled ? ' disabled' : ''}`}>
@@ -132,7 +132,7 @@ export function RegexManager({
                     {!rule.isSectionHeader && (
                       <>
                         <span className="badge">{mode}</span>
-                        {hasDepth && <span className="badge">深度 {rule.minDepth ?? 0}~{rule.maxDepth ?? '∞'}</span>}
+                        {hasDepth && <span className="badge">Depth {rule.minDepth ?? 0}–{rule.maxDepth ?? '∞'}</span>}
                       </>
                     )}
                   </div>
@@ -141,7 +141,7 @@ export function RegexManager({
                       <label className="st-switch">
                         <input
                           type="checkbox"
-                          aria-label={`启用 ${rule.scriptName}`}
+                          aria-label={`Enable ${rule.scriptName}`}
                           checked={!rule.disabled}
                           disabled={disabled}
                           onChange={event => onManage({ action: 'toggle', index: rule.index, disabled: !event.currentTarget.checked })}
@@ -152,27 +152,27 @@ export function RegexManager({
                     <button
                       type="button"
                       className="btn btn-xs"
-                      aria-label={`编辑 ${rule.scriptName || `正则 #${rule.index + 1}`}`}
+                      aria-label={`Edit ${rule.scriptName || `Regex #${rule.index + 1}`}`}
                       aria-haspopup="dialog"
                       disabled={disabled || !revision}
                       onClick={() => {
-                        if (revision) setEditing({ index: rule.index, title: rule.scriptName || `正则 #${rule.index + 1}`, revision });
+                        if (revision) setEditing({ index: rule.index, title: rule.scriptName || `Regex #${rule.index + 1}`, revision });
                       }}
                     >
-                      编辑
+                      Edit
                     </button>
                     <button
                       type="button"
                       className="btn btn-xs btn-danger"
-                      aria-label={`删除 ${rule.scriptName}`}
+                      aria-label={`Delete ${rule.scriptName}`}
                       disabled={disabled}
                       onClick={() => setConfirmation({
                         mutation: { action: 'delete', index: rule.index },
-                        message: `删除「${rule.scriptName}」？`,
+                        message: `Delete "${rule.scriptName}"?`,
                         revision,
                       })}
                     >
-                      删除
+                      Delete
                     </button>
                   </div>
                 </div>
@@ -193,10 +193,10 @@ export function RegexManager({
         />
       )}
 
-      <dialog ref={dialog} aria-label="确认正则操作" className="helper-notice regex-confirm-dialog" onClose={() => setConfirmation(null)}>
+      <dialog ref={dialog} aria-label="Confirm Regex Action" className="helper-notice regex-confirm-dialog" onClose={() => setConfirmation(null)}>
         <p>{confirmation?.message}</p>
         <div className="regex-manager-actions">
-          <button type="button" className="btn" autoFocus onClick={() => dialog.current?.close()}>取消</button>
+          <button type="button" className="btn" autoFocus onClick={() => dialog.current?.close()}>Cancel</button>
           <button
             type="button"
             className="btn btn-danger"
@@ -206,7 +206,7 @@ export function RegexManager({
               if (confirmation && confirmation.revision === revision) onManage(confirmation.mutation);
             }}
           >
-            {confirmation?.mutation.action === 'clear' ? '确认清空' : '确认删除'}
+            {confirmation?.mutation.action === 'clear' ? 'Confirm Clear' : 'Confirm Delete'}
           </button>
         </div>
       </dialog>

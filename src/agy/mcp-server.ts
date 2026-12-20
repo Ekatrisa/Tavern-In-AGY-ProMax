@@ -1,4 +1,5 @@
 import { CARD_AVATAR_RESPONSE_BUDGET, CARD_LIBRARY_PAGE_SIZE } from '../core/card-library.js';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -30,7 +31,25 @@ import {
   runManualTableDbUpdate,
   syncTableDbAfterRollback,
 } from './table-db-runner.js';
-import { createEmptyChatAnalysisLorebook } from '../core/analyzer-engine.js';
+import { createEmptyChatAnalysisLorebook, resolveActiveOpeningGreeting } from '../core/analyzer-engine.js';
+import {
+  assembleDirectGenerationBundle,
+  buildPromptTokenReport,
+  getOrReconstructPromptSnapshot,
+  inspectPromptMarker,
+} from './prompt-report.js';
+import {
+  fetchProfileModels,
+  generateWithProfile,
+  testConnectionProfile,
+} from './connection-client.js';
+import { estimateTokens } from '../core/tokenizer.js';
+import { buildMessageIdMap } from '../core/message-ids.js';
+import {
+  MAX_CONTEXT_SIZE,
+  resolveChatCompletionSettings,
+  toChatCompletionMeta,
+} from '../core/chat-completion.js';
 import { commitStoryTurn } from './commit-turn.js';
 import { proxyChatApi } from './external-api-proxy.js';
 import {
@@ -43,8 +62,10 @@ import {
 import { isDirectMain } from './is-direct-main.js';
 import { publishRuntimeDataDirPointer, TavernStorage } from '../core/storage.js';
 import { addCardMediaOrigins, extractOriginsFromText, parseCharacterCardJson, parseCharacterCardPng } from '../core/card-parser.js';
+import { embedCardV2IntoPng, toCharacterCardV2Json } from '../core/card-exporter.js';
+import { exportChatAsMarkdown, exportChatAsSillyTavernJsonl } from '../core/chat-exporter.js';
 import { changeUserPersona, personaRevision, readTurnPersona, readUserPersonas } from '../core/user-personas.js';
-import { parsePresetJson } from '../core/preset-parser.js';
+import { ensureSystemMarkers, parsePresetJson, toSillyTavernPresetJson } from '../core/preset-parser.js';
 import { isRegexSection, parseRegexImportJson } from '../core/regex-parser.js';
 import {
   convertTavernRegexList,
@@ -63,8 +84,16 @@ import {
   worldInfoEntryKey,
   worldInfoRevision,
 } from '../core/world-info.js';
-import { parseLorebookJson, scanLorebooks } from '../core/lorebook-engine.js';
-import { parseSillyTavernChatJsonl } from '../core/st-chat-importer.js';
+import {
+  collectOutletNames,
+  mergeLorebooks,
+  parseLorebookJson,
+  recalculateOrdersAfterMove,
+  scanLorebooks,
+  sortEntriesByOrder,
+} from '../core/lorebook-engine.js';
+import { parseSillyTavernChatJsonl, parseSillyTavernChatJsonlStream } from '../core/st-chat-importer.js';
+import { pickLocalFilesFromDisk } from './local-file-picker.js';
 import { StoryLogStore, resolveStoryKey, storyTurnText } from '../core/story-log.js';
 import {
   applyMvuUpdates,
@@ -85,21 +114,32 @@ import {
   resolvePromptPaddingConfig,
 } from '../core/prompt-padding.js';
 import {
+  ANTIGRAVITY_NATIVE_PROFILE_ID,
   createDefaultState,
+  resolveAiLoreNotebookConfig,
+  resolveConnectionProfiles,
   resolveImBridgeConfig,
   resolvePeriodicAnalyzerConfig,
   resolvePlotPlannerConfig,
+  resolveQuickReplies,
   resolveTableDatabaseConfig,
+  resolveUiStudioConfig,
+  resolveWorldInfoGlobalSettings,
+  type AiLoreNotebookConfig,
   type CharacterCard,
+  type ConnectionProfile,
   type ImBridgeConfig,
   type Lorebook,
   type MvuCommand,
   type Preset,
+  type QuickReplyButton,
   type RegexScript,
   type ScopedVariablesSnapshot,
   type SessionRuntime,
+  type StoryTurn,
   type TavernConfig,
   type TavernHelperScript,
+  type UiStudioConfig,
 } from '../core/types.js';
 
 export { validateExternalProxyTargetUrl } from './external-api-proxy.js';
@@ -457,7 +497,20 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
   const session = storage.getSession(DEFAULT_SESSION_ID);
   const cardId = config.activeCardId || 'default';
   const configuredSlot = config.activeChatSlots?.[cardId] || 'default';
-  const chatSlots = config.activeCardId ? storyLog.listSlots(config.activeCardId, configuredSlot) : [];
+  const rawChatSlots = config.activeCardId ? storyLog.listSlots(config.activeCardId, configuredSlot) : [];
+  const chatSlots = rawChatSlots.map((slot) => {
+    const meta = config.chatSlotMeta?.[slot.storyKey];
+    if (!meta) return slot;
+    return {
+      ...slot,
+      name: meta.name,
+      label: meta.name ? `${meta.name} · ${slot.turnCount} turns` : slot.label,
+      parentSlotId: meta.parentSlotId,
+      forkMessageId: meta.forkMessageId,
+      forkTurnId: meta.forkTurnId,
+      forkKind: meta.forkKind,
+    };
+  });
   // Fall back to 'default' when the configured slot file is gone (manual delete / stale config),
   // otherwise the UI <select> would point at a non-existent option and render blank.
   const activeChatSlot =
@@ -482,7 +535,17 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
         .filter((r) => !r.disabled && !isRegexSection(r) && (r.markdownOnly || !r.promptOnly));
 
   return {
-    config,
+    config: {
+      ...config,
+      connectionProfiles: resolveConnectionProfiles(config.connectionProfiles),
+      activeConnectionProfileId: config.activeConnectionProfileId || ANTIGRAVITY_NATIVE_PROFILE_ID,
+      quickReplies: resolveQuickReplies(config.quickReplies),
+      worldInfoSettings: resolveWorldInfoGlobalSettings(config.worldInfoSettings),
+      aiLoreNotebook: resolveAiLoreNotebookConfig(config.aiLoreNotebook),
+      uiStudio: resolveUiStudioConfig(config.uiStudio),
+    },
+    branchLoreNotebook: opts?.slimForPanelOpen ? { content: '' } : storage.getBranchLoreNotebook(storyKey),
+    activeChatLorebookIds: config.chatLorebookIds?.[storyKey] ?? [],
     cards: cards.map((c) => {
       const isActiveCard = c.id === config.activeCardId;
       const avatarSize = c.avatarDataUrl?.length ?? 0;
@@ -523,10 +586,12 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
         avatarSize,
         hasEmbeddedLorebook: Boolean(c.embeddedLorebook),
         embeddedLorebookName: c.embeddedLorebook?.name,
+        primaryLorebookId: c.primaryLorebookId,
+        additionalLorebookIds: c.additionalLorebookIds ?? [],
         charWorldbookName: (typeof c.customExtensions?.world === 'string' && c.customExtensions.world) || c.embeddedLorebook?.name,
         embeddedLorebookCount: c.embeddedLorebook?.entries.length ?? 0,
         embeddedLorebookEntries: isActiveCard
-          ? (c.embeddedLorebook?.entries ?? []).map((e) => ({
+          ? sortEntriesByOrder(c.embeddedLorebook?.entries ?? []).map((e) => ({
               uid: e.uid,
               entryKey: worldInfoEntryKey(e),
               comment: e.comment,
@@ -534,6 +599,10 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
               constant: e.constant,
               enabled: e.enabled,
               order: e.order,
+              position: e.position,
+              outletName: e.outletName,
+              depth: e.depth,
+              tokens: estimateTokens(e.content),
             }))
           : undefined,
         hasFrontendHtml: Boolean(
@@ -553,7 +622,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
       name: p.name,
       regexCount: p.regexScripts.length,
       samplingMeta: p.samplingMeta,
-      prompts: p.prompts.map((item) => {
+      prompts: ensureSystemMarkers(p.prompts).map((item) => {
         // Estimate realistic post-macro length for prompts containing huge {{random::...}} tables
         const hasRandom = item.content.includes('{{random::');
         const effectiveChars = hasRandom
@@ -567,6 +636,13 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
           marker: item.marker,
           isSectionHeader: item.isSectionHeader,
           charLength: effectiveChars,
+          injectionPosition: item.injectionPosition,
+          injectionDepth: item.injectionDepth,
+          injectionOrder: item.injectionOrder,
+          // Raw token estimate (macros unexpanded; {{random}} tables approximated by one option)
+          tokens: hasRandom
+            ? Math.max(1, Math.round(estimateTokens(item.content) / 80))
+            : estimateTokens(item.content),
         };
       }),
       regexScripts: p.regexScripts.map(summarizeRegexScript),
@@ -597,8 +673,22 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
       : extractActiveScopedVariables(session, storyKey, cardId, config.activePresetId || 'default'),
     latestOptions: session.latestOptions,
     earlierFloorCount: countStoryFloors(storyTurns.slice(0, -200)),
-    storyTurns: storyTurns.slice(-200).map(({ statData: _omitStat, mvuCommands, ...slimTurn }) =>
-      mvuCommands && slimTurn.turnId === storyTurns.at(-1)?.turnId ? { ...slimTurn, mvuCommands } : slimTurn),
+    // SillyTavern Message IDs: number of chat messages before the 200-turn window
+    earlierMessageCount: storyTurns
+      .slice(0, -200)
+      .reduce((n, t) => n + (t.userMessage ? 1 : 0) + (t.userOnly ? 0 : 1), 0),
+    greetingHidden: Boolean(config.hiddenGreetings?.[storyKey]),
+    pendingSwipe: opts?.slimForPanelOpen ? false : storyLog.hasPendingSwipe(storyKey),
+    chatCompletion: resolveChatCompletionSettings(config.chatCompletion, activePresetObj?.samplingMeta),
+    outletNames: collectOutletNames([
+      ...lorebooks,
+      ...(activeCardObj?.embeddedLorebook ? [activeCardObj.embeddedLorebook] : []),
+    ]),
+    storyTurns: storyTurns.slice(-200).map(({ statData: _omitStat, mvuCommands, swipes, ...rest }) => {
+      // Swipe bodies stay server-side; the UI only needs the count for `< i/N >`
+      const slimTurn = swipes && swipes.length > 1 ? { ...rest, swipeCount: swipes.length } : rest;
+      return mvuCommands && slimTurn.turnId === storyTurns.at(-1)?.turnId ? { ...slimTurn, mvuCommands } : slimTurn;
+    }),
     chatSlots,
     activeChatSlot,
     storyRevision: observedStory?.key === storyKey ? observedStory.revision : undefined,
@@ -1396,9 +1486,9 @@ export function resolveExportDir(storageRoot = storage.rootDir): string {
   if (process.env.TAVERN_EXPORT_DIR?.trim()) {
     return path.resolve(process.env.TAVERN_EXPORT_DIR.trim());
   }
-  const downloads = path.join(os.homedir(), 'Downloads');
-  if (fs.existsSync(downloads)) {
-    return downloads;
+  const home = os.homedir();
+  if (home) {
+    return path.join(home, 'Downloads', 'TavernInAGY_Exports');
   }
   return path.join(storageRoot, 'exports');
 }
@@ -1406,6 +1496,7 @@ export function resolveExportDir(storageRoot = storage.rootDir): string {
 const MAX_EXPORT_BYTES = 20 * 1024 * 1024;
 const ALLOWED_EXPORT_EXTENSIONS = new Set([
   '.json',
+  '.jsonl',
   '.txt',
   '.md',
   '.csv',
@@ -1421,12 +1512,48 @@ const ALLOWED_EXPORT_EXTENSIONS = new Set([
   '.zip',
 ]);
 
+function writeExportFileToDisk(filename: string, buf: Buffer): {
+  ok: true;
+  savedPath: string;
+  folderPath: string;
+  filename: string;
+  bytes: number;
+} {
+  const safeName = sanitizeExportFilename(filename);
+  const ext = path.extname(safeName).toLowerCase();
+  if (!ALLOWED_EXPORT_EXTENSIONS.has(ext)) {
+    throw new Error(
+      `Unsupported export file type (${ext || 'none'}). Allowed: ${[...ALLOWED_EXPORT_EXTENSIONS].join(', ')}`,
+    );
+  }
+  if (buf.byteLength > MAX_EXPORT_BYTES) {
+    throw new Error(`Export file exceeds 20MB limit (${buf.byteLength} bytes)`);
+  }
+  const dir = resolveExportDir();
+  fs.mkdirSync(dir, { recursive: true });
+  const parsed = path.parse(safeName);
+  let candidate = safeName;
+  let targetPath = path.join(dir, candidate);
+  for (let i = 1; i < 1000 && fs.existsSync(targetPath); i++) {
+    candidate = `${parsed.name} (${i})${parsed.ext}`;
+    targetPath = path.join(dir, candidate);
+  }
+  fs.writeFileSync(targetPath, buf);
+  return {
+    ok: true,
+    savedPath: targetPath,
+    folderPath: dir,
+    filename: candidate,
+    bytes: buf.byteLength,
+  };
+}
+
 registerAppAction(
   'story_app_save_export',
   {
-    title: 'Save Exported Card/Diagnostic File Locally',
+    title: 'Save Exported File Locally',
     description:
-      'Saves a user-triggered export file (e.g. character profile JSON, battle diagnostic JSON, backup JSON) into the local Downloads or exports directory when the host webview omits allow-downloads.',
+      'Saves an exported file directly into %USERPROFILE%\\Downloads\\TavernInAGY_Exports\\ via Node (bypassing sandboxed webview download blocks).',
     inputSchema: {
       filename: z.string(),
       content: z.string(),
@@ -1436,40 +1563,54 @@ registerAppAction(
     _meta: APP_ONLY_META,
   },
   async ({ filename, content, encoding }) => {
-    const safeName = sanitizeExportFilename(filename);
-    const ext = path.extname(safeName).toLowerCase();
-    if (!ALLOWED_EXPORT_EXTENSIONS.has(ext)) {
+    try {
+      const buf = encoding === 'base64' ? Buffer.from(content, 'base64') : Buffer.from(content, 'utf8');
+      const saved = writeExportFileToDisk(filename, buf);
+      return {
+        content: [{ type: 'text', text: `Saved export: ${saved.savedPath}` }],
+        structuredContent: saved,
+      };
+    } catch (err) {
       return {
         isError: true,
-        content: [
-          {
-            type: 'text',
-            text: `拒绝导出不安全或不支持的文件类型 (${ext || '无扩展名'})，仅允许导出 ${[...ALLOWED_EXPORT_EXTENSIONS].join(', ')}`,
-          },
-        ],
+        content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }],
       };
     }
-    const buf = encoding === 'base64' ? Buffer.from(content, 'base64') : Buffer.from(content, 'utf8');
-    if (buf.byteLength > MAX_EXPORT_BYTES) {
-      return {
-        isError: true,
-        content: [{ type: 'text', text: `导出文件超过 20MB 上限 (${buf.byteLength} bytes)` }],
-      };
-    }
+  },
+);
+
+registerAppAction(
+  'story_app_open_exports_folder',
+  {
+    title: 'Open Exports Folder in File Explorer',
+    description: 'Opens %USERPROFILE%\\Downloads\\TavernInAGY_Exports\\ in the OS file manager.',
+    inputSchema: {},
+    _meta: APP_ONLY_META,
+  },
+  async () => {
     const dir = resolveExportDir();
     fs.mkdirSync(dir, { recursive: true });
-    const parsed = path.parse(safeName);
-    let candidate = safeName;
-    let targetPath = path.join(dir, candidate);
-    for (let i = 1; i < 1000 && fs.existsSync(targetPath); i++) {
-      candidate = `${parsed.name} (${i})${parsed.ext}`;
-      targetPath = path.join(dir, candidate);
+    try {
+      if (process.platform === 'win32') {
+        const child = spawn('explorer.exe', [dir], { detached: true, stdio: 'ignore' });
+        child.unref();
+      } else if (process.platform === 'darwin') {
+        const child = spawn('open', [dir], { detached: true, stdio: 'ignore' });
+        child.unref();
+      } else {
+        const child = spawn('xdg-open', [dir], { detached: true, stdio: 'ignore' });
+        child.unref();
+      }
+      return {
+        content: [{ type: 'text', text: `Opened ${dir}` }],
+        structuredContent: { ok: true, folderPath: dir },
+      };
+    } catch (err) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `Could not open folder ${dir}: ${String(err)}` }],
+      };
     }
-    fs.writeFileSync(targetPath, buf);
-    return {
-      content: [{ type: 'text', text: `已保存导出文件: ${targetPath}` }],
-      structuredContent: { ok: true, savedPath: targetPath, filename: candidate, bytes: buf.byteLength },
-    };
   },
 );
 
@@ -1736,7 +1877,7 @@ registerAppAction(
       if (savedRevision !== revision) {
         const entries = [...book.entries];
         entries[index] = updated;
-        storage.saveCard({ ...card, embeddedLorebook: { ...book, entries } });
+        storage.saveCard({ ...card, embeddedLorebook: { ...book, entries: sortEntriesByOrder(entries) } });
       }
       return { content: [{ type: 'text', text: 'ok' }], structuredContent: { saved: true, revision: savedRevision } };
     }
@@ -1746,7 +1887,8 @@ registerAppAction(
     if (!target) throw new Error('找不到要保存的世界书');
     if (worldInfoRevision(JSON.stringify(nativeWorldInfo(target.book))) !== revision) throw new Error('世界书已被其他操作修改，请重新预览');
     const document = parseJsonText(uploadId ? consumeUploadPayload(uploadId) : jsonText ?? '') as Parameters<typeof applyNativeWorldInfo>[1];
-    const next = applyNativeWorldInfo(target.book, document);
+    const applied = applyNativeWorldInfo(target.book, document);
+    const next = { ...applied, entries: sortEntriesByOrder(applied.entries) };
     target.save(next);
     return { content: [{ type: 'text', text: 'ok' }], structuredContent: { saved: true, revision: worldInfoRevision(JSON.stringify(nativeWorldInfo(next))) } };
   },
@@ -1956,6 +2098,322 @@ registerAppAction(
   },
 );
 
+// --- Zero-Limit Disk-Streamed Chunked Upload (supports 50MB–200MB+ files with zero RAM bloat) ---
+const STREAM_UPLOAD_TTL_MS = 30 * 60_000;
+const activeStreamUploads = new Map<
+  string,
+  { filePath: string; nextIndex: number; totalChunks: number; bytesWritten: number; createdAt: number }
+>();
+
+function streamUploadDir(): string {
+  const dir = path.join(storage.rootDir, 'tmp-uploads');
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function cleanupExpiredStreamUploads(): void {
+  const cutoff = Date.now() - STREAM_UPLOAD_TTL_MS;
+  for (const [id, rec] of activeStreamUploads.entries()) {
+    if (rec.createdAt < cutoff) {
+      activeStreamUploads.delete(id);
+      try {
+        if (fs.existsSync(rec.filePath)) fs.unlinkSync(rec.filePath);
+      } catch {
+        // ignore cleanup error
+      }
+    }
+  }
+}
+
+function consumeStreamUploadFile(streamId: string): { filePath: string; cleanup: () => void } {
+  cleanupExpiredStreamUploads();
+  const rec = activeStreamUploads.get(streamId);
+  if (!rec) {
+    throw new Error(`Stream upload session not found or expired: ${streamId}`);
+  }
+  if (rec.nextIndex < rec.totalChunks) {
+    throw new Error(`Stream upload incomplete: received ${rec.nextIndex}/${rec.totalChunks} chunks`);
+  }
+  activeStreamUploads.delete(streamId);
+  const cleanup = () => {
+    try {
+      if (fs.existsSync(rec.filePath)) fs.unlinkSync(rec.filePath);
+    } catch {
+      // ignore cleanup error
+    }
+  };
+  return { filePath: rec.filePath, cleanup };
+}
+
+registerAppAction(
+  'story_app_stream_upload_chunk',
+  {
+    title: 'Stream Large File Upload Chunk to Disk (No Byte Limit)',
+    description:
+      'Appends a 256 KB chunk directly to a temporary disk file on the Node backend so 50MB–200MB+ chats, lorebooks, and cards upload without MCP payload or memory limits.',
+    inputSchema: {
+      streamId: z.string().min(1),
+      chunkIndex: z.number().int().min(0),
+      totalChunks: z.number().int().min(1),
+      data: z.string(),
+      encoding: z.enum(['utf8', 'base64']).optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ streamId, chunkIndex, totalChunks, data, encoding }) => {
+    cleanupExpiredStreamUploads();
+    const safeStream = streamId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
+    if (!safeStream) throw new Error('Invalid streamId');
+    let rec = activeStreamUploads.get(streamId);
+    if (chunkIndex === 0) {
+      const filePath = path.join(streamUploadDir(), `${safeStream}-${Date.now()}.part`);
+      if (rec && fs.existsSync(rec.filePath)) {
+        try { fs.unlinkSync(rec.filePath); } catch { /* ignore */ }
+      }
+      fs.writeFileSync(filePath, Buffer.alloc(0));
+      rec = { filePath, nextIndex: 0, totalChunks, bytesWritten: 0, createdAt: Date.now() };
+      activeStreamUploads.set(streamId, rec);
+    }
+    if (!rec) {
+      throw new Error(`Stream upload session not initialized for chunk ${chunkIndex}: ${streamId}`);
+    }
+    if (chunkIndex !== rec.nextIndex) {
+      throw new Error(`Expected chunkIndex ${rec.nextIndex} but received ${chunkIndex}`);
+    }
+    const buf = encoding === 'base64' ? Buffer.from(data, 'base64') : Buffer.from(data, 'utf8');
+    fs.appendFileSync(rec.filePath, buf);
+    rec.nextIndex += 1;
+    rec.bytesWritten += buf.byteLength;
+    return {
+      content: [{ type: 'text', text: `stream chunk ${chunkIndex + 1}/${totalChunks}` }],
+      structuredContent: {
+        streamId,
+        received: rec.nextIndex,
+        totalChunks: rec.totalChunks,
+        bytesWritten: rec.bytesWritten,
+      },
+    };
+  },
+);
+
+async function importChatFromParsedResult(
+  targetCardId: string,
+  filename: string,
+  parsed: Awaited<ReturnType<typeof parseSillyTavernChatJsonlStream>>,
+): Promise<string> {
+  const config = storage.getConfig();
+  const currentSlotId = config.activeChatSlots?.[targetCardId] || 'default';
+  const currentStoryKey = resolveStoryKey(targetCardId, currentSlotId);
+  const currentCount = storyLog.countTurns(currentStoryKey);
+
+  let slotId = currentSlotId;
+  let storyKey = currentStoryKey;
+  if (currentCount > 0) {
+    const created = storyLog.createSlot(targetCardId);
+    slotId = created.slotId;
+    storyKey = created.storyKey;
+  }
+
+  storyLog.replaceTurns(
+    storyKey,
+    parsed.turns.map((turn) => ({
+      ...turn,
+      userName: turn.userName || parsed.userName || config.userName || 'User',
+    })),
+  );
+  storage.deleteStoryTableDatabase(storyKey);
+
+  const nextPatch: Partial<TavernConfig> = {
+    activeCardId: targetCardId,
+    activeChatSlots: {
+      ...(config.activeChatSlots ?? {}),
+      [targetCardId]: slotId,
+    },
+  };
+  if (parsed.greetingIndex !== undefined) {
+    nextPatch.activeGreetingIndices = {
+      ...(config.activeGreetingIndices ?? {}),
+      [storyKey]: parsed.greetingIndex,
+    };
+  }
+  {
+    const nextHiddenGreetings = { ...(config.hiddenGreetings ?? {}) };
+    if (parsed.greetingHidden) nextHiddenGreetings[storyKey] = true;
+    else delete nextHiddenGreetings[storyKey];
+    nextPatch.hiddenGreetings = nextHiddenGreetings;
+  }
+  // Label imported slot nicely with source filename if it created a new branch
+  if (slotId !== 'default') {
+    const stem = path.basename(filename).replace(/\.(jsonl|txt|ndjson)$/i, '').slice(0, 64);
+    nextPatch.chatSlotMeta = {
+      ...(config.chatSlotMeta ?? {}),
+      [storyKey]: {
+        ...(config.chatSlotMeta?.[storyKey] ?? {}),
+        name: stem || `Imported ${new Date().toISOString().slice(0, 10)}`,
+        createdAt: new Date().toISOString(),
+      },
+    };
+  }
+
+  const nextConfig = storage.saveConfig(nextPatch);
+  syncSessionToStoryKey(nextConfig, storyKey);
+
+  return [
+    `Imported ${parsed.turns.length} turns from ${path.basename(filename)}`,
+    parsed.greetingIndex !== undefined ? `greeting #${parsed.greetingIndex}` : null,
+    parsed.statDataTurnCount > 0 ? `${parsed.statDataTurnCount} MVU snapshots` : null,
+    parsed.hiddenCount ? `${parsed.hiddenCount} hidden messages` : null,
+    parsed.swipeMessageCount ? `${parsed.swipeMessageCount} messages with swipes` : null,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+}
+
+registerAppAction(
+  'story_app_pick_and_import_local_file',
+  {
+    title: 'Browse PC File & Import Directly From Disk (Zero Transfer Limit)',
+    description:
+      'Opens the native OS file picker dialog on the Node host and reads/imports selected chat .jsonl, World Info .json, character card .png/.json, or preset .json directly off disk with zero webview transfer overhead.',
+    inputSchema: {
+      kind: z.enum(['chat', 'lorebook', 'card', 'preset']),
+      multiSelect: z.boolean().optional(),
+      activate: z.boolean().optional(),
+      preserveMessageIds: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ kind, multiSelect, activate, preserveMessageIds }) => {
+    const pickedPaths = await pickLocalFilesFromDisk(kind, {
+      multiSelect: multiSelect ?? (kind === 'lorebook' || kind === 'card'),
+    });
+    if (pickedPaths.length === 0) {
+      return {
+        content: [{ type: 'text', text: 'File selection cancelled' }],
+        structuredContent: { cancelled: true },
+      };
+    }
+
+    const importedNames: string[] = [];
+    const summaries: string[] = [];
+
+    if (kind === 'chat') {
+      const config = storage.getConfig();
+      const targetCardId = config.activeCardId;
+      if (!targetCardId) throw new Error('No active character card. Select a character card before importing a chat.');
+      const card = storage.getCard(targetCardId);
+      if (!card) throw new Error(`Card not found: ${targetCardId}`);
+      const greetings = [card.firstMessage, ...(card.alternateGreetings ?? [])];
+      for (const filePath of pickedPaths) {
+        const parsed = await parseSillyTavernChatJsonlStream(filePath, {
+          greetings,
+          fallbackUserName: config.userName || 'User',
+          preserveMessageIds: preserveMessageIds !== false,
+        });
+        const summary = await importChatFromParsedResult(targetCardId, path.basename(filePath), parsed);
+        importedNames.push(path.basename(filePath));
+        summaries.push(summary);
+      }
+      return {
+        content: [{ type: 'text', text: summaries.join(' | ') }],
+        structuredContent: {
+          ...buildBootstrapPayload(),
+          cancelled: false,
+          importedCount: importedNames.length,
+          filenames: importedNames,
+          summary: summaries.join(' | '),
+        },
+      };
+    }
+
+    if (kind === 'lorebook') {
+      const cfg = storage.getConfig();
+      const nextActiveIds = [...cfg.activeLorebookIds];
+      const origins = new Set<string>();
+      for (const filePath of pickedPaths) {
+        const rawText = fs.readFileSync(filePath, 'utf8');
+        const raw = JSON.parse(rawText);
+        const name = path.basename(filePath).replace(/\.json$/i, '');
+        const book = parseLorebookJson(raw, name);
+        storage.saveLorebook(book);
+        addCardMediaOrigins(book, undefined, origins);
+        if (activate !== false && !nextActiveIds.includes(book.id)) {
+          nextActiveIds.push(book.id);
+        }
+        importedNames.push(book.name);
+      }
+      if (activate !== false) {
+        storage.saveConfig({ activeLorebookIds: nextActiveIds });
+      }
+      const summary = `Imported ${importedNames.length} World Info book${importedNames.length === 1 ? '' : 's'}: ${importedNames.slice(0, 4).join(', ')}${importedNames.length > 4 ? ` (+${importedNames.length - 4} more)` : ''}`;
+      return {
+        content: [{ type: 'text', text: summary }],
+        structuredContent: {
+          ...importBootstrapPayload({ resourceOrigins: Array.from(origins) }),
+          cancelled: false,
+          importedCount: importedNames.length,
+          filenames: importedNames,
+          summary,
+        },
+      };
+    }
+
+    if (kind === 'card') {
+      let lastCard: CharacterCard | null = null;
+      for (const filePath of pickedPaths) {
+        const base = path.basename(filePath);
+        const fallbackName = base.replace(/\.(png|json)$/i, '');
+        const isPng = /\.png$/i.test(base);
+        const card = isPng
+          ? parseCharacterCardPng(fs.readFileSync(filePath), fallbackName)
+          : parseCharacterCardJson(JSON.parse(fs.readFileSync(filePath, 'utf8')), { fallbackName });
+        storage.saveCard(card);
+        lastCard = card;
+        importedNames.push(card.name);
+      }
+      if (lastCard && activate !== false) {
+        const cfg = storage.saveConfig({ activeCardId: lastCard.id });
+        syncSessionToStoryKey(cfg, getActiveStoryKey(cfg));
+      }
+      const summary = `Imported ${importedNames.length} character card${importedNames.length === 1 ? '' : 's'}: ${importedNames.join(', ')}`;
+      return {
+        content: [{ type: 'text', text: summary }],
+        structuredContent: {
+          ...(lastCard ? importBootstrapPayload(lastCard) : buildBootstrapPayload()),
+          cancelled: false,
+          importedCount: importedNames.length,
+          filenames: importedNames,
+          summary,
+        },
+      };
+    }
+
+    // kind === 'preset'
+    let lastPreset: Preset | null = null;
+    for (const filePath of pickedPaths) {
+      const name = path.basename(filePath).replace(/\.json$/i, '');
+      const preset = parsePresetJson(JSON.parse(fs.readFileSync(filePath, 'utf8')), { name });
+      storage.savePreset(preset);
+      lastPreset = preset;
+      importedNames.push(preset.name);
+    }
+    if (lastPreset && activate !== false) {
+      storage.saveConfig({ activePresetId: lastPreset.id });
+    }
+    const summary = `Imported ${importedNames.length} preset${importedNames.length === 1 ? '' : 's'}: ${importedNames.join(', ')}`;
+    return {
+      content: [{ type: 'text', text: summary }],
+      structuredContent: {
+        ...(lastPreset ? importBootstrapPayload(lastPreset) : buildBootstrapPayload()),
+        cancelled: false,
+        importedCount: importedNames.length,
+        filenames: importedNames,
+        summary,
+      },
+    };
+  },
+);
+
 registerAppAction(
   'story_app_import_card',
   {
@@ -1966,16 +2424,31 @@ registerAppAction(
       contentBase64: z.string().optional(),
       jsonText: z.string().optional(),
       uploadId: z.string().optional(),
+      streamId: z.string().optional(),
       avatarDataUrl: z.string().optional(),
       isPng: z.boolean().optional(),
       setActive: z.boolean().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ filename, contentBase64, jsonText, uploadId, avatarDataUrl, isPng, setActive }) => {
+  async ({ filename, contentBase64, jsonText, uploadId, streamId, avatarDataUrl, isPng, setActive }) => {
     const fallbackName = filename.replace(/\.(png|json)$/i, '');
     let card: CharacterCard;
-    if (uploadId || jsonText !== undefined) {
+    if (streamId) {
+      const { filePath, cleanup } = consumeStreamUploadFile(streamId);
+      try {
+        if (isPng || /\.png$/i.test(filename)) {
+          card = parseCharacterCardPng(fs.readFileSync(filePath), fallbackName);
+        } else {
+          card = parseCharacterCardJson(JSON.parse(fs.readFileSync(filePath, 'utf8')), {
+            fallbackName,
+            avatarDataUrl,
+          });
+        }
+      } finally {
+        cleanup();
+      }
+    } else if (uploadId || jsonText !== undefined) {
       const resolvedJson = uploadId ? consumeUploadPayload(uploadId) : jsonText!;
       card = parseCharacterCardJson(parseJsonText(resolvedJson), {
         fallbackName,
@@ -1987,7 +2460,7 @@ registerAppAction(
         ? parseCharacterCardPng(buf, fallbackName)
         : parseCharacterCardJson(parseJsonText(buf.toString('utf8')), { fallbackName, avatarDataUrl });
     } else {
-      throw new Error('Missing card payload (expected jsonText, uploadId, or contentBase64)');
+      throw new Error('Missing card payload (expected jsonText, uploadId, streamId, or contentBase64)');
     }
     storage.saveCard(card);
     if (setActive !== false) {
@@ -2010,14 +2483,25 @@ registerAppAction(
       filename: z.string(),
       jsonText: z.string().optional(),
       uploadId: z.string().optional(),
+      streamId: z.string().optional(),
       setActive: z.boolean().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ filename, jsonText, uploadId, setActive }) => {
-    const resolvedJson = uploadId ? consumeUploadPayload(uploadId) : jsonText;
-    if (!resolvedJson) throw new Error('Missing preset payload');
-    const raw = parseJsonText(resolvedJson);
+  async ({ filename, jsonText, uploadId, streamId, setActive }) => {
+    let raw: unknown;
+    if (streamId) {
+      const { filePath, cleanup } = consumeStreamUploadFile(streamId);
+      try {
+        raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      } finally {
+        cleanup();
+      }
+    } else {
+      const resolvedJson = uploadId ? consumeUploadPayload(uploadId) : jsonText;
+      if (!resolvedJson) throw new Error('Missing preset payload');
+      raw = parseJsonText(resolvedJson);
+    }
     const name = filename.replace(/\.json$/i, '');
     const preset = parsePresetJson(raw, { name });
     storage.savePreset(preset);
@@ -2160,14 +2644,25 @@ registerAppAction(
       filename: z.string(),
       jsonText: z.string().optional(),
       uploadId: z.string().optional(),
+      streamId: z.string().optional(),
       activate: z.boolean().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ filename, jsonText, uploadId, activate }) => {
-    const resolvedJson = uploadId ? consumeUploadPayload(uploadId) : jsonText;
-    if (!resolvedJson) throw new Error('Missing lorebook payload');
-    const raw = parseJsonText(resolvedJson);
+  async ({ filename, jsonText, uploadId, streamId, activate }) => {
+    let raw: unknown;
+    if (streamId) {
+      const { filePath, cleanup } = consumeStreamUploadFile(streamId);
+      try {
+        raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      } finally {
+        cleanup();
+      }
+    } else {
+      const resolvedJson = uploadId ? consumeUploadPayload(uploadId) : jsonText;
+      if (!resolvedJson) throw new Error('Missing lorebook payload');
+      raw = parseJsonText(resolvedJson);
+    }
     const name = filename.replace(/\.json$/i, '');
     const book = parseLorebookJson(raw, name);
     storage.saveLorebook(book);
@@ -2187,6 +2682,131 @@ registerAppAction(
 );
 
 registerAppAction(
+  'story_app_link_card_lorebooks',
+  {
+    title: 'Link Primary & Additional World Info Lorebooks to Character Card',
+    description:
+      'Links a Primary standalone Lorebook plus any number of Additional Lorebooks to a character card (active simultaneously alongside embedded card lore).',
+    inputSchema: {
+      cardId: z.string(),
+      primaryLorebookId: z.string().nullable().optional(),
+      additionalLorebookIds: z.array(z.string()).optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ cardId, primaryLorebookId, additionalLorebookIds }) => {
+    const card = storage.getCard(cardId);
+    if (!card) throw new Error(`Character card not found: ${cardId}`);
+    if (primaryLorebookId !== undefined) {
+      card.primaryLorebookId = primaryLorebookId?.trim() || undefined;
+    }
+    if (additionalLorebookIds !== undefined) {
+      const cleaned = [...new Set(additionalLorebookIds.map((x) => x.trim()).filter(Boolean))].filter(
+        (id) => id !== card.primaryLorebookId,
+      );
+      card.additionalLorebookIds = cleaned.length > 0 ? cleaned : undefined;
+    }
+    storage.saveCard(card);
+    return {
+      content: [{ type: 'text', text: `Updated linked World Info for ${card.name}` }],
+      structuredContent: buildBootstrapPayload(),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_extract_card_lore',
+  {
+    title: 'Import / Extract Card Embedded Lore to Standalone World Info Book',
+    description:
+      'Extracts a character card embedded character_book into a standalone editable World Info lorebook.',
+    inputSchema: {
+      cardId: z.string(),
+      name: z.string().max(120).optional(),
+      linkAsPrimary: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ cardId, name, linkAsPrimary }) => {
+    const card = storage.getCard(cardId);
+    if (!card) throw new Error(`Character card not found: ${cardId}`);
+    if (!card.embeddedLorebook || card.embeddedLorebook.entries.length === 0) {
+      throw new Error(`${card.name} does not have embedded World Info entries to extract.`);
+    }
+    const bookName = (name ?? '').trim() || card.embeddedLorebook.name || `${card.name} World Info`;
+    const standalone = mergeLorebooks([card.embeddedLorebook], bookName);
+    storage.saveLorebook(standalone);
+    if (linkAsPrimary) {
+      card.primaryLorebookId = standalone.id;
+      storage.saveCard(card);
+    }
+    return {
+      content: [{ type: 'text', text: `Extracted "${standalone.name}" (${standalone.entries.length} entries)` }],
+      structuredContent: { ...buildBootstrapPayload(), extractedLorebookId: standalone.id },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_merge_lorebooks',
+  {
+    title: 'Merge Multiple World Info Lorebooks',
+    description: 'Combines two or more standalone World Info books into a single merged lorebook.',
+    inputSchema: {
+      bookIds: z.array(z.string()).min(2),
+      name: z.string().min(1).max(160),
+      activate: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ bookIds, name, activate }) => {
+    const books = bookIds
+      .map((id) => storage.getLorebook(id))
+      .filter((b): b is Lorebook => b !== null);
+    if (books.length < 2) {
+      throw new Error('Select at least 2 existing World Info lorebooks to merge.');
+    }
+    const merged = mergeLorebooks(books, name);
+    storage.saveLorebook(merged);
+    if (activate !== false) {
+      const cfg = storage.getConfig();
+      if (!cfg.activeLorebookIds.includes(merged.id)) {
+        storage.saveConfig({ activeLorebookIds: [...cfg.activeLorebookIds, merged.id] });
+      }
+    }
+    return {
+      content: [{ type: 'text', text: `Merged ${books.length} books into "${merged.name}" (${merged.entries.length} entries)` }],
+      structuredContent: { ...buildBootstrapPayload(), mergedLorebookId: merged.id },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_set_chat_lorebooks',
+  {
+    title: 'Link Extra Lorebooks to Active Chat / Branch',
+    description: 'Links optional extra standalone World Info lorebooks specifically to the active chat branch.',
+    inputSchema: {
+      lorebookIds: z.array(z.string()),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ lorebookIds }) => {
+    const config = storage.getConfig();
+    const storyKey = getActiveStoryKey(config);
+    const cleaned = [...new Set(lorebookIds.map((x) => x.trim()).filter(Boolean))];
+    const nextMap = { ...(config.chatLorebookIds ?? {}) };
+    if (cleaned.length > 0) nextMap[storyKey] = cleaned;
+    else delete nextMap[storyKey];
+    storage.saveConfig({ chatLorebookIds: nextMap });
+    return {
+      content: [{ type: 'text', text: `Linked ${cleaned.length} lorebook(s) to current chat` }],
+      structuredContent: buildBootstrapPayload(),
+    };
+  },
+);
+
+registerAppAction(
   'story_app_toggle_preset_prompt',
   {
     title: 'Toggle Preset Prompt Item',
@@ -2201,11 +2821,12 @@ registerAppAction(
   async ({ presetId, identifier, enabled }) => {
     const preset = storage.getPreset(presetId);
     if (!preset) throw new Error(`Preset not found: ${presetId}`);
-    const idx = preset.prompts.findIndex((p) => p.identifier === identifier);
+    const basePrompts = ensureSystemMarkers(preset.prompts);
+    const idx = basePrompts.findIndex((p) => p.identifier === identifier);
     if (idx >= 0) {
-      const nextItem = { ...preset.prompts[idx], enabled };
+      const nextItem = { ...basePrompts[idx], enabled };
       if (enabled) delete nextItem.unused;
-      const nextPrompts = [...preset.prompts];
+      const nextPrompts = [...basePrompts];
       nextPrompts[idx] = nextItem;
       storage.savePreset({ ...preset, prompts: nextPrompts });
     }
@@ -2230,7 +2851,7 @@ registerAppAction(
   async ({ presetId, identifier }) => {
     const preset = storage.getPreset(presetId);
     if (!preset) throw new Error(`Preset not found: ${presetId}`);
-    const item = preset.prompts.find((p) => p.identifier === identifier);
+    const item = ensureSystemMarkers(preset.prompts).find((p) => p.identifier === identifier);
     if (!item) throw new Error(`Prompt item not found: ${identifier}`);
     return {
       content: [{ type: 'text', text: 'ok' }],
@@ -2270,6 +2891,943 @@ registerAppAction(
     return {
       content: [{ type: 'text', text: 'prompt updated' }],
       structuredContent: buildBootstrapPayload(),
+    };
+  },
+);
+
+// ───────────────────────── SillyTavern Chat Completion workflow actions ─────────────────────────
+
+registerAppAction(
+  'story_app_token_report',
+  {
+    title: 'Prompt Token Report',
+    description:
+      'Dry-run the full prompt assembly for the active card / preset / branch and report SillyTavern-style Total Tokens / Context Size (after Prompt-Only regex, hidden messages excluded, active Outlet lore included).',
+    inputSchema: {
+      pendingInput: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ pendingInput }) => {
+    const report = await buildPromptTokenReport(storage, storyLog, { pendingInput });
+    return {
+      content: [{ type: 'text', text: report ? `${report.totalTokens} / ${report.contextSize}` : 'no active card' }],
+      structuredContent: { report },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_update_preset_prompt_meta',
+  {
+    title: 'Update Preset Prompt Settings',
+    description:
+      'Update name, role, injection position (0 = Relative, 1 = In-Chat @ Depth), depth and order of a preset prompt item.',
+    inputSchema: {
+      presetId: z.string(),
+      identifier: z.string(),
+      name: z.string().optional(),
+      role: z.enum(['system', 'user', 'assistant']).optional(),
+      injectionPosition: z.number().int().min(0).max(1).optional(),
+      injectionDepth: z.number().int().min(0).max(10000).optional(),
+      injectionOrder: z.number().int().min(-100000).max(100000).optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ presetId, identifier, name, role, injectionPosition, injectionDepth, injectionOrder }) => {
+    const preset = storage.getPreset(presetId);
+    if (!preset) throw new Error(`Preset not found: ${presetId}`);
+    const idx = preset.prompts.findIndex((p) => p.identifier === identifier);
+    if (idx < 0) throw new Error(`Prompt item not found: ${identifier}`);
+    const current = preset.prompts[idx];
+    const nextPrompts = [...preset.prompts];
+    nextPrompts[idx] = {
+      ...current,
+      ...(name !== undefined && name.trim() ? { name: name.trim() } : {}),
+      ...(role ? { role } : {}),
+      ...(injectionPosition !== undefined ? { injectionPosition } : {}),
+      ...(injectionDepth !== undefined ? { injectionDepth } : {}),
+      ...(injectionOrder !== undefined ? { injectionOrder } : {}),
+    };
+    storage.savePreset({ ...preset, prompts: nextPrompts });
+    return {
+      content: [{ type: 'text', text: 'prompt settings updated' }],
+      structuredContent: buildBootstrapPayload(),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_reorder_preset_prompts',
+  {
+    title: 'Reorder Preset Prompts',
+    description: 'Persist a new prompt_order (drag-and-drop) for a preset. Unlisted identifiers keep their relative order at the end.',
+    inputSchema: {
+      presetId: z.string(),
+      identifiers: z.array(z.string()).max(5000),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ presetId, identifiers }) => {
+    const preset = storage.getPreset(presetId);
+    if (!preset) throw new Error(`Preset not found: ${presetId}`);
+    const basePrompts = ensureSystemMarkers(preset.prompts);
+    const byId = new Map(basePrompts.map((p) => [p.identifier, p]));
+    const seen = new Set<string>();
+    const ordered = [];
+    for (const id of identifiers) {
+      const item = byId.get(id);
+      if (item && !seen.has(id)) {
+        ordered.push(item);
+        seen.add(id);
+      }
+    }
+    for (const p of basePrompts) {
+      if (!seen.has(p.identifier)) ordered.push(p);
+    }
+    storage.savePreset({ ...preset, prompts: ordered });
+    return {
+      content: [{ type: 'text', text: 'prompt order saved' }],
+      structuredContent: buildBootstrapPayload(),
+    };
+  },
+);
+
+const chatCompletionPatchSchema = {
+  contextSize: z.number().int().min(512).max(MAX_CONTEXT_SIZE).optional(),
+  maxResponseTokens: z.number().int().min(1).max(1_000_000).optional(),
+  streaming: z.boolean().optional(),
+  squashSystemMessages: z.boolean().optional(),
+  namesBehavior: z.union([z.literal(-1), z.literal(0), z.literal(1), z.literal(2)]).optional(),
+  temperature: z.number().min(0).max(5).optional(),
+  topK: z.number().int().min(0).max(10000).optional(),
+  topP: z.number().min(0).max(1).optional(),
+  frequencyPenalty: z.number().min(-2).max(2).optional(),
+  presencePenalty: z.number().min(-2).max(2).optional(),
+  repetitionPenalty: z.number().min(0).max(5).optional(),
+  minP: z.number().min(0).max(1).optional(),
+  reasoningEffort: z.string().max(40).optional(),
+  enableWebSearch: z.boolean().optional(),
+};
+
+registerAppAction(
+  'story_app_update_chat_completion',
+  {
+    title: 'Update Chat Completion Settings',
+    description:
+      'Update SillyTavern Chat Completion settings (Context Size, Max Response Length, Streaming, Squash System Messages, Character Names Behavior, samplers). Stored in the active preset (ST keys) so they survive JSON import/export; falls back to global config when no preset is active.',
+    inputSchema: chatCompletionPatchSchema,
+    _meta: APP_ONLY_META,
+  },
+  async (patch) => {
+    const config = storage.getConfig();
+    const metaPatch = toChatCompletionMeta(patch);
+    const preset = config.activePresetId ? storage.getPreset(config.activePresetId) : null;
+    if (preset) {
+      storage.savePreset({ ...preset, samplingMeta: { ...(preset.samplingMeta ?? {}), ...metaPatch } });
+    }
+    const configPatch: Partial<TavernConfig> = {
+      chatCompletion: { ...(config.chatCompletion ?? {}), ...metaPatch },
+    };
+    if (patch.streaming !== undefined) {
+      configPatch.writerCommitMode = patch.streaming ? 'plain_text_stop_hook' : 'mcp_tool';
+    }
+    storage.saveConfig(configPatch);
+    return {
+      content: [{ type: 'text', text: 'chat completion settings updated' }],
+      structuredContent: buildBootstrapPayload(),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_export_preset',
+  {
+    title: 'Export Preset (SillyTavern JSON)',
+    description:
+      'Exports a preset in Full SillyTavern Chat Completion JSON format directly to %USERPROFILE%\\Downloads\\TavernInAGY_Exports\\ via Node.',
+    inputSchema: {
+      presetId: z.string(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ presetId }) => {
+    const preset = storage.getPreset(presetId);
+    if (!preset) throw new Error(`Preset not found: ${presetId}`);
+    const json = JSON.stringify(toSillyTavernPresetJson(preset), null, 2);
+    const baseName = `${(preset.name || 'preset').replace(/\.json$/i, '')}.json`;
+    const saved = writeExportFileToDisk(baseName, Buffer.from(json, 'utf8'));
+    return {
+      content: [{ type: 'text', text: `Saved preset export: ${saved.savedPath}` }],
+      structuredContent: { ...saved, jsonText: json },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_export_chat',
+  {
+    title: 'Export Active Chat (.jsonl or .md)',
+    description:
+      'Exports the active chat branch to %USERPROFILE%\\Downloads\\TavernInAGY_Exports\\ as SillyTavern-compatible .jsonl (preserving swipes & hidden flags) or readable .md transcript.',
+    inputSchema: {
+      format: z.enum(['jsonl', 'md']),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ format }) => {
+    const config = storage.getConfig();
+    if (!config.activeCardId) throw new Error('No active character card selected.');
+    const card = storage.getCard(config.activeCardId);
+    if (!card) throw new Error('Active character card not found.');
+    const slotId = config.activeChatSlots?.[card.id] || 'default';
+    const storyKey = resolveStoryKey(card.id, slotId);
+    const turns = storyLog.readTurns(storyKey);
+    const allGreetings = [card.firstMessage, ...(card.alternateGreetings ?? [])];
+    const gIdx = Math.max(
+      0,
+      Math.min(allGreetings.length - 1, config.activeGreetingIndices?.[storyKey] ?? 0),
+    );
+    const openingText = allGreetings[gIdx] || card.firstMessage || '';
+    const branchMeta = config.chatSlotMeta?.[storyKey];
+    const branchLabel = branchMeta?.name || (slotId === 'default' ? 'Main' : slotId);
+    const stamp = new Date().toISOString().slice(0, 10);
+    const safeCard = (card.name || 'chat').replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5 ]+/g, '').trim() || 'chat';
+    const safeBranch = branchLabel.replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5 ]+/g, '').trim();
+
+    const exportOpts = {
+      cardName: card.name,
+      userName: config.userName || 'User',
+      openingText,
+      greetingHidden: Boolean(config.hiddenGreetings?.[storyKey]),
+      allGreetings,
+      activeGreetingIndex: gIdx,
+      turns,
+      branchLabel,
+    };
+    const content =
+      format === 'jsonl'
+        ? exportChatAsSillyTavernJsonl(exportOpts)
+        : exportChatAsMarkdown(exportOpts);
+    const filename = `${safeCard}${safeBranch && safeBranch !== 'Main' ? ` - ${safeBranch}` : ''} (${stamp}).${format}`;
+    const saved = writeExportFileToDisk(filename, Buffer.from(content, 'utf8'));
+    return {
+      content: [{ type: 'text', text: `Exported chat to ${saved.savedPath}` }],
+      structuredContent: { ...saved, format },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_update_card_avatar',
+  {
+    title: 'Upload / Replace Character Card Avatar',
+    description: 'Replaces the avatar image on an existing character card.',
+    inputSchema: {
+      cardId: z.string(),
+      avatarDataUrl: z.string(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ cardId, avatarDataUrl }) => {
+    const card = storage.getCard(cardId);
+    if (!card) throw new Error(`Character card not found: ${cardId}`);
+    if (!/^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(avatarDataUrl)) {
+      throw new Error('Avatar must be a PNG, JPG, WEBP, or GIF image.');
+    }
+    if (avatarDataUrl.length > 12 * 1024 * 1024) {
+      throw new Error('Avatar image is too large (max ~9MB).');
+    }
+    card.avatarDataUrl = avatarDataUrl;
+    storage.saveCard(card);
+    return {
+      content: [{ type: 'text', text: `Updated avatar for ${card.name}` }],
+      structuredContent: buildBootstrapPayload(),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_duplicate_card',
+  {
+    title: 'Duplicate Character Card',
+    description: 'Creates a full copy of a character card including embedded World Info, regex scripts, and avatar.',
+    inputSchema: {
+      cardId: z.string(),
+      newName: z.string().max(120).optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ cardId, newName }) => {
+    const card = storage.getCard(cardId);
+    if (!card) throw new Error(`Character card not found: ${cardId}`);
+    const clone: CharacterCard = structuredClone(card);
+    const copyName = (newName ?? '').trim() || `${card.name} (Copy)`;
+    clone.id = `${card.id}-copy-${Date.now().toString(36)}`;
+    clone.name = copyName;
+    clone.importedAt = new Date().toISOString();
+    if (clone.embeddedLorebook) {
+      clone.embeddedLorebook = {
+        ...clone.embeddedLorebook,
+        id: `embedded-${clone.id}`,
+      };
+    }
+    storage.saveCard(clone);
+    syncAppResourceMetadata();
+    return {
+      content: [{ type: 'text', text: `Duplicated card as "${copyName}"` }],
+      structuredContent: { ...buildBootstrapPayload(), duplicatedCardId: clone.id },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_export_card',
+  {
+    title: 'Export Character Card (.json or V2 Embedded .png)',
+    description:
+      'Exports a character card in SillyTavern V2 .json format or V2 embedded .png format directly to %USERPROFILE%\\Downloads\\TavernInAGY_Exports\\.',
+    inputSchema: {
+      cardId: z.string(),
+      format: z.enum(['json', 'png']),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ cardId, format }) => {
+    const card = storage.getCard(cardId);
+    if (!card) throw new Error(`Character card not found: ${cardId}`);
+    const safeCard = (card.name || 'character').replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5 ]+/g, '').trim() || 'character';
+    const buf =
+      format === 'png'
+        ? embedCardV2IntoPng(card)
+        : Buffer.from(JSON.stringify(toCharacterCardV2Json(card), null, 2), 'utf8');
+    const saved = writeExportFileToDisk(`${safeCard}.${format}`, buf);
+    return {
+      content: [{ type: 'text', text: `Exported character card to ${saved.savedPath}` }],
+      structuredContent: { ...saved, format },
+    };
+  },
+);
+
+function serializeCardDetails(card: CharacterCard) {
+  return {
+    id: card.id,
+    name: card.name,
+    description: card.description,
+    personality: card.personality,
+    scenario: card.scenario,
+    firstMessage: card.firstMessage,
+    alternateGreetings: card.alternateGreetings ?? [],
+    messageExample: card.messageExample,
+    systemPrompt: card.systemPrompt,
+    postHistoryInstructions: card.postHistoryInstructions,
+    creatorNotes: card.creatorNotes,
+    tags: card.tags,
+    embeddedLorebookName: card.embeddedLorebook?.name,
+    embeddedLorebookEntries: sortEntriesByOrder(card.embeddedLorebook?.entries ?? []).map((e) => ({
+      uid: e.uid,
+      entryKey: worldInfoEntryKey(e),
+      comment: e.comment,
+      keys: e.keys,
+      secondaryKeys: e.secondaryKeys,
+      constant: e.constant,
+      enabled: e.enabled,
+      order: e.order,
+      position: e.position,
+      outletName: e.outletName,
+      depth: e.depth,
+      tokens: estimateTokens(e.content),
+    })),
+  };
+}
+
+registerAppAction(
+  'story_app_get_card_details',
+  {
+    title: 'Get Character Card Details',
+    description: 'Fetch the editable fields of a character card (View/Edit drawer).',
+    inputSchema: { cardId: z.string() },
+    _meta: APP_ONLY_META,
+  },
+  async ({ cardId }) => {
+    const card = storage.getCard(cardId);
+    if (!card) throw new Error(`Card not found: ${cardId}`);
+    return { content: [{ type: 'text', text: 'ok' }], structuredContent: { card: serializeCardDetails(card) } };
+  },
+);
+
+registerAppAction(
+  'story_app_update_card_fields',
+  {
+    title: 'Update Character Card Fields',
+    description:
+      'Edit Name, Description, Personality, Scenario, First Message, Alternate Greetings, Example Messages and manage Embedded World Info entries of a character card.',
+    inputSchema: {
+      cardId: z.string(),
+      name: z.string().max(500).optional(),
+      description: z.string().optional(),
+      personality: z.string().optional(),
+      scenario: z.string().optional(),
+      firstMessage: z.string().optional(),
+      alternateGreetings: z.array(z.string()).max(500).optional(),
+      messageExample: z.string().optional(),
+      systemPrompt: z.string().optional(),
+      postHistoryInstructions: z.string().optional(),
+      addLoreEntry: z
+        .object({ comment: z.string().optional(), keys: z.array(z.string()).optional(), content: z.string().optional() })
+        .optional(),
+      deleteLoreEntryUid: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ cardId, addLoreEntry, deleteLoreEntryUid, alternateGreetings, name, ...fields }) => {
+    const card = storage.getCard(cardId);
+    if (!card) throw new Error(`Card not found: ${cardId}`);
+    const next: CharacterCard = { ...card };
+    for (const [k, v] of Object.entries(fields)) {
+      if (typeof v === 'string') (next as unknown as Record<string, unknown>)[k] = v;
+    }
+    if (name !== undefined && name.trim()) next.name = name.trim();
+    if (alternateGreetings !== undefined) next.alternateGreetings = alternateGreetings;
+    if (addLoreEntry || deleteLoreEntryUid) {
+      const book: Lorebook = card.embeddedLorebook
+        ? { ...card.embeddedLorebook, entries: [...card.embeddedLorebook.entries] }
+        : {
+            id: `card-${card.id}-lore`,
+            name: `${next.name} Lorebook`,
+            scanDepth: 4,
+            tokenBudget: 2048,
+            recursiveScanning: false,
+            maxRecursionSteps: 3,
+            entries: [],
+            importedAt: new Date().toISOString(),
+          };
+      if (deleteLoreEntryUid) {
+        book.entries = book.entries.filter((e) => e.uid !== deleteLoreEntryUid);
+      }
+      if (addLoreEntry) {
+        const numericUids = book.entries.map((e) => Number(e.uid)).filter((n) => Number.isFinite(n));
+        const uid = String(numericUids.length ? Math.max(...numericUids) + 1 : book.entries.length);
+        book.entries.push({
+          uid,
+          keys: addLoreEntry.keys ?? [],
+          secondaryKeys: [],
+          selective: true,
+          selectiveLogic: 0,
+          constant: false,
+          content: addLoreEntry.content ?? '',
+          comment: addLoreEntry.comment ?? 'New Entry',
+          enabled: true,
+          order: 100,
+          position: 'before_char',
+          depth: 4,
+          role: 'system',
+        });
+      }
+      next.embeddedLorebook = book;
+    }
+    storage.saveCard(next);
+    return {
+      content: [{ type: 'text', text: 'card updated' }],
+      structuredContent: { ...buildBootstrapPayload(), card: serializeCardDetails(next) },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_set_message_hidden',
+  {
+    title: 'Hide / Unhide Messages',
+    description:
+      'SillyTavern /hide and /unhide: exclude messages (by Message ID, #0 = greeting) from AI context and Total Tokens while keeping them visible (dimmed). Omit range on unhide to unhide everything.',
+    inputSchema: {
+      hidden: z.boolean(),
+      start: z.number().int().nonnegative().optional(),
+      end: z.number().int().nonnegative().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ hidden, start, end }) => {
+    const config = storage.getConfig();
+    const storyKey = getActiveStoryKey(config);
+    const card = config.activeCardId ? storage.getCard(config.activeCardId) : null;
+    const turns = storyLog.readTurns(storyKey);
+    const hasOpening = Boolean(card && resolveActiveOpeningGreeting(card, config.activeGreetingIndices?.[storyKey] ?? 0));
+    const map = buildMessageIdMap(turns, { hasOpening, greetingHidden: Boolean(config.hiddenGreetings?.[storyKey]) });
+    if (start === undefined && hidden) throw new Error('Usage: /hide X or /hide X-Y');
+    const lo = start ?? 0;
+    const hi = start === undefined ? Number.MAX_SAFE_INTEGER : Math.max(lo, end ?? lo);
+    const targets = map.filter((m) => m.id >= lo && m.id <= hi);
+    if (targets.length === 0) throw new Error(`No messages in range #${lo}${hi !== lo ? `-#${hi}` : ''}`);
+    const entries: Array<{ turnId: string; part: 'user' | 'assistant'; hidden: boolean }> = [];
+    let greetingChanged = false;
+    for (const t of targets) {
+      if (t.kind === 'greeting') greetingChanged = true;
+      else if (t.turnId) entries.push({ turnId: t.turnId, part: t.kind === 'user' ? 'user' : 'assistant', hidden });
+    }
+    if (entries.length) storyLog.setHidden(storyKey, entries);
+    if (greetingChanged) {
+      const nextHidden = { ...(config.hiddenGreetings ?? {}) };
+      if (hidden) nextHidden[storyKey] = true;
+      else delete nextHidden[storyKey];
+      storage.saveConfig({ hiddenGreetings: nextHidden });
+    }
+    const label = start === undefined ? 'all messages' : lo === hi ? `message #${lo}` : `messages #${lo}-#${hi}`;
+    return {
+      content: [{ type: 'text', text: `${hidden ? 'Hidden' : 'Unhidden'} ${label}` }],
+      structuredContent: buildBootstrapPayload(),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_select_swipe',
+  {
+    title: 'Select Swipe',
+    description: 'Switch an AI message to another swipe (SillyTavern < i/N >), restoring that swipe\'s MVU stat_data.',
+    inputSchema: {
+      turnId: z.string(),
+      swipeIndex: z.number().int().nonnegative(),
+      remove: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ turnId, swipeIndex, remove }) => {
+    const config = storage.getConfig();
+    const storyKey = getActiveStoryKey(config);
+    if (remove) storyLog.deleteSwipe(storyKey, turnId, swipeIndex);
+    else storyLog.selectSwipe(storyKey, turnId, swipeIndex);
+    syncSessionToStoryKey(config, storyKey);
+    return {
+      content: [{ type: 'text', text: remove ? 'swipe deleted' : `swipe ${swipeIndex + 1} selected` }],
+      structuredContent: buildBootstrapPayload(),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_restore_pending_swipe',
+  {
+    title: 'Restore Pending Swipe',
+    description: 'Put back the previous reply when a swipe regeneration was cancelled.',
+    inputSchema: {},
+    _meta: APP_ONLY_META,
+  },
+  async () => {
+    const config = storage.getConfig();
+    const storyKey = getActiveStoryKey(config);
+    storyLog.restorePendingSwipe(storyKey);
+    syncSessionToStoryKey(config, storyKey);
+    return { content: [{ type: 'text', text: 'restored' }], structuredContent: buildBootstrapPayload() };
+  },
+);
+
+
+registerAppAction(
+  'story_app_get_prompt_itemization',
+  {
+    title: 'Get Prompt Itemization & Raw Prompt Transcript',
+    description:
+      'Returns the saved PromptSnapshot for an assistant message (or dynamically reconstructs the exact prompt up to that message #N on demand), or previews the exact prompt before sending.',
+    inputSchema: {
+      turnId: z.string().optional(),
+      messageId: z.number().int().min(0).optional(),
+      swipeId: z.number().int().min(0).optional(),
+      previewInput: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ turnId, messageId, swipeId, previewInput }) => {
+    const snapshot = await getOrReconstructPromptSnapshot(storage, storyLog, {
+      turnId,
+      messageId,
+      swipeId,
+      previewInput,
+    });
+    return {
+      content: [
+        {
+          type: 'text',
+          text: snapshot
+            ? `${snapshot.summary.totalTokens} tokens across ${snapshot.segments.length} segments`
+            : 'no active card or message',
+        },
+      ],
+      structuredContent: { snapshot },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_inspect_prompt_marker',
+  {
+    title: 'Inspect System Marker Prompt List',
+    description:
+      'Returns every active post-regex / post-macro prompt item belonging to a pinned SillyTavern marker (e.g. chatHistory, worldInfoBefore, charDescription) for the Inspect modal.',
+    inputSchema: {
+      identifier: z.string(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ identifier }) => {
+    const inspected = await inspectPromptMarker(storage, storyLog, identifier);
+    return {
+      content: [{ type: 'text', text: inspected ? `${inspected.items.length} items (${inspected.totalTokens}t)` : 'no active card' }],
+      structuredContent: { inspected },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_add_preset_prompt',
+  {
+    title: 'Add Custom Preset Prompt',
+    description: 'Create a new custom prompt item inside a preset.',
+    inputSchema: {
+      presetId: z.string(),
+      name: z.string().min(1).max(200),
+      role: z.enum(['system', 'user', 'assistant']).optional(),
+      content: z.string().optional(),
+      injectionPosition: z.number().int().min(0).max(1).optional(),
+      injectionDepth: z.number().int().min(0).max(10000).optional(),
+      injectionOrder: z.number().int().min(-100000).max(100000).optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ presetId, name, role, content, injectionPosition, injectionDepth, injectionOrder }) => {
+    const preset = storage.getPreset(presetId);
+    if (!preset) throw new Error(`Preset not found: ${presetId}`);
+    const basePrompts = ensureSystemMarkers(preset.prompts);
+    const identifier = `custom-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const newItem = {
+      identifier,
+      name: name.trim(),
+      role: role ?? 'system',
+      content: content ?? '',
+      enabled: true,
+      marker: false,
+      injectionPosition: injectionPosition ?? 0,
+      injectionDepth: injectionDepth ?? 4,
+      injectionOrder: injectionOrder ?? 100,
+      isSectionHeader: false,
+    };
+    // Insert right before `chatHistory` by default (matching SillyTavern's prompt manager)
+    const nextPrompts = [...basePrompts];
+    const historyIdx = nextPrompts.findIndex((p) => p.identifier === 'chatHistory');
+    if (historyIdx >= 0) {
+      nextPrompts.splice(historyIdx, 0, newItem);
+    } else {
+      nextPrompts.push(newItem);
+    }
+    storage.savePreset({ ...preset, prompts: nextPrompts });
+    return {
+      content: [{ type: 'text', text: `Created prompt "${newItem.name}"` }],
+      structuredContent: { ...buildBootstrapPayload(), createdIdentifier: identifier },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_delete_preset_prompt',
+  {
+    title: 'Delete Custom Preset Prompt',
+    description: 'Delete a non-marker custom prompt item from a preset.',
+    inputSchema: {
+      presetId: z.string(),
+      identifier: z.string(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ presetId, identifier }) => {
+    const preset = storage.getPreset(presetId);
+    if (!preset) throw new Error(`Preset not found: ${presetId}`);
+    const basePrompts = ensureSystemMarkers(preset.prompts);
+    const target = basePrompts.find((p) => p.identifier === identifier);
+    if (!target) throw new Error(`Prompt item not found: ${identifier}`);
+    if (target.marker) {
+      throw new Error('Pinned SillyTavern system markers cannot be deleted (toggle them off instead).');
+    }
+    const nextPrompts = basePrompts.filter((p) => p.identifier !== identifier);
+    storage.savePreset({ ...preset, prompts: nextPrompts });
+    return {
+      content: [{ type: 'text', text: `Deleted prompt "${target.name}"` }],
+      structuredContent: buildBootstrapPayload(),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_reorder_worldbook_entries',
+  {
+    title: 'Reorder World Info Entries',
+    description: 'Persist drag-and-drop entry ordering for an embedded character lorebook or standalone World Info book, recalculating numeric Insertion Order values so the list stays sorted by Order.',
+    inputSchema: {
+      cardId: z.string().optional(),
+      bookId: z.string().optional(),
+      orderedKeys: z.array(z.string()).max(5000),
+      movedKey: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ cardId, bookId, orderedKeys, movedKey }) => {
+    const reorderEntries = (entries: Lorebook['entries']): Lorebook['entries'] => {
+      const byKey = new Map(entries.map((e) => [worldInfoEntryKey(e), e]));
+      const seen = new Set<string>();
+      const ordered: Lorebook['entries'] = [];
+      for (const k of orderedKeys) {
+        const item = byKey.get(k);
+        if (item && !seen.has(k)) {
+          ordered.push(item);
+          seen.add(k);
+        }
+      }
+      for (const e of entries) {
+        const k = worldInfoEntryKey(e);
+        if (!seen.has(k)) ordered.push(e);
+      }
+      const movedIdx = movedKey
+        ? ordered.findIndex((e) => worldInfoEntryKey(e) === movedKey)
+        : -1;
+      const nextOrders =
+        movedIdx >= 0
+          ? recalculateOrdersAfterMove(ordered, movedIdx)
+          : (() => {
+              const sorted = ordered
+                .map((e) => e.order)
+                .filter((n) => Number.isFinite(n))
+                .sort((a, b) => a - b);
+              const assigned: number[] = [];
+              for (let i = 0; i < ordered.length; i++) {
+                const base = sorted[i] ?? (i + 1) * 10;
+                const prev = assigned[i - 1];
+                assigned.push(prev !== undefined && base <= prev ? prev + 10 : base);
+              }
+              return assigned;
+            })();
+
+      return sortEntriesByOrder(
+        ordered.map((e, i) => {
+          const nextOrder = nextOrders[i];
+          return {
+            ...e,
+            order: nextOrder,
+            ...(e.nativeFields
+              ? {
+                  nativeFields: {
+                    ...e.nativeFields,
+                    order: nextOrder,
+                    ...(e.nativeFields.insertion_order !== undefined ? { insertion_order: nextOrder } : {}),
+                  },
+                }
+              : {}),
+          };
+        }),
+      );
+    };
+
+    if (cardId) {
+      const card = storage.getCard(cardId);
+      if (!card || !card.embeddedLorebook) throw new Error(`Embedded lorebook not found for card: ${cardId}`);
+      const nextEntries = reorderEntries(card.embeddedLorebook.entries);
+      storage.saveCard({ ...card, embeddedLorebook: { ...card.embeddedLorebook, entries: nextEntries } });
+    } else if (bookId) {
+      const book = storage.getLorebook(bookId);
+      if (!book) throw new Error(`Lorebook not found: ${bookId}`);
+      storage.saveLorebook({ ...book, entries: reorderEntries(book.entries) });
+    } else {
+      throw new Error('Must provide either cardId or bookId');
+    }
+    return {
+      content: [{ type: 'text', text: 'world info entries reordered' }],
+      structuredContent: buildBootstrapPayload(),
+    };
+  },
+);
+
+const connectionProfileInputSchema = z.object({
+  id: z.string().min(1).max(120),
+  name: z.string().min(1).max(200),
+  type: z.enum(['antigravity_native', 'google_ai_studio', 'vertex_ai', 'openai_compatible']),
+  apiKey: z.string().max(2000).optional(),
+  bearerToken: z.string().max(4000).optional(),
+  endpoint: z.string().max(1000).optional(),
+  projectId: z.string().max(200).optional(),
+  location: z.string().max(100).optional(),
+  baseUrl: z.string().max(1000).optional(),
+  modelId: z.string().max(300).optional(),
+  thinkingLevel: z.enum(['off', 'low', 'medium', 'high']).optional(),
+  sendThoughtSignatures: z.boolean().optional(),
+});
+
+function resolveTargetProfile(profileId?: string, inlineProfile?: ConnectionProfile): ConnectionProfile {
+  if (inlineProfile) return inlineProfile;
+  const config = storage.getConfig();
+  const profiles = resolveConnectionProfiles(config.connectionProfiles);
+  const targetId = profileId || config.activeConnectionProfileId || ANTIGRAVITY_NATIVE_PROFILE_ID;
+  const found = profiles.find((p) => p.id === targetId);
+  if (!found) throw new Error(`Connection profile not found: ${targetId}`);
+  return found;
+}
+
+registerAppAction(
+  'story_app_fetch_profile_models',
+  {
+    title: 'Fetch Connection Profile Models',
+    description: 'Fetch available model IDs from Google AI Studio, Vertex AI, or an OpenAI-Compatible / Local LM Studio server.',
+    inputSchema: {
+      profileId: z.string().optional(),
+      profile: connectionProfileInputSchema.optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ profileId, profile }) => {
+    const target = resolveTargetProfile(profileId, profile as ConnectionProfile | undefined);
+    const models = await fetchProfileModels(target);
+    return {
+      content: [{ type: 'text', text: `Fetched ${models.length} models` }],
+      structuredContent: { ok: true, models },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_test_connection',
+  {
+    title: 'Test Connection Profile',
+    description: 'Verify connectivity to the specified Connection Profile.',
+    inputSchema: {
+      profileId: z.string().optional(),
+      profile: connectionProfileInputSchema.optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ profileId, profile }) => {
+    const target = resolveTargetProfile(profileId, profile as ConnectionProfile | undefined);
+    const result = await testConnectionProfile(target);
+    return {
+      content: [{ type: 'text', text: result.message }],
+      structuredContent: { ...result },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_generate_turn',
+  {
+    title: 'Generate RP Reply via External/Local Connection Profile',
+    description:
+      'Assembles the full SillyTavern prompt (World Info, Outlets, Presets, Token Budget, Prompt-Only Regex) and calls the active external/local Connection Profile directly from Node without using Antigravity quota.',
+    inputSchema: {
+      userMessage: z.string(),
+      profileId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ userMessage, profileId }) => {
+    const trimmed = userMessage.trim();
+    if (!trimmed) throw new Error('Message text cannot be empty.');
+    const target = resolveTargetProfile(profileId);
+    if (target.type === 'antigravity_native') {
+      throw new Error('Antigravity Native uses the host chat window; select an external or local profile for direct generation.');
+    }
+    const assembled = await assembleDirectGenerationBundle(storage, storyLog, {
+      pendingInput: trimmed,
+      omitDeliveryBlock: true,
+    });
+    if (!assembled) {
+      throw new Error('No active character card selected.');
+    }
+
+    const cc = assembled.bundle.tokenReport.settings;
+    const generated = await generateWithProfile(target, {
+      systemPrompt: assembled.bundle.systemMessage,
+      userPrompt: trimmed,
+      maxTokens: cc.maxResponseTokens,
+      temperature: cc.temperature,
+      topP: cc.topP,
+      topK: cc.topK,
+      frequencyPenalty: cc.frequencyPenalty,
+      presencePenalty: cc.presencePenalty,
+      enableWebSearch: cc.enableWebSearch,
+    });
+
+    // Clear any stale subagent commit lock so direct external generation commits cleanly
+    const shared = storage.getSession(DEFAULT_SESSION_ID);
+    clearTurnHandoff(shared);
+    shared.lastIssuedCommitId = undefined;
+    shared.variables = assembled.bundle.variables;
+    shared.lorebookTimedState = assembled.bundle.nextLorebookTimedState;
+    if (Object.keys(shared.statData ?? {}).length === 0 && Object.keys(assembled.bundle.statData ?? {}).length > 0) {
+      shared.statData = { ...assembled.bundle.statData };
+    }
+    storage.saveSession(shared);
+
+    const committed = await commitStoryTurn(
+      {
+        userMessage: trimmed,
+        narrative: generated.text,
+        thought: generated.thought,
+        promptSnapshot: {
+          ...assembled.bundle.promptSnapshot,
+          model: generated.model,
+        },
+      },
+      storage,
+      storyLog,
+    );
+    if (!committed.ok) {
+      throw new Error(committed.errorMessage);
+    }
+
+    return {
+      content: [{ type: 'text', text: `Generated Message #${committed.turn.index} via ${target.name} (${generated.model})` }],
+      structuredContent: {
+        ...buildBootstrapPayload(),
+        generatedModel: generated.model,
+        usage: generated.usage,
+      },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_run_quick_reply',
+  {
+    title: 'Run Quick Reply / Vibe Transform',
+    description:
+      'Sends ONLY the current chat input text plus the Quick Reply system prompt to its target Connection Profile and returns the replacement text.',
+    inputSchema: {
+      buttonId: z.string().optional(),
+      profileId: z.string().optional(),
+      systemPrompt: z.string().max(20_000).optional(),
+      inputText: z.string(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ buttonId, profileId, systemPrompt, inputText }) => {
+    const trimmedInput = inputText.trim();
+    if (!trimmedInput) throw new Error('Type something in the chat box before running a Quick Reply.');
+    const config = storage.getConfig();
+    const buttons = resolveQuickReplies(config.quickReplies);
+    const btn = buttonId ? buttons.find((b) => b.id === buttonId) : undefined;
+    const resolvedPrompt = (systemPrompt ?? btn?.systemPrompt ?? '').trim();
+    const resolvedProfileId = profileId ?? btn?.profileId;
+    const target = resolveTargetProfile(resolvedProfileId);
+    if (target.type === 'antigravity_native') {
+      throw new Error(
+        `Quick Reply "${btn?.label ?? 'Button'}" targets Antigravity Native. Edit the button and assign a Google AI Studio, Vertex AI, or Local LM Studio profile.`,
+      );
+    }
+    const generated = await generateWithProfile(target, {
+      systemPrompt: resolvedPrompt,
+      userPrompt: trimmedInput,
+      maxTokens: 1500,
+      temperature: 0.7,
+      timeoutMs: 60_000,
+    });
+    return {
+      content: [{ type: 'text', text: generated.text }],
+      structuredContent: { ok: true, text: generated.text, model: generated.model, profileName: target.name },
     };
   },
 );
@@ -2947,8 +4505,47 @@ registerAppAction(
       proseFontSize: z.number().min(12).max(22).optional(),
       proseLineHeight: z.number().min(1.4).max(2.2).optional(),
       maxReadingWidth: z.number().min(0).max(1400).optional(),
+      fontFamily: z.string().max(80).optional(),
+      proseColor: z.string().max(40).optional(),
+      dialogueColor: z.string().max(40).optional(),
+      thoughtColor: z.string().max(40).optional(),
+      thoughtItalic: z.boolean().optional(),
+      singleQuoteColor: z.string().max(40).optional(),
+      activeConnectionProfileId: z.string().max(120).optional(),
+      connectionProfiles: z
+        .array(
+          z.object({
+            id: z.string().min(1).max(120),
+            name: z.string().min(1).max(200),
+            type: z.enum(['antigravity_native', 'google_ai_studio', 'vertex_ai', 'openai_compatible']),
+            apiKey: z.string().max(2000).optional(),
+            bearerToken: z.string().max(4000).optional(),
+            endpoint: z.string().max(1000).optional(),
+            projectId: z.string().max(200).optional(),
+            location: z.string().max(100).optional(),
+            baseUrl: z.string().max(1000).optional(),
+            modelId: z.string().max(300).optional(),
+            thinkingLevel: z.enum(['off', 'low', 'medium', 'high']).optional(),
+            sendThoughtSignatures: z.boolean().optional(),
+          }),
+        )
+        .max(100)
+        .optional(),
+      quickReplies: z
+        .array(
+          z.object({
+            id: z.string().min(1).max(120),
+            label: z.string().min(1).max(120),
+            systemPrompt: z.string().max(20_000),
+            profileId: z.string().min(1).max(120),
+            enabled: z.boolean().optional(),
+          }),
+        )
+        .max(100)
+        .optional(),
       enableRegexBeautify: z.boolean().optional(),
       unknownTagMode: z.enum(['fold', 'keep', 'hide']).optional(),
+      showModelThinking: z.boolean().optional(),
       authorsNote: z.string().optional(),
       authorsNoteEnabled: z.boolean().optional(),
       visibleFloorLimit: z.number().int().min(2).max(200).optional(),
@@ -2981,6 +4578,47 @@ registerAppAction(
           customIgnoreInstruction: z.string().max(2_000).optional(),
         })
         .optional(),
+      worldInfoSettings: z
+        .object({
+          scanDepth: z.number().int().min(0).max(1000).optional(),
+          contextPercent: z.number().int().min(0).max(100).optional(),
+          budgetCap: z.number().int().min(0).max(2_000_000).optional(),
+          minActivations: z.number().int().min(0).max(1000).optional(),
+          maxDepth: z.number().int().min(0).max(10_000).optional(),
+          maxRecursionSteps: z.number().int().min(0).max(20).optional(),
+          insertionStrategy: z.enum(['character_first', 'sorted_evenly', 'global_first']).optional(),
+          includeNames: z.boolean().optional(),
+          recursiveScan: z.boolean().optional(),
+          caseSensitive: z.boolean().optional(),
+          matchWholeWords: z.boolean().optional(),
+          useGroupScoring: z.boolean().optional(),
+          alertOnOverflow: z.boolean().optional(),
+        })
+        .optional(),
+      aiLoreNotebook: z
+        .object({
+          enabled: z.boolean().optional(),
+          allowAiSelfUpdates: z.boolean().optional(),
+          targetTokenBudget: z.number().int().min(200).max(20_000).optional(),
+        })
+        .optional(),
+      uiStudio: z
+        .object({
+          activeThemeId: z.string().min(1).max(120).optional(),
+          customCss: z.string().max(200_000).optional(),
+          normalizeLegacyInlineStyles: z.boolean().optional(),
+          savedPresets: z
+            .array(
+              z.object({
+                id: z.string().min(1).max(120),
+                name: z.string().min(1).max(120),
+                css: z.string().max(200_000),
+              }),
+            )
+            .max(50)
+            .optional(),
+        })
+        .optional(),
     },
     _meta: APP_ONLY_META,
   },
@@ -3003,6 +4641,30 @@ registerAppAction(
       mergedPatch.promptPadding = resolvePromptPaddingConfig({
         ...prev.promptPadding,
         ...patch.promptPadding,
+      });
+    }
+    if (patch.connectionProfiles) {
+      mergedPatch.connectionProfiles = resolveConnectionProfiles(patch.connectionProfiles as ConnectionProfile[]);
+    }
+    if (patch.quickReplies) {
+      mergedPatch.quickReplies = resolveQuickReplies(patch.quickReplies as QuickReplyButton[]);
+    }
+    if (patch.worldInfoSettings) {
+      mergedPatch.worldInfoSettings = resolveWorldInfoGlobalSettings({
+        ...prev.worldInfoSettings,
+        ...patch.worldInfoSettings,
+      });
+    }
+    if (patch.aiLoreNotebook) {
+      mergedPatch.aiLoreNotebook = resolveAiLoreNotebookConfig({
+        ...prev.aiLoreNotebook,
+        ...(patch.aiLoreNotebook as Partial<AiLoreNotebookConfig>),
+      });
+    }
+    if (patch.uiStudio) {
+      mergedPatch.uiStudio = resolveUiStudioConfig({
+        ...prev.uiStudio,
+        ...(patch.uiStudio as Partial<UiStudioConfig>),
       });
     }
     const next = storage.saveConfig(mergedPatch);
@@ -3040,6 +4702,34 @@ registerAppAction(
     }
     return {
       content: [{ type: 'text', text: 'config updated' }],
+      structuredContent: buildBootstrapPayload(),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_save_lore_notebook',
+  {
+    title: 'Save Branch AI Lore Notebook',
+    description:
+      'Manually saves or clears the branch-scoped AI Lore Notebook (KV-cache-friendly scratchpad injected below Chat History).',
+    inputSchema: {
+      content: z.string().max(200_000),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ content }) => {
+    const config = storage.getConfig();
+    const storyKey = getActiveStoryKey(config);
+    const prev = storage.getBranchLoreNotebook(storyKey);
+    const trimmed = content.trim();
+    storage.saveBranchLoreNotebook(storyKey, {
+      content: trimmed,
+      lastUpdatedMessageId: trimmed ? prev.lastUpdatedMessageId : undefined,
+      updatedAt: new Date().toISOString(),
+    });
+    return {
+      content: [{ type: 'text', text: trimmed ? 'AI Lore Notebook saved' : 'AI Lore Notebook cleared' }],
       structuredContent: buildBootstrapPayload(),
     };
   },
@@ -3269,11 +4959,13 @@ registerAppAction(
       filename: z.string(),
       jsonText: z.string().optional(),
       uploadId: z.string().optional(),
+      streamId: z.string().optional(),
       cardId: z.string().optional(),
+      preserveMessageIds: z.boolean().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ filename, jsonText, uploadId, cardId }) => {
+  async ({ filename, jsonText, uploadId, streamId, cardId, preserveMessageIds }) => {
     const config = storage.getConfig();
     const targetCardId = cardId || config.activeCardId;
     if (!targetCardId) {
@@ -3283,62 +4975,213 @@ registerAppAction(
     if (!card) {
       throw new Error(`Card not found: ${targetCardId}`);
     }
-    const rawText = uploadId
-      ? consumeUploadPayload(uploadId)
-      : jsonText !== undefined
-        ? assertJsonTextByteLimit(jsonText)
-        : undefined;
-    if (!rawText) {
-      throw new Error('Missing chat history payload (expected jsonText or uploadId).');
-    }
-
     const greetings = [card.firstMessage, ...(card.alternateGreetings ?? [])];
-    const parsed = parseSillyTavernChatJsonl(rawText, { greetings, fallbackUserName: config.userName || 'User' });
-
-    const currentSlotId = config.activeChatSlots?.[targetCardId] || 'default';
-    const currentStoryKey = resolveStoryKey(targetCardId, currentSlotId);
-    const currentCount = storyLog.countTurns(currentStoryKey);
-
-    let slotId = currentSlotId;
-    let storyKey = currentStoryKey;
-    if (currentCount > 0) {
-      const created = storyLog.createSlot(targetCardId);
-      slotId = created.slotId;
-      storyKey = created.storyKey;
+    let parsed: Awaited<ReturnType<typeof parseSillyTavernChatJsonlStream>>;
+    if (streamId) {
+      const { filePath, cleanup } = consumeStreamUploadFile(streamId);
+      try {
+        parsed = await parseSillyTavernChatJsonlStream(filePath, {
+          greetings,
+          fallbackUserName: config.userName || 'User',
+          preserveMessageIds: Boolean(preserveMessageIds),
+        });
+      } finally {
+        cleanup();
+      }
+    } else {
+      const rawText = uploadId
+        ? consumeUploadPayload(uploadId)
+        : jsonText !== undefined
+          ? assertJsonTextByteLimit(jsonText)
+          : undefined;
+      if (!rawText) {
+        throw new Error('Missing chat history payload (expected jsonText, uploadId, or streamId).');
+      }
+      parsed = parseSillyTavernChatJsonl(rawText, {
+        greetings,
+        fallbackUserName: config.userName || 'User',
+        preserveMessageIds: Boolean(preserveMessageIds),
+      });
     }
 
-    storyLog.replaceTurns(storyKey, parsed.turns.map(turn => ({
-      ...turn, userName: turn.userName || parsed.userName || config.userName || 'User',
-    })));
-    // Reset old TableDB snapshots on this replaced slot so unrelated snapshots never contaminate imported history
-    storage.deleteStoryTableDatabase(storyKey);
+    const summary = await importChatFromParsedResult(targetCardId, filename, parsed);
+    return {
+      content: [{ type: 'text', text: summary }],
+      structuredContent: buildBootstrapPayload(),
+    };
+  },
+);
 
-    const nextPatch: Partial<TavernConfig> = {
-      activeCardId: targetCardId,
-      activeChatSlots: {
-        ...(config.activeChatSlots ?? {}),
-        [targetCardId]: slotId,
+registerAppAction(
+  'story_app_rename_chat_slot',
+  {
+    title: 'Rename Chat Branch / Slot',
+    description: 'Renames an existing saved chat branch/slot for the active character.',
+    inputSchema: {
+      slotId: z.string(),
+      name: z.string().min(1).max(120),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ slotId, name }) => {
+    const config = storage.getConfig();
+    if (!config.activeCardId) throw new Error('No active character card selected.');
+    const storyKey = resolveStoryKey(config.activeCardId, slotId || 'default');
+    const trimmed = name.trim();
+    if (!trimmed) throw new Error('Branch name cannot be empty.');
+    storage.saveConfig({
+      chatSlotMeta: {
+        ...(config.chatSlotMeta ?? {}),
+        [storyKey]: {
+          ...(config.chatSlotMeta?.[storyKey] ?? {}),
+          name: trimmed,
+        },
+      },
+    });
+    return {
+      content: [{ type: 'text', text: `Renamed branch to "${trimmed}"` }],
+      structuredContent: buildBootstrapPayload(),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_delete_messages_batch',
+  {
+    title: 'Delete Multiple Selected Messages',
+    description: 'Deletes a batch of selected user/assistant messages in one operation, preserving swipes on all surviving messages.',
+    inputSchema: {
+      targets: z.array(
+        z.object({
+          turnId: z.string(),
+          part: z.enum(['user', 'assistant']),
+        }),
+      ).min(1),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ targets }) => {
+    const config = storage.getConfig();
+    const storyKey = getActiveStoryKey(config);
+    // Delete assistant halves before user halves on the same turn so turn deletion is deterministic
+    const sorted = [...targets].sort((a, b) => (a.part === b.part ? 0 : a.part === 'assistant' ? -1 : 1));
+    for (const t of sorted) {
+      storyLog.deleteSingleMessage(storyKey, t);
+    }
+    syncSessionToStoryKey(config, storyKey);
+    return {
+      content: [{ type: 'text', text: `Deleted ${targets.length} selected message(s)` }],
+      structuredContent: buildBootstrapPayload(),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_impersonate',
+  {
+    title: 'Impersonate User Next Message',
+    description:
+      'Instructs the active external/local model to write {{user}}\'s next in-character response and returns it for the chat input box without sending.',
+    inputSchema: {
+      profileId: z.string().optional(),
+      draftHint: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ profileId, draftHint }) => {
+    const target = resolveTargetProfile(profileId);
+    if (target.type === 'antigravity_native') {
+      throw new Error(
+        'Impersonate requires an external or local Connection Profile (Google AI Studio, Vertex AI, or Local LM Studio). Select one in the Connections tab.',
+      );
+    }
+    const assembled = await assembleDirectGenerationBundle(storage, storyLog, {
+      omitDeliveryBlock: true,
+    });
+    if (!assembled) throw new Error('No active character card selected.');
+    const userName = assembled.config.userName || 'User';
+    const cc = assembled.bundle.tokenReport.settings;
+    const hintLine = draftHint?.trim() ? `\nIncorporate this user intent/draft: ${draftHint.trim()}` : '';
+    const impersonatePrompt =
+      `[Impersonate ${userName}]\nWrite the next in-character response purely from ${userName}'s perspective (dialogue and actions). Do NOT write ${assembled.card.name}'s reaction, do NOT add OOC commentary, and stay consistent with ${userName}'s persona and the current scene.${hintLine}`;
+
+    const generated = await generateWithProfile(target, {
+      systemPrompt: assembled.bundle.systemMessage,
+      userPrompt: impersonatePrompt,
+      maxTokens: Math.min(cc.maxResponseTokens || 1200, 1500),
+      temperature: cc.temperature,
+      topP: cc.topP,
+      topK: cc.topK,
+      enableWebSearch: cc.enableWebSearch,
+    });
+    return {
+      content: [{ type: 'text', text: generated.text }],
+      structuredContent: {
+        ok: true,
+        text: generated.text,
+        model: generated.model,
+        profileName: target.name,
       },
     };
-    if (parsed.greetingIndex !== undefined) {
-      nextPatch.activeGreetingIndices = {
-        ...(config.activeGreetingIndices ?? {}),
-        [storyKey]: parsed.greetingIndex,
-      };
+  },
+);
+
+registerAppAction(
+  'story_app_continue_turn',
+  {
+    title: 'Continue Last AI Message',
+    description:
+      'Instructs the active external/local model to seamlessly continue/extend the latest AI message and appends the continuation cleanly.',
+    inputSchema: {
+      profileId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ profileId }) => {
+    const target = resolveTargetProfile(profileId);
+    if (target.type === 'antigravity_native') {
+      throw new Error(
+        'Continue requires an external or local Connection Profile (Google AI Studio, Vertex AI, or Local LM Studio). Select one in the Connections tab.',
+      );
     }
+    const config = storage.getConfig();
+    const storyKey = getActiveStoryKey(config);
+    const turns = storyLog.readTurns(storyKey);
+    const lastAiTurn = [...turns].reverse().find((t) => !t.userOnly && t.narrative.trim().length > 0);
+    if (!lastAiTurn) {
+      throw new Error('No previous AI message found to continue.');
+    }
+    const assembled = await assembleDirectGenerationBundle(storage, storyLog, {
+      omitDeliveryBlock: true,
+    });
+    if (!assembled) throw new Error('No active character card selected.');
+    const cc = assembled.bundle.tokenReport.settings;
+    const continuePrompt =
+      `[Continue Last Message]\nSeamlessly continue ${assembled.card.name}'s latest message right from where it stopped. Do NOT repeat text that was already written; continue directly with the next sentences/paragraphs in the exact same voice and tense.`;
 
-    const nextConfig = storage.saveConfig(nextPatch);
-    syncSessionToStoryKey(nextConfig, storyKey);
-
-    const summaryBits = [
-      `Imported ${parsed.turns.length} turns from ${filename}`,
-      parsed.greetingIndex !== undefined ? `greeting #${parsed.greetingIndex}` : null,
-      parsed.statDataTurnCount > 0 ? `${parsed.statDataTurnCount} MVU snapshots` : null,
-    ].filter(Boolean);
+    const generated = await generateWithProfile(target, {
+      systemPrompt: assembled.bundle.systemMessage,
+      userPrompt: continuePrompt,
+      maxTokens: cc.maxResponseTokens,
+      temperature: cc.temperature,
+      topP: cc.topP,
+      topK: cc.topK,
+      frequencyPenalty: cc.frequencyPenalty,
+      presencePenalty: cc.presencePenalty,
+      enableWebSearch: cc.enableWebSearch,
+    });
+    const addition = generated.text.trim();
+    if (!addition) throw new Error('Model returned an empty continuation.');
+    const baseText = (lastAiTurn.displayNarrative ?? lastAiTurn.narrative).trimEnd();
+    const sep = baseText.endsWith('\n') ? '' : '\n\n';
+    storyLog.editTurn(storyKey, lastAiTurn.turnId, `${baseText}${sep}${addition}`);
 
     return {
-      content: [{ type: 'text', text: summaryBits.join(' · ') }],
-      structuredContent: buildBootstrapPayload(),
+      content: [{ type: 'text', text: `Continued Message #${lastAiTurn.index} via ${target.name}` }],
+      structuredContent: {
+        ...buildBootstrapPayload(),
+        generatedModel: generated.model,
+      },
     };
   },
 );
@@ -3392,6 +5235,126 @@ registerAppAction(
 );
 
 registerAppAction(
+  'story_app_branch_from_message',
+  {
+    title: 'Branch / Checkpoint From Specific Message',
+    description:
+      'Clones messages #0 through #N (preserving active swipes, hidden /hide states, MVU snapshots, and prompt snapshots) into a new named branch, records fork metadata on the parent message, and switches to the new branch.',
+    inputSchema: {
+      messageId: z.number().int().min(0),
+      kind: z.enum(['greeting', 'user', 'assistant']),
+      turnId: z.string().optional(),
+      branchName: z.string().max(120).optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ messageId, kind, turnId, branchName }) => {
+    const config = storage.getConfig();
+    if (!config.activeCardId) {
+      throw new Error('No active character card selected.');
+    }
+    const cardId = config.activeCardId;
+    const parentSlotId = config.activeChatSlots?.[cardId] || 'default';
+    const parentStoryKey = resolveStoryKey(cardId, parentSlotId);
+    const parentTurns = storyLog.readTurns(parentStoryKey);
+
+    let clonedTurns: StoryTurn[] = [];
+    if (kind === 'greeting') {
+      clonedTurns = [];
+    } else {
+      const idx = turnId ? parentTurns.findIndex((t) => t.turnId === turnId) : -1;
+      if (idx < 0) {
+        throw new Error(`Message turn not found for branching: ${turnId ?? `#${messageId}`}`);
+      }
+      if (kind === 'assistant') {
+        clonedTurns = parentTurns.slice(0, idx + 1).map((t) => structuredClone(t));
+      } else {
+        // Branching right at a user message: keep all prior turns plus this user message as a user-only tail
+        const prior = parentTurns.slice(0, idx).map((t) => structuredClone(t));
+        const target = parentTurns[idx];
+        const userOnlyTail: StoryTurn = {
+          turnId: target.turnId,
+          index: prior.length + 1,
+          userOnly: true,
+          userMessage: target.userMessage,
+          userName: target.userName,
+          narrative: '',
+          ...(target.userHidden ? { userHidden: true } : {}),
+          createdAt: target.createdAt,
+        };
+        clonedTurns = [...prior, userOnlyTail];
+      }
+    }
+
+    const resolvedName = (branchName ?? '').trim() || `Checkpoint #${messageId}`;
+    const { slotId: newSlotId, storyKey: newStoryKey } = storyLog.createSlot(cardId);
+    storyLog.replaceTurns(newStoryKey, clonedTurns);
+
+    // Preserve per-turn prompt snapshots & branch AI Lore Notebook on the forked branch
+    storage.copyPromptSnapshots(
+      parentStoryKey,
+      newStoryKey,
+      clonedTurns.map((t) => t.turnId),
+    );
+    storage.copyBranchLoreNotebook(parentStoryKey, newStoryKey);
+
+    // Preserve chat-scoped variables on the forked branch
+    const sharedSession = storage.getSession(DEFAULT_SESSION_ID);
+    const parentChatVars = sharedSession.scopedVariables?.chatByStoryKey?.[parentStoryKey];
+    if (parentChatVars && Object.keys(parentChatVars).length > 0) {
+      sharedSession.scopedVariables = {
+        ...(sharedSession.scopedVariables ?? {}),
+        chatByStoryKey: {
+          ...(sharedSession.scopedVariables?.chatByStoryKey ?? {}),
+          [newStoryKey]: structuredClone(parentChatVars),
+        },
+      };
+      storage.saveSession(sharedSession);
+    }
+
+    const nextActiveGreetings = { ...(config.activeGreetingIndices ?? {}) };
+    if (parentStoryKey in nextActiveGreetings) {
+      nextActiveGreetings[newStoryKey] = nextActiveGreetings[parentStoryKey];
+    }
+    const nextHiddenGreetings = { ...(config.hiddenGreetings ?? {}) };
+    if (nextHiddenGreetings[parentStoryKey]) {
+      nextHiddenGreetings[newStoryKey] = true;
+    }
+
+    const nextConfig = storage.saveConfig({
+      activeChatSlots: {
+        ...(config.activeChatSlots ?? {}),
+        [cardId]: newSlotId,
+      },
+      activeGreetingIndices: nextActiveGreetings,
+      hiddenGreetings: nextHiddenGreetings,
+      chatSlotMeta: {
+        ...(config.chatSlotMeta ?? {}),
+        [newStoryKey]: {
+          name: resolvedName,
+          parentSlotId,
+          parentStoryKey,
+          forkMessageId: messageId,
+          ...(turnId ? { forkTurnId: turnId } : {}),
+          forkKind: kind,
+          createdAt: new Date().toISOString(),
+        },
+      },
+    });
+
+    syncSessionToStoryKey(nextConfig, newStoryKey);
+    return {
+      content: [{ type: 'text', text: `Branched "${resolvedName}" from Message #${messageId}` }],
+      structuredContent: {
+        ...buildBootstrapPayload(),
+        createdSlotId: newSlotId,
+        branchName: resolvedName,
+      },
+    };
+  },
+);
+
+registerAppAction(
   'story_app_delete_chat_slot',
   {
     title: 'Delete Playthrough Chat Slot',
@@ -3414,6 +5377,8 @@ registerAppAction(
     storage.deleteChatAnalysisLorebook(storyKey);
     storage.deleteStoryAnalyzerState(storyKey);
     storage.deleteStoryTableDatabase(storyKey);
+    storage.deletePromptSnapshots(storyKey);
+    storage.deleteBranchLoreNotebook(storyKey);
     const sessionForCleanup = storage.getSession(DEFAULT_SESSION_ID);
     if (sessionForCleanup.scopedVariables) {
       let cleaned = false;
@@ -3429,12 +5394,20 @@ registerAppAction(
     }
     const currentSlot = config.activeChatSlots?.[config.activeCardId] || 'default';
     let next = config;
-    if (currentSlot === slotId) {
+    const nextMeta = config.chatSlotMeta ? { ...config.chatSlotMeta } : undefined;
+    const hadMeta = Boolean(nextMeta && storyKey in nextMeta);
+    if (nextMeta && hadMeta) delete nextMeta[storyKey];
+    if (currentSlot === slotId || hadMeta) {
       next = storage.saveConfig({
-        activeChatSlots: {
-          ...(config.activeChatSlots ?? {}),
-          [config.activeCardId]: 'default',
-        },
+        ...(currentSlot === slotId
+          ? {
+              activeChatSlots: {
+                ...(config.activeChatSlots ?? {}),
+                [config.activeCardId]: 'default',
+              },
+            }
+          : {}),
+        ...(hadMeta ? { chatSlotMeta: nextMeta } : {}),
       });
     }
     if (currentSlot === slotId) syncSessionToStoryKey(next, getActiveStoryKey(next));
@@ -3651,6 +5624,57 @@ registerAppAction(
 );
 
 registerAppAction(
+  'story_app_delete_message',
+  {
+    title: 'Delete Individual Message or Delete From Here',
+    description:
+      'Deletes a single user or assistant message (mode="single") or deletes that message and all following messages (mode="from_here"), preserving all swipes on remaining messages.',
+    inputSchema: {
+      turnId: z.string(),
+      part: z.enum(['user', 'assistant']),
+      mode: z.enum(['single', 'from_here']).optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ turnId, part, mode }) => {
+    const config = storage.getConfig();
+    const storyKey = getActiveStoryKey(config);
+    const remaining =
+      mode === 'from_here'
+        ? storyLog.deleteFromMessage(storyKey, { turnId, part })
+        : storyLog.deleteSingleMessage(storyKey, { turnId, part });
+    syncSessionToStoryKey(config, storyKey);
+    return {
+      content: [{ type: 'text', text: `Deleted message (${remaining.length} turns remaining)` }],
+      structuredContent: buildBootstrapPayload(),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_del_last_messages',
+  {
+    title: 'Delete Last N Messages (/del)',
+    description:
+      'SillyTavern /del [N] command: deletes the last N messages while leaving the preceding message and ALL of its existing < 1/N > swipes 100% intact.',
+    inputSchema: {
+      count: z.number().int().min(1).max(500).optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ count }) => {
+    const config = storage.getConfig();
+    const storyKey = getActiveStoryKey(config);
+    const { deletedCount } = storyLog.deleteLastMessages(storyKey, count ?? 1);
+    syncSessionToStoryKey(config, storyKey);
+    return {
+      content: [{ type: 'text', text: `Deleted last ${deletedCount} message(s)` }],
+      structuredContent: { ...buildBootstrapPayload(), deletedCount },
+    };
+  },
+);
+
+registerAppAction(
   'story_app_edit_turn',
   {
     title: 'Edit Story Turn Narrative',
@@ -3742,13 +5766,15 @@ registerAppAction(
     inputSchema: {
       turnId: z.string(),
       inclusive: z.boolean(),
+      /** Keep the removed AI reply as a swipe so the regenerated reply joins `< i/N >` */
+      keepAsSwipe: z.boolean().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ turnId, inclusive }) => {
+  async ({ turnId, inclusive, keepAsSwipe }) => {
     const config = storage.getConfig();
     const storyKey = getActiveStoryKey(config);
-    storyLog.rollbackToTurn(storyKey, turnId, inclusive);
+    storyLog.rollbackToTurn(storyKey, turnId, inclusive, { keepAsSwipe });
     const remainingAfterRollback = storyLog.readTurns(storyKey);
     const activeCardForRollback = config.activeCardId ? storage.getCard(config.activeCardId) : null;
     syncAnalyzerOnHistoryMutation(storage, activeCardForRollback, storyKey, remainingAfterRollback);
@@ -3804,6 +5830,36 @@ registerAppAction(
         forkReady: true,
         turnCount: turns.length,
       },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_toggle_lorebook_entry',
+  {
+    title: 'Toggle External Lorebook Entry',
+    description: 'Enable or disable a single entry inside an external World Info lorebook.',
+    inputSchema: {
+      bookId: z.string(),
+      uid: z.string().optional(),
+      entryKey: z.string().optional(),
+      enabled: z.boolean(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ bookId, uid, entryKey, enabled }) => {
+    const book = storage.getLorebook(bookId);
+    if (!book) throw new Error(`Lorebook not found: ${bookId}`);
+    const entry =
+      (entryKey !== undefined ? book.entries.find((e) => worldInfoEntryKey(e) === entryKey) : undefined) ??
+      (uid !== undefined ? book.entries.find((e) => e.uid === uid) : undefined);
+    if (entry) {
+      entry.enabled = enabled;
+      storage.saveLorebook(book);
+    }
+    return {
+      content: [{ type: 'text', text: 'lorebook entry toggled' }],
+      structuredContent: buildBootstrapPayload(),
     };
   },
 );
@@ -3930,8 +5986,28 @@ registerAppAction(
     _meta: APP_ONLY_META,
   },
   async ({ kind, id }) => {
-    const prevCardId = storage.getConfig().activeCardId;
+    const prevConfig = storage.getConfig();
+    const prevCardId = prevConfig.activeCardId;
     if (kind === 'card') {
+      // Cleanly remove all associated story logs, prompt snapshots, and branch metadata for this card
+      const slots = storyLog.listSlots(id, prevConfig.activeChatSlots?.[id] || 'default');
+      const nextMeta = prevConfig.chatSlotMeta ? { ...prevConfig.chatSlotMeta } : undefined;
+      let metaChanged = false;
+      for (const s of slots) {
+        storyLog.deleteSlot(s.storyKey);
+        storage.deletePromptSnapshots(s.storyKey);
+        storage.deleteChatAnalysisLorebook(s.storyKey);
+        storage.deleteStoryAnalyzerState(s.storyKey);
+        storage.deleteStoryTableDatabase(s.storyKey);
+        storage.deleteBranchLoreNotebook(s.storyKey);
+        if (nextMeta && s.storyKey in nextMeta) {
+          delete nextMeta[s.storyKey];
+          metaChanged = true;
+        }
+      }
+      if (metaChanged && nextMeta) {
+        storage.saveConfig({ chatSlotMeta: nextMeta });
+      }
       storage.deleteCard(id);
       if (prevCardId === id) {
         const session = storage.getSession(DEFAULT_SESSION_ID);

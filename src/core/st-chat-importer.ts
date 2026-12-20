@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import readline from 'node:readline';
 import { extractMemorySummary } from './memory-engine.js';
 import type { StoryTurn } from './types.js';
 
@@ -8,12 +10,24 @@ export interface StChatImportOptions {
   fallbackUserName?: string;
   /** Hard UTF-8 byte cap for raw JSONL input (default: 20 MiB) */
   maxBytes?: number;
+  /**
+   * SillyTavern-faithful import: every ST message keeps its own Message ID (consecutive user messages
+   * are NOT merged), `is_system` (hidden) messages are imported as hidden instead of skipped, and
+   * assistant `swipes` / `swipe_id` are preserved as swipes.
+   */
+  preserveMessageIds?: boolean;
 }
 
 export interface ImportedStChatResult {
   turns: StoryTurn[];
   greetingIndex?: number;
   skippedSystemCount: number;
+  /** Number of ST `is_system` messages imported as hidden (preserveMessageIds mode) */
+  hiddenCount?: number;
+  /** Whether the matched opening greeting (#0) was hidden in SillyTavern */
+  greetingHidden?: boolean;
+  /** Number of assistant messages that carried multiple swipes */
+  swipeMessageCount?: number;
   skippedInvalidLines: number;
   statDataTurnCount: number;
   characterName?: string;
@@ -211,7 +225,10 @@ export function parseSillyTavernChatJsonl(
   }
 
   const messages: RawStMessage[] = [];
+  const preserve = Boolean(options.preserveMessageIds);
   let skippedSystemCount = 0;
+  let hiddenCount = 0;
+  let swipeMessageCount = 0;
   for (let i = cursor; i < parsedObjects.length; i += 1) {
     const item = parsedObjects[i];
     if (typeof item.mes !== 'string') {
@@ -219,6 +236,11 @@ export function parseSillyTavernChatJsonl(
       continue;
     }
     if (item.is_system === true) {
+      if (preserve) {
+        hiddenCount += 1;
+        messages.push(item);
+        continue;
+      }
       skippedSystemCount += 1;
       continue;
     }
@@ -230,11 +252,13 @@ export function parseSillyTavernChatJsonl(
   }
 
   let greetingIndex: number | undefined;
+  let greetingHidden = false;
   let msgStart = 0;
   if (messages[0].is_user !== true) {
     const matchedGreeting = resolveOpeningGreetingIndex(messages[0], options.greetings);
     if (matchedGreeting !== undefined) {
       greetingIndex = matchedGreeting;
+      greetingHidden = messages[0].is_system === true;
       msgStart = 1;
     }
   }
@@ -246,7 +270,16 @@ export function parseSillyTavernChatJsonl(
   let pendingUserParts: string[] = [];
   let pendingUserDate: unknown;
   let pendingUserName: string | undefined;
+  let pendingUserHidden = false;
   const defaultUserName = userName ?? readUserName(options.fallbackUserName);
+
+  const stripMemory = (raw: string): { text: string; summary?: string } => {
+    const mem = extractMemorySummary(raw);
+    return {
+      text: mem.matchedTag === 'memory_summary' ? mem.strippedText : raw,
+      summary: mem.summary || undefined,
+    };
+  };
 
   const commitTurn = (userMessage: string | undefined, aiMsg: RawStMessage | null) => {
     const rawNarrative = aiMsg && typeof aiMsg.mes === 'string' ? aiMsg.mes : '';
@@ -282,6 +315,39 @@ export function parseSillyTavernChatJsonl(
         turn.statData = statData;
         statDataTurnCount += 1;
       }
+      if (preserve) {
+        if (aiMsg.is_system === true) turn.hidden = true;
+        if (Array.isArray(aiMsg.swipes) && aiMsg.swipes.length > 1) {
+          const rawSwipes = aiMsg.swipes.map((s) => (typeof s === 'string' ? s : ''));
+          const swipeId =
+            typeof aiMsg.swipe_id === 'number' && Number.isInteger(aiMsg.swipe_id)
+              ? Math.max(0, Math.min(rawSwipes.length - 1, aiMsg.swipe_id))
+              : rawSwipes.length - 1;
+          turn.swipes = rawSwipes.map((s, i) => {
+            if (i === swipeId) {
+              return {
+                narrative: turn.narrative,
+                ...(turn.memorySummary ? { memorySummary: turn.memorySummary } : {}),
+                ...(turn.thought ? { thought: turn.thought } : {}),
+                ...(turn.statData ? { statData: turn.statData } : {}),
+                createdAt,
+              };
+            }
+            const m = stripMemory(s);
+            const swipeStat = extractStatData({ ...aiMsg, swipe_id: i });
+            return {
+              narrative: m.text,
+              ...(m.summary ? { memorySummary: m.summary } : {}),
+              ...(swipeStat ? { statData: swipeStat } : {}),
+            };
+          });
+          turn.swipeId = swipeId;
+          swipeMessageCount += 1;
+        }
+      }
+    }
+    if (preserve && pendingUserHidden && userMessage !== undefined) {
+      turn.userHidden = true;
     }
 
     turns.push(turn);
@@ -293,14 +359,17 @@ export function parseSillyTavernChatJsonl(
     pendingUserParts = [];
     pendingUserDate = undefined;
     pendingUserName = undefined;
+    pendingUserHidden = false;
   };
 
   for (let i = msgStart; i < messages.length; i += 1) {
     const msg = messages[i];
     if (msg.is_user === true) {
       const name = readUserName(msg.name) ?? defaultUserName;
-      if (pendingUserParts.length > 0 && pendingUserName !== name) flushTurn(null);
+      // preserveMessageIds: each ST user message keeps its own ID (no merging)
+      if (pendingUserParts.length > 0 && (preserve || pendingUserName !== name)) flushTurn(null);
       pendingUserName = name;
+      pendingUserHidden = msg.is_system === true;
       pendingUserParts.push(typeof msg.mes === 'string' ? msg.mes : '');
       if (pendingUserDate === undefined) {
         pendingUserDate = msg.send_date;
@@ -316,6 +385,218 @@ export function parseSillyTavernChatJsonl(
     turns,
     greetingIndex,
     skippedSystemCount,
+    ...(preserve ? { hiddenCount, greetingHidden, swipeMessageCount } : {}),
+    skippedInvalidLines,
+    statDataTurnCount,
+    characterName,
+    userName,
+  };
+}
+
+/**
+ * Zero-byte-limit streaming parser for massive SillyTavern `.jsonl` chat exports (50MB–200MB+).
+ * Reads and parses the file line-by-line via `fs.createReadStream` + `readline` so huge chats
+ * never exceed Node string/V8 buffer limits or MCP payload limits.
+ */
+export async function parseSillyTavernChatJsonlStream(
+  filePath: string,
+  options: StChatImportOptions = {},
+): Promise<ImportedStChatResult> {
+  const preserve = Boolean(options.preserveMessageIds);
+  const turns: StoryTurn[] = [];
+  let seenFirstRecord = false;
+  let seenFirstMessage = false;
+  let validRecordCount = 0;
+  let messageCount = 0;
+  let skippedInvalidLines = 0;
+  let skippedSystemCount = 0;
+  let hiddenCount = 0;
+  let swipeMessageCount = 0;
+  let statDataTurnCount = 0;
+  let greetingIndex: number | undefined;
+  let greetingHidden = false;
+  let characterName: string | undefined;
+  let userName: string | undefined;
+
+  let turnIndex = 1;
+  const fallbackBaseMs = Date.now();
+  let pendingUserParts: string[] = [];
+  let pendingUserDate: unknown;
+  let pendingUserName: string | undefined;
+  let pendingUserHidden = false;
+
+  const stripMemory = (raw: string): { text: string; summary?: string } => {
+    const mem = extractMemorySummary(raw);
+    return {
+      text: mem.matchedTag === 'memory_summary' ? mem.strippedText : raw,
+      summary: mem.summary || undefined,
+    };
+  };
+
+  const commitTurn = (userMessage: string | undefined, aiMsg: RawStMessage | null) => {
+    const rawNarrative = aiMsg && typeof aiMsg.mes === 'string' ? aiMsg.mes : '';
+    const extractedMem = extractMemorySummary(rawNarrative);
+    const persistedNarrative =
+      extractedMem.matchedTag === 'memory_summary' ? extractedMem.strippedText : rawNarrative;
+    const createdAt = parseIsoTimestamp(
+      aiMsg?.send_date ?? pendingUserDate,
+      fallbackBaseMs + turnIndex,
+    );
+    const ts = new Date(createdAt).getTime();
+
+    const turn: StoryTurn = {
+      turnId: `turn-${ts}-${turnIndex}`,
+      index: turnIndex,
+      ...(userMessage !== undefined ? { userMessage } : {}),
+      ...(pendingUserName ? { userName: pendingUserName } : {}),
+      ...(aiMsg === null ? { userOnly: true } : {}),
+      narrative: persistedNarrative,
+      createdAt,
+    };
+
+    if (extractedMem.summary) {
+      turn.memorySummary = extractedMem.summary;
+    }
+    if (aiMsg) {
+      const thought = extractReasoning(aiMsg);
+      if (thought) turn.thought = thought;
+      const statData = extractStatData(aiMsg);
+      if (statData) {
+        turn.statData = statData;
+        statDataTurnCount += 1;
+      }
+      if (preserve) {
+        if (aiMsg.is_system === true) turn.hidden = true;
+        if (Array.isArray(aiMsg.swipes) && aiMsg.swipes.length > 1) {
+          const rawSwipes = aiMsg.swipes.map((s) => (typeof s === 'string' ? s : ''));
+          const swipeId =
+            typeof aiMsg.swipe_id === 'number' && Number.isInteger(aiMsg.swipe_id)
+              ? Math.max(0, Math.min(rawSwipes.length - 1, aiMsg.swipe_id))
+              : rawSwipes.length - 1;
+          turn.swipes = rawSwipes.map((s, i) => {
+            if (i === swipeId) {
+              return {
+                narrative: turn.narrative,
+                ...(turn.memorySummary ? { memorySummary: turn.memorySummary } : {}),
+                ...(turn.thought ? { thought: turn.thought } : {}),
+                ...(turn.statData ? { statData: turn.statData } : {}),
+                createdAt,
+              };
+            }
+            const m = stripMemory(s);
+            const swipeStat = extractStatData({ ...aiMsg, swipe_id: i });
+            return {
+              narrative: m.text,
+              ...(m.summary ? { memorySummary: m.summary } : {}),
+              ...(swipeStat ? { statData: swipeStat } : {}),
+            };
+          });
+          turn.swipeId = swipeId;
+          swipeMessageCount += 1;
+        }
+      }
+    }
+    if (preserve && pendingUserHidden && userMessage !== undefined) {
+      turn.userHidden = true;
+    }
+
+    turns.push(turn);
+    turnIndex += 1;
+  };
+
+  const flushTurn = (aiMsg: RawStMessage | null) => {
+    commitTurn(pendingUserParts.length > 0 ? pendingUserParts.join('\n\n') : undefined, aiMsg);
+    pendingUserParts = [];
+    pendingUserDate = undefined;
+    pendingUserName = undefined;
+    pendingUserHidden = false;
+  };
+
+  const stream = fs.createReadStream(filePath, { encoding: 'utf8', highWaterMark: 256 * 1024 });
+  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+
+  for await (const rawLine of rl) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    let obj: unknown;
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      skippedInvalidLines += 1;
+      continue;
+    }
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+      skippedInvalidLines += 1;
+      continue;
+    }
+    const item = obj as RawStMessage;
+    validRecordCount += 1;
+
+    if (!seenFirstRecord) {
+      seenFirstRecord = true;
+      if (isMetadataHeaderLine(item)) {
+        if (typeof item.character_name === 'string' && item.character_name && item.character_name !== 'unused') {
+          characterName = item.character_name;
+        }
+        const headerName = readUserName(item.user_name);
+        userName = headerName === 'unused' ? undefined : headerName;
+        continue;
+      }
+    }
+
+    if (typeof item.mes !== 'string') {
+      skippedInvalidLines += 1;
+      continue;
+    }
+    if (item.is_system === true) {
+      if (!preserve) {
+        skippedSystemCount += 1;
+        continue;
+      }
+      hiddenCount += 1;
+    }
+    messageCount += 1;
+
+    if (!seenFirstMessage) {
+      seenFirstMessage = true;
+      if (item.is_user !== true) {
+        const matchedGreeting = resolveOpeningGreetingIndex(item, options.greetings);
+        if (matchedGreeting !== undefined) {
+          greetingIndex = matchedGreeting;
+          greetingHidden = item.is_system === true;
+          continue;
+        }
+      }
+    }
+
+    const defaultUserName = userName ?? readUserName(options.fallbackUserName);
+    if (item.is_user === true) {
+      const name = readUserName(item.name) ?? defaultUserName;
+      if (pendingUserParts.length > 0 && (preserve || pendingUserName !== name)) flushTurn(null);
+      pendingUserName = name;
+      pendingUserHidden = item.is_system === true;
+      pendingUserParts.push(item.mes);
+      if (pendingUserDate === undefined) {
+        pendingUserDate = item.send_date;
+      }
+    } else {
+      flushTurn(item);
+    }
+  }
+
+  if (validRecordCount === 0) {
+    throw new Error('No valid JSONL records found. Please select a SillyTavern .jsonl chat export.');
+  }
+  if (messageCount === 0) {
+    throw new Error('No chat messages found in this SillyTavern JSONL file.');
+  }
+  if (pendingUserParts.length > 0) flushTurn(null);
+
+  return {
+    turns,
+    greetingIndex,
+    skippedSystemCount,
+    ...(preserve ? { hiddenCount, greetingHidden, swipeMessageCount } : {}),
     skippedInvalidLines,
     statDataTurnCount,
     characterName,

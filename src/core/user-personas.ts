@@ -29,14 +29,14 @@ export function activePersonaSignature(config: TavernConfig): string | undefined
 
 export function changeUserPersona(config: TavernConfig, change: UserPersonaChange, revision?: string) {
   const library = readUserPersonas(config);
-  if (revision !== personaRevision(library)) throw new Error('玩家列表已更新，请刷新后再试');
+  if (revision !== personaRevision(library)) throw new Error('Persona list changed; please refresh and retry');
   let { profiles, activeId } = library;
   if (change.type !== 'create' && !profiles.some(p => p.id === change.id)) {
-    throw new Error('此人设已不存在');
+    throw new Error('This persona no longer exists');
   }
   if (change.type === 'create' || change.type === 'edit') {
     const name = change.name.trim();
-    if (!name) throw new Error('玩家称呼不能为空');
+    if (!name) throw new Error('Persona name cannot be empty');
     const profile = { name, description: change.description };
     if (change.type === 'create') {
       activeId = randomUUID();
@@ -47,11 +47,11 @@ export function changeUserPersona(config: TavernConfig, change: UserPersonaChang
   } else if (change.type === 'activate') {
     activeId = change.id;
   } else {
-    if (change.id === activeId) throw new Error('请先切换到其他人设，再删除当前玩家');
+    if (change.id === activeId) throw new Error('Switch to another persona before deleting the active one');
     profiles = profiles.filter(p => p.id !== change.id);
   }
   const active = profiles.find(p => p.id === activeId);
-  if (!active) throw new Error('当前玩家不存在，请刷新后再试');
+  if (!active) throw new Error('Active persona not found; please refresh and retry');
   return {
     userPersonas: { activeId, profiles },
     userName: active.name,

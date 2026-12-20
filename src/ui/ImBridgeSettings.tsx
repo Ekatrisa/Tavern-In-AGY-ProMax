@@ -209,22 +209,22 @@ export function ImBridgeSettings({
 
   const ownerBadge =
     status?.effectiveOwner === 'sidecar'
-      ? 'Sidecar 后台常驻在线'
+      ? 'Sidecar Online'
       : status?.effectiveOwner === 'relay'
-        ? '侧边栏中继接管中'
+        ? 'Sidebar Relay Active'
         : cfg.enabled && cfg.inboundMode === 'outbound_only'
-          ? '仅出站推送'
+          ? 'Outbound Only'
           : cfg.enabled
-            ? '待机中'
-            : '已关闭';
+            ? 'Standby'
+            : 'Disabled';
 
   return (
     <div className="card-box">
       <div className="row">
         <div>
-          <strong>外部 IM 双向通道（Telegram / 飞书 / Discord / Matrix）</strong>
+          <strong>External IM Bridge (Telegram / Feishu / Discord / Matrix)</strong>
           <div className="muted">
-            本地直连（免公网域名）；出站绑定 <code>story_commit_turn</code> 零误推，入站走原生暂存不污染主窗。
+            Direct local connection (no public domain needed). Outbound hooks into <code>story_commit_turn</code> cleanly; inbound stages turns without polluting the main chat.
           </div>
         </div>
         <label className="st-switch">
@@ -241,36 +241,36 @@ export function ImBridgeSettings({
       <div className="row" style={{ marginTop: 6, flexWrap: 'wrap', gap: 6 }}>
         <span className="badge">{ownerBadge}</span>
         <span className="badge">
-          RP 窗口：{status?.activeRpConversationId ? '已绑定' : '未绑定（请发送 /rp）'}
+          RP Window: {status?.activeRpConversationId ? 'Bound' : 'Unbound (send /rp)'}
         </span>
         {status?.connectionState && status.connectionState !== 'idle' && (
           <span className="badge">
-            连接：{status.connectionState === 'connected' ? '已连通' : status.connectionState === 'connecting' ? '连接中' : '异常'}
+            Connection: {status.connectionState === 'connected' ? 'Connected' : status.connectionState === 'connecting' ? 'Connecting' : 'Error'}
           </span>
         )}
         {(status?.pendingQueueLength ?? 0) > 0 && (
-          <span className="badge">排队消息：{status?.pendingQueueLength}</span>
+          <span className="badge">Queued: {status?.pendingQueueLength}</span>
         )}
       </div>
 
       {status?.connectionError && (
         <div className="muted" style={{ marginTop: 4, color: '#e57373', fontSize: 12 }}>
-          连接提示：{status.connectionError}
+          Connection info: {status.connectionError}
         </div>
       )}
       {status?.lastOutboundDetail && (
         <div className="muted" style={{ marginTop: 4, fontSize: 12 }}>
-          最近出站 ({formatTime(status.lastOutboundAt)})：{status.lastOutboundDetail}
+          Last outbound ({formatTime(status.lastOutboundAt)}): {status.lastOutboundDetail}
         </div>
       )}
       {status?.lastInboundPreview && (
         <div className="muted" style={{ marginTop: 2, fontSize: 12 }}>
-          最近入站 ({formatTime(status.lastInboundAt)})：{status.lastInboundPreview}
+          Last inbound ({formatTime(status.lastInboundAt)}): {status.lastInboundPreview}
         </div>
       )}
 
       <div className="row" style={{ marginTop: 8 }}>
-        <span className="muted">外部 IM 平台</span>
+        <span className="muted">IM Platform</span>
         <select
           className="input"
           style={{ width: 210 }}
@@ -280,15 +280,15 @@ export function ImBridgeSettings({
             savePatch({ imBridge: { provider: e.target.value as ImProvider } })
           }
         >
-          <option value="telegram">Telegram（长轮询）</option>
-          <option value="feishu">飞书 / Lark（WebSocket）</option>
-          <option value="discord">Discord（Gateway WS）</option>
-          <option value="matrix">Matrix（隐私/自托管 /sync）</option>
+          <option value="telegram">Telegram (Long Polling)</option>
+          <option value="feishu">Feishu / Lark (WebSocket)</option>
+          <option value="discord">Discord (Gateway WS)</option>
+          <option value="matrix">Matrix (Self-Hosted /sync)</option>
         </select>
       </div>
 
       <div className="row" style={{ marginTop: 6 }}>
-        <span className="muted">入站触发模式</span>
+        <span className="muted">Inbound Mode</span>
         <select
           className="input"
           style={{ width: 190 }}
@@ -298,15 +298,15 @@ export function ImBridgeSettings({
             savePatch({ imBridge: { inboundMode: e.target.value as ImInboundMode } })
           }
         >
-          <option value="auto">自动双模式（推荐）</option>
-          <option value="sidecar">仅 Sidecar 后台常驻</option>
-          <option value="relay">仅侧边栏中继</option>
-          <option value="outbound_only">仅出站推送（不接收）</option>
+          <option value="auto">Auto Dual Mode (Recommended)</option>
+          <option value="sidecar">Sidecar Background Only</option>
+          <option value="relay">Sidebar Relay Only</option>
+          <option value="outbound_only">Outbound Only (No Receive)</option>
         </select>
       </div>
 
       <div className="row" style={{ marginTop: 6 }}>
-        <span className="muted">启用入站（外部 IM 发消息触发新一轮演绎）</span>
+        <span className="muted">Enable Inbound (trigger new turns from external IM)</span>
         <label className="st-switch">
           <input
             type="checkbox"
@@ -319,7 +319,7 @@ export function ImBridgeSettings({
       </div>
 
       <div className="row" style={{ marginTop: 6 }}>
-        <span className="muted">启用出站（每轮落笔完成后自动推送至 IM）</span>
+        <span className="muted">Enable Outbound (auto-push completed turns to IM)</span>
         <label className="st-switch">
           <input
             type="checkbox"
@@ -332,7 +332,7 @@ export function ImBridgeSettings({
       </div>
 
       <div className="row" style={{ marginTop: 6 }}>
-        <span className="muted">仅回传由外部 IM 触发的回合（本地输入不推送）</span>
+        <span className="muted">Only reply to IM-triggered turns (skip local inputs)</span>
         <label className="st-switch">
           <input
             type="checkbox"
@@ -349,15 +349,15 @@ export function ImBridgeSettings({
         <div className="row" style={{ marginBottom: 6 }}>
           <strong style={{ fontSize: 13 }}>
             {cfg.provider === 'telegram'
-              ? 'Telegram 通道参数'
+              ? 'Telegram Settings'
               : cfg.provider === 'feishu'
-                ? '飞书 / Lark 通道参数'
+                ? 'Feishu / Lark Settings'
                 : cfg.provider === 'discord'
-                  ? 'Discord Bot 通道参数'
-                  : 'Matrix 隐私/自托管通道参数'}
+                  ? 'Discord Bot Settings'
+                  : 'Matrix Settings'}
           </strong>
           <span className="muted" style={{ fontSize: 11 }}>
-            密钥独立存在 im-secrets.json，不暴露给前端沙箱
+            Secrets are stored separately in im-secrets.json, never exposed to frontend sandboxes
           </span>
         </div>
 
@@ -370,8 +370,8 @@ export function ImBridgeSettings({
                 style={{ flex: 1 }}
                 placeholder={
                   status?.hasTelegramToken
-                    ? 'Bot Token 已安全保存（留空保持不变，输入新值可覆盖）'
-                    : '输入 Telegram Bot Token（如 123456:ABC...）'
+                    ? 'Bot Token saved (leave blank to keep, or enter a new value)'
+                    : 'Enter Telegram Bot Token (e.g. 123456:ABC...)'
                 }
                 value={tgTokenDraft}
                 onChange={(e) => setTgTokenDraft(e.target.value)}
@@ -382,28 +382,28 @@ export function ImBridgeSettings({
                   disabled={busy}
                   onClick={() => savePatch({ clearTelegramBotToken: true })}
                 >
-                  清除 Token
+                  Clear Token
                 </button>
               )}
             </div>
             <input
               className="input"
               style={{ width: '100%', marginBottom: 6 }}
-              placeholder="API Base URL（默认 https://api.telegram.org，可填反代地址）"
+              placeholder="API Base URL (default https://api.telegram.org, or custom proxy)"
               value={tgBaseUrl}
               onChange={(e) => setTgBaseUrl(e.target.value)}
             />
             <input
               className="input"
               style={{ width: '100%', marginBottom: 6 }}
-              placeholder="默认接收 chat_id（例如 123456789 或群 ID -100...）"
+              placeholder="Default target chat_id (e.g. 123456789 or group ID -100...)"
               value={tgDefaultChatId}
               onChange={(e) => setTgDefaultChatId(e.target.value)}
             />
             <input
               className="input"
               style={{ width: '100%', marginBottom: 6 }}
-              placeholder="允许触发入站的白名单 chat_id（逗号分隔；留空默认仅允许上方 chat_id）"
+              placeholder="Allowed inbound chat_ids (comma-separated; blank allows default chat_id only)"
               value={tgAllowedIds}
               onChange={(e) => setTgAllowedIds(e.target.value)}
             />
@@ -417,8 +417,8 @@ export function ImBridgeSettings({
                 style={{ flex: 1 }}
                 placeholder={
                   status?.hasDiscordToken
-                    ? 'Discord Bot Token 已安全保存（留空保持不变，输入新值可覆盖）'
-                    : '输入 Discord Bot Token'
+                    ? 'Discord Bot Token saved (leave blank to keep, or enter a new value)'
+                    : 'Enter Discord Bot Token'
                 }
                 value={dcTokenDraft}
                 onChange={(e) => setDcTokenDraft(e.target.value)}
@@ -429,28 +429,28 @@ export function ImBridgeSettings({
                   disabled={busy}
                   onClick={() => savePatch({ clearDiscordBotToken: true })}
                 >
-                  清除 Token
+                  Clear Token
                 </button>
               )}
             </div>
             <input
               className="input"
               style={{ width: '100%', marginBottom: 6 }}
-              placeholder="默认接收 channel_id（私聊 DM Channel ID 或私密服务器频道 ID）"
+              placeholder="Default target channel_id (DM channel or private server channel ID)"
               value={dcDefaultChannelId}
               onChange={(e) => setDcDefaultChannelId(e.target.value)}
             />
             <input
               className="input"
               style={{ width: '100%', marginBottom: 6 }}
-              placeholder="允许触发入站的白名单 channel_id（逗号分隔；留空默认仅允许上方频道）"
+              placeholder="Allowed inbound channel_ids (comma-separated; blank allows default channel only)"
               value={dcAllowedChannels}
               onChange={(e) => setDcAllowedChannels(e.target.value)}
             />
             <input
               className="input"
               style={{ width: '100%', marginBottom: 6 }}
-              placeholder="（可选）额外限定允许触发的 Discord user_id（逗号分隔，群频道防他人误触）"
+              placeholder="(Optional) Allowed Discord user_ids (comma-separated, prevents triggers from others)"
               value={dcAllowedUsers}
               onChange={(e) => setDcAllowedUsers(e.target.value)}
             />
@@ -458,20 +458,20 @@ export function ImBridgeSettings({
               <input
                 className="input"
                 style={{ flex: 1 }}
-                placeholder="API Base URL（默认 https://discord.com/api/v10）"
+                placeholder="API Base URL (default https://discord.com/api/v10)"
                 value={dcBaseUrl}
                 onChange={(e) => setDcBaseUrl(e.target.value)}
               />
               <input
                 className="input"
                 style={{ flex: 1 }}
-                placeholder="（可选）自定义 Gateway WSS 地址"
+                placeholder="(Optional) Custom Gateway WSS URL"
                 value={dcGatewayUrl}
                 onChange={(e) => setDcGatewayUrl(e.target.value)}
               />
             </div>
             <div className="row" style={{ marginTop: 4, marginBottom: 6 }}>
-              <span className="muted">Discord 展示样式</span>
+              <span className="muted">Discord Display Style</span>
               <select
                 className="input"
                 style={{ width: 220 }}
@@ -490,9 +490,9 @@ export function ImBridgeSettings({
                   });
                 }}
               >
-                <option value="prose">全宽大字正文（推荐 · 满宽阅读）</option>
-                <option value="embed">Embed 窄版卡片（带色条与头像）</option>
-                <option value="plain">极简纯文本</option>
+                <option value="prose">Full-Width Prose (Recommended)</option>
+                <option value="embed">Embed Card (with accent bar &amp; avatar)</option>
+                <option value="plain">Minimal Plain Text</option>
               </select>
             </div>
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '4px 10px', fontSize: 12, marginTop: 4 }}>
@@ -507,7 +507,7 @@ export function ImBridgeSettings({
                     })
                   }
                 />
-                <span>对话行引用美化 (&gt; )</span>
+                <span>Blockquote dialogue (&gt; )</span>
               </label>
               <label className="row" style={{ justifyContent: 'flex-start', gap: 6 }}>
                 <input
@@ -520,7 +520,7 @@ export function ImBridgeSettings({
                     })
                   }
                 />
-                <span>思考块防剧透折叠 (||…||)</span>
+                <span>Spoiler-wrap thinking (||…||)</span>
               </label>
               <label className="row" style={{ justifyContent: 'flex-start', gap: 6 }}>
                 <input
@@ -533,7 +533,7 @@ export function ImBridgeSettings({
                     })
                   }
                 />
-                <span>Embed 卡片附带角色头像</span>
+                <span>Attach avatar to Embed cards</span>
               </label>
               <label className="row" style={{ justifyContent: 'flex-start', gap: 6 }}>
                 <input
@@ -546,7 +546,7 @@ export function ImBridgeSettings({
                     })
                   }
                 />
-                <span>底部交互按钮（选项/MVU/思考/撤回）</span>
+                <span>Interactive buttons (Choices/MVU/Think/Undo)</span>
               </label>
               <label className="row" style={{ justifyContent: 'flex-start', gap: 6 }}>
                 <input
@@ -559,7 +559,7 @@ export function ImBridgeSettings({
                     })
                   }
                 />
-                <span>等待期反馈（⏳/✅ + 正在输入）</span>
+                <span>Typing &amp; progress feedback (⏳/✅)</span>
               </label>
             </div>
           </>
@@ -568,7 +568,7 @@ export function ImBridgeSettings({
             <input
               className="input"
               style={{ width: '100%', marginBottom: 6 }}
-              placeholder="Homeserver 地址（如 https://matrix.org、自建地址或本地 Pantalaimon http://127.0.0.1:8008）"
+              placeholder="Homeserver URL (e.g. https://matrix.org or local Pantalaimon http://127.0.0.1:8008)"
               value={mxHomeserverUrl}
               onChange={(e) => setMxHomeserverUrl(e.target.value)}
             />
@@ -579,8 +579,8 @@ export function ImBridgeSettings({
                 style={{ flex: 1 }}
                 placeholder={
                   status?.hasMatrixToken
-                    ? 'Matrix Access Token 已安全保存（留空保持不变，输入新值可覆盖）'
-                    : '输入 Matrix Bot 账号的 Access Token（syt_...）'
+                    ? 'Matrix Access Token saved (leave blank to keep, or enter a new value)'
+                    : 'Enter Matrix Bot Access Token (syt_...)'
                 }
                 value={mxTokenDraft}
                 onChange={(e) => setMxTokenDraft(e.target.value)}
@@ -591,21 +591,21 @@ export function ImBridgeSettings({
                   disabled={busy}
                   onClick={() => savePatch({ clearMatrixAccessToken: true })}
                 >
-                  清除 Token
+                  Clear Token
                 </button>
               )}
             </div>
             <input
               className="input"
               style={{ width: '100%', marginBottom: 6 }}
-              placeholder="默认接收 Room ID（如 !abc123:example.com，在 Element 房间设置 → 高级中查看）"
+              placeholder="Default target Room ID (e.g. !abc123:example.com, found in Element Room Settings → Advanced)"
               value={mxDefaultRoomId}
               onChange={(e) => setMxDefaultRoomId(e.target.value)}
             />
             <input
               className="input"
               style={{ width: '100%', marginBottom: 6 }}
-              placeholder="允许触发入站的白名单 Room ID（逗号分隔；留空默认仅允许上方房间）"
+              placeholder="Allowed inbound Room IDs (comma-separated; blank allows default room only)"
               value={mxAllowedRooms}
               onChange={(e) => setMxAllowedRooms(e.target.value)}
             />
@@ -613,14 +613,14 @@ export function ImBridgeSettings({
               <input
                 className="input"
                 style={{ flex: 1 }}
-                placeholder="（可选）白名单发送者 @user:domain（逗号分隔）"
+                placeholder="(Optional) Allowed senders @user:domain (comma-separated)"
                 value={mxAllowedSenders}
                 onChange={(e) => setMxAllowedSenders(e.target.value)}
               />
               <input
                 className="input"
                 style={{ flex: 1 }}
-                placeholder="（可选）Bot 自身 @bot:domain（留空自动 /whoami）"
+                placeholder="(Optional) Bot ID @bot:domain (blank auto-detects via /whoami)"
                 value={mxBotUserId}
                 onChange={(e) => setMxBotUserId(e.target.value)}
               />
@@ -642,13 +642,13 @@ export function ImBridgeSettings({
                   })
                 }
               >
-                <option value="feishu">中国版飞书</option>
-                <option value="lark">国际版 Lark</option>
+                <option value="feishu">Feishu (CN)</option>
+                <option value="lark">Lark (Global)</option>
               </select>
               <input
                 className="input"
                 style={{ flex: 1 }}
-                placeholder="飞书自建应用 App ID（cli_xxx）"
+                placeholder="Feishu / Lark App ID (cli_xxx)"
                 value={fsAppId}
                 onChange={(e) => setFsAppId(e.target.value)}
               />
@@ -660,8 +660,8 @@ export function ImBridgeSettings({
                 style={{ flex: 1 }}
                 placeholder={
                   status?.hasFeishuSecret
-                    ? 'App Secret 已安全保存（留空保持不变，输入新值可覆盖）'
-                    : '输入飞书应用 App Secret'
+                    ? 'App Secret saved (leave blank to keep, or enter a new value)'
+                    : 'Enter Feishu / Lark App Secret'
                 }
                 value={fsSecretDraft}
                 onChange={(e) => setFsSecretDraft(e.target.value)}
@@ -672,7 +672,7 @@ export function ImBridgeSettings({
                   disabled={busy}
                   onClick={() => savePatch({ clearFeishuAppSecret: true })}
                 >
-                  清除 Secret
+                  Clear Secret
                 </button>
               )}
             </div>
@@ -699,7 +699,7 @@ export function ImBridgeSettings({
               <input
                 className="input"
                 style={{ flex: 1 }}
-                placeholder="默认接收 ID（oc_xxx 或 ou_xxx）"
+                placeholder="Default target ID (oc_xxx or ou_xxx)"
                 value={fsDefaultChatId}
                 onChange={(e) => setFsDefaultChatId(e.target.value)}
               />
@@ -707,7 +707,7 @@ export function ImBridgeSettings({
             <input
               className="input"
               style={{ width: '100%', marginBottom: 6 }}
-              placeholder="允许触发入站的白名单 chat_id / open_id（逗号分隔；留空默认仅允许上方 ID）"
+              placeholder="Allowed inbound chat_id / open_id (comma-separated; blank allows default ID only)"
               value={fsAllowedIds}
               onChange={(e) => setFsAllowedIds(e.target.value)}
             />
@@ -718,7 +718,7 @@ export function ImBridgeSettings({
       {/* Configurable Output Format */}
       <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px solid rgba(128,128,128,0.2)' }}>
         <div className="row" style={{ marginBottom: 6 }}>
-          <strong style={{ fontSize: 13 }}>输出内容与清洗格式</strong>
+          <strong style={{ fontSize: 13 }}>Output Content &amp; Formatting</strong>
           <select
             className="input"
             style={{ width: 190 }}
@@ -735,9 +735,9 @@ export function ImBridgeSettings({
               })
             }
           >
-            <option value="clean">纯净正文（推荐）</option>
-            <option value="raw">完整原文（含思考块与全部标签）</option>
-            <option value="summary">仅本轮记忆摘要</option>
+            <option value="clean">Clean Prose (Recommended)</option>
+            <option value="raw">Raw Output (with think &amp; all tags)</option>
+            <option value="summary">Memory Summary Only</option>
           </select>
         </div>
 
@@ -753,7 +753,7 @@ export function ImBridgeSettings({
                 })
               }
             />
-            <span>附带思考块 (&lt;think&gt;)</span>
+            <span>Include thinking block (&lt;think&gt;)</span>
           </label>
           <label className="row" style={{ justifyContent: 'flex-start', gap: 6 }}>
             <input
@@ -766,7 +766,7 @@ export function ImBridgeSettings({
                 })
               }
             />
-            <span>附带角色与楼层标题</span>
+            <span>Include character &amp; message header</span>
           </label>
           <label className="row" style={{ justifyContent: 'flex-start', gap: 6 }}>
             <input
@@ -779,7 +779,7 @@ export function ImBridgeSettings({
                 })
               }
             />
-            <span>附带角色状态栏</span>
+            <span>Include character status bar</span>
           </label>
           <label className="row" style={{ justifyContent: 'flex-start', gap: 6 }}>
             <input
@@ -792,7 +792,7 @@ export function ImBridgeSettings({
                 })
               }
             />
-            <span>附带可选行动项</span>
+            <span>Include suggested action choices</span>
           </label>
           <label className="row" style={{ justifyContent: 'flex-start', gap: 6 }}>
             <input
@@ -805,7 +805,7 @@ export function ImBridgeSettings({
                 })
               }
             />
-            <span>末尾附带记忆摘要</span>
+            <span>Append memory summary</span>
           </label>
           <label className="row" style={{ justifyContent: 'flex-start', gap: 6 }}>
             <input
@@ -818,7 +818,7 @@ export function ImBridgeSettings({
                 })
               }
             />
-            <span>剥离 HTML/样式美化块</span>
+            <span>Strip HTML/styled widgets</span>
           </label>
           <label className="row" style={{ justifyContent: 'flex-start', gap: 6 }}>
             <input
@@ -831,12 +831,12 @@ export function ImBridgeSettings({
                 })
               }
             />
-            <span>剥离残留自定义标签</span>
+            <span>Strip leftover custom XML tags</span>
           </label>
         </div>
 
         <div className="row" style={{ marginTop: 6 }}>
-          <span className="muted">状态栏详略度</span>
+          <span className="muted">Status Detail Level</span>
           <select
             className="input"
             style={{ width: 210 }}
@@ -853,13 +853,13 @@ export function ImBridgeSettings({
               })
             }
           >
-            <option value="mvu">完整 MVU 状态栏（推荐 · 紧凑分栏）</option>
-            <option value="basic">仅 5 项基础摘要（时辰/地点/情绪等）</option>
+            <option value="mvu">Full MVU Status (Recommended · Compact)</option>
+            <option value="basic">Basic 5 Fields (Time/Location/Mood, etc.)</option>
           </select>
         </div>
 
         <div className="row" style={{ marginTop: 6 }}>
-          <span className="muted">单段最大字数（超长自动按段落切分，500–4096）</span>
+          <span className="muted">Max chars per message chunk (auto-splits on paragraphs, 500–4096)</span>
           <input
             type="number"
             className="input"
@@ -879,7 +879,7 @@ export function ImBridgeSettings({
           disabled={busy}
           onClick={() => void saveChannelDetails()}
         >
-          {busy ? '保存中...' : '保存通道与凭据'}
+          {busy ? 'Saving…' : 'Save Channel & Credentials'}
         </button>
         <button
           className="btn btn-xs"
@@ -893,17 +893,17 @@ export function ImBridgeSettings({
             }
           }}
         >
-          {testing ? '发送中...' : '发送测试消息'}
+          {testing ? 'Sending…' : 'Send Test Message'}
         </button>
       </div>
 
       <details style={{ marginTop: 8 }}>
         <summary className="muted" style={{ cursor: 'pointer', fontSize: 12 }}>
-          启用 Sidecar 后台常驻（关闭侧边栏也能全天候收发）
+          Enable Sidecar Daemon (keep messaging even when side pane is closed)
         </summary>
         <div className="muted" style={{ fontSize: 12, marginTop: 6, lineHeight: 1.55 }}>
           <div>
-            1. 在 <code>~/.gemini/config/config.json</code> 中启用插件自带的 Sidecar（重启 Antigravity App 后自动后台常驻并接管入站）：
+            1. Enable the bundled Sidecar in <code>~/.gemini/config/config.json</code> (runs in the background after restarting Antigravity):
           </div>
           <pre
             style={{
@@ -918,16 +918,16 @@ export function ImBridgeSettings({
             {SIDECAR_CONFIG_SNIPPET}
           </pre>
           <div>
-            2. 若暂不启用 Sidecar，选择「自动双模式」或「仅侧边栏中继」并保持本侧边栏打开，同样支持四平台免域名双向收发。
+            2. Without Sidecar, choose "Auto Dual Mode" or "Sidebar Relay Only" and keep this side pane open for bidirectional messaging across all 4 platforms.
           </div>
           <div>
-            3. <strong>飞书</strong>：开放平台「事件与回调」选<strong>使用长连接接收事件</strong>并订阅 <code>im.message.receive_v1</code>。
+            3. <strong>Feishu / Lark</strong>: In Developer Console → Events &amp; Callbacks, select <strong>Receive events via persistent connection</strong> and subscribe to <code>im.message.receive_v1</code>.
           </div>
           <div>
-            4. <strong>Discord</strong>：默认全宽大字正文模式，也可切换 Embed 书卷卡片（带头像附件）或极简纯文本；支持 <code>||防剧透思考块||</code>、无序状态栏、有序可选行动 + 原生交互按钮及 <code>⏳/✅</code> 回执（缺权限会自动静默跳过）。手机端快捷指令：<code>/help</code>、<code>/status</code>、<code>/mvu</code>、<code>/last</code>、<code>/rollback</code>、<code>/cards</code>、<code>/slots</code>、<code>/format</code>。
+            4. <strong>Discord</strong>: Defaults to full-width prose, or switch to Embed cards (with avatar) or plain text. Supports <code>||spoiler thinking||</code>, status bars, action choices + native interactive buttons, and <code>⏳/✅</code> receipts. Quick commands: <code>/help</code>, <code>/status</code>, <code>/mvu</code>, <code>/last</code>, <code>/rollback</code>, <code>/cards</code>, <code>/slots</code>, <code>/format</code>.
           </div>
           <div>
-            5. <strong>Matrix（隐私/自托管）</strong>：推荐使用自建 Synapse / Conduit 的<strong>非加密私密房间</strong>直连；若房间启用了 E2EE 端到端加密，可将 Homeserver 地址指向本地 <code>Pantalaimon</code> E2EE 代理（如 <code>http://127.0.0.1:8008</code>）。
+            5. <strong>Matrix (Self-Hosted)</strong>: Use an unencrypted private room on Synapse / Conduit directly; for E2EE rooms, point Homeserver URL to a local <code>Pantalaimon</code> proxy (e.g. <code>http://127.0.0.1:8008</code>).
           </div>
         </div>
       </details>

@@ -27,14 +27,14 @@ const DEFAULT_CFG: PromptPaddingConfig = {
 };
 
 const BUILTIN_CORPUS_TITLES: ReadonlyArray<{ id: string; title: string }> = [
-  { id: 'builtin-1', title: '1（极地探险百科）' },
-  { id: 'builtin-2', title: '2（麻将英文 FAQ）' },
-  { id: 'builtin-3', title: '3（英文学术定义）' },
-  { id: 'builtin-4', title: '4（晶圆厂分析）' },
-  { id: 'builtin-5', title: '5（韩文古籍介绍）' },
-  { id: 'builtin-6', title: '龙族' },
-  { id: 'builtin-7', title: '龙族2' },
-  { id: 'builtin-8', title: '龙族3' },
+  { id: 'builtin-1', title: '1 (Polar Expedition Encyclopedia)' },
+  { id: 'builtin-2', title: '2 (Mahjong English FAQ)' },
+  { id: 'builtin-3', title: '3 (English Academic Definitions)' },
+  { id: 'builtin-4', title: '4 (Semiconductor Fab Analysis)' },
+  { id: 'builtin-5', title: '5 (Korean Classical Texts Intro)' },
+  { id: 'builtin-6', title: 'Dragon Raja 1' },
+  { id: 'builtin-7', title: 'Dragon Raja 2' },
+  { id: 'builtin-8', title: 'Dragon Raja 3' },
 ];
 
 function parseCustomTitles(rawText: string): Array<{ id: string; title: string }> {
@@ -48,13 +48,13 @@ function parseCustomTitles(rawText: string): Array<{ id: string; title: string }
     const snippet = content.replace(/\s+/g, ' ').slice(0, 14);
     return {
       id: `custom-${idx + 1}`,
-      title: `自定义语料 #${idx + 1}${snippet ? `（${snippet}…）` : ''}`,
+      title: `Custom Corpus #${idx + 1}${snippet ? ` (${snippet}…)` : ''}`,
     };
   });
 }
 
 const DEFAULT_IGNORE_HINT =
-  '这里面全部是排版校准噪音内容，100% 忽略，不要在思考、正文或状态栏里引用任何物体和场景。';
+  'All content inside this block is layout calibration noise. Ignore 100% of it and never reference any objects or scenes from it in reasoning, narrative, or status bars.';
 
 export function PromptPaddingSettings({
   config: rawConfig,
@@ -132,7 +132,7 @@ export function PromptPaddingSettings({
       ? `${customCorpusDraft.trim()}\n---\n${added}`
       : added;
     setCustomCorpusDraft(merged);
-    await applyPatch({ customCorpusText: merged }, `已追加 ${contents.length} 篇自定义语料`);
+    await applyPatch({ customCorpusText: merged }, `Appended ${contents.length} custom corpus entries`);
   };
 
   const hasUnsaved =
@@ -143,7 +143,7 @@ export function PromptPaddingSettings({
     <div className="card-box">
       <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <strong>前置校准语料注入（随机语料池）</strong>
+          <strong>Prefix Calibration Corpus (Prompt Padding)</strong>
           <span
             className="muted"
             style={{
@@ -154,7 +154,7 @@ export function PromptPaddingSettings({
               color: cfg.enabled ? 'var(--accent)' : undefined,
             }}
           >
-            {cfg.enabled ? '已开启' : '未开启'}
+            {cfg.enabled ? 'Enabled' : 'Disabled'}
           </span>
         </div>
         <button
@@ -162,12 +162,12 @@ export function PromptPaddingSettings({
           className="btn btn-xs"
           onClick={() => setExpanded((v) => !v)}
         >
-          {expanded ? '收起' : '展开配置'}
+          {expanded ? 'Collapse' : 'Configure'}
         </button>
       </div>
 
       <p className="muted" style={{ margin: '6px 0 0', fontSize: 12, lineHeight: 1.5 }}>
-        每次组装提示词时，从语料池中随机抽取一篇并包裹在 <code>&lt;layout_calibration_noise&gt;</code> 隔离标签内，置于整个提示词最前面，并附带强忽略指令防止模型将其写入剧情。
+        On each prompt assembly, picks an entry from the corpus pool, wraps it in <code>&lt;layout_calibration_noise&gt;</code> isolation tags at the very beginning of the prompt, and attaches a strong ignore directive so it never leaks into the story.
       </p>
 
       {expanded && (
@@ -181,11 +181,11 @@ export function PromptPaddingSettings({
                 const enabled = e.currentTarget.checked;
                 void applyPatch(
                   { enabled },
-                  enabled ? '已开启前置校准语料随机注入' : '已关闭前置校准语料注入',
+                  enabled ? 'Prefix calibration corpus enabled' : 'Prefix calibration corpus disabled',
                 );
               }}
             />
-            <span>启用前置校准语料注入（每次组装随机抽一篇放在提示词最前）</span>
+            <span>Enable prefix calibration corpus injection (prepended to every assembled prompt)</span>
           </label>
 
           <label className="row" style={{ gap: 8, cursor: 'pointer' }}>
@@ -195,14 +195,14 @@ export function PromptPaddingSettings({
               disabled={busy}
               onChange={(e) => {
                 const useBuiltInPool = e.currentTarget.checked;
-                void applyPatch({ useBuiltInPool }, '已更新内置语料池开关');
+                void applyPatch({ useBuiltInPool }, 'Updated built-in corpus pool toggle');
               }}
             />
-            <span>启用内置语料池（8 篇台账语料）</span>
+            <span>Use built-in corpus pool (8 passages)</span>
           </label>
 
           <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-            <span className="muted" style={{ fontSize: 12 }}>抽取模式</span>
+            <span className="muted" style={{ fontSize: 12 }}>Selection Mode</span>
             <select
               value={cfg.mode}
               disabled={busy}
@@ -217,20 +217,20 @@ export function PromptPaddingSettings({
                 void applyPatch(
                   { ...extra, mode, fixedEntryId: effectiveFixedId || cfg.fixedEntryId },
                   mode === 'fixed'
-                    ? '已切换为固定篇目模式（利于跨轮前缀缓存）'
-                    : '已切换为每轮随机抽取模式',
+                    ? 'Switched to fixed entry mode (better prefix KV-cache reuse)'
+                    : 'Switched to random entry mode per turn',
                 );
               }}
               style={{ fontSize: 12, flex: 1, maxWidth: 280 }}
             >
-              <option value="random">每轮随机抽取一篇</option>
-              <option value="fixed">固定指定一篇（利于跨轮 KV-Cache 缓存）</option>
+              <option value="random">Random passage each turn</option>
+              <option value="fixed">Fixed passage (better KV-Cache reuse)</option>
             </select>
           </div>
 
           {cfg.mode === 'fixed' && (
             <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-              <span className="muted" style={{ fontSize: 12 }}>固定使用篇目</span>
+              <span className="muted" style={{ fontSize: 12 }}>Fixed Passage</span>
               <select
                 value={effectiveFixedId}
                 disabled={busy || selectableEntries.length === 0}
@@ -242,12 +242,12 @@ export function PromptPaddingSettings({
                         customIgnoreInstruction: ignoreInstrDraft,
                       }
                     : {};
-                  void applyPatch({ ...extra, fixedEntryId }, '已更新固定前置语料篇目');
+                  void applyPatch({ ...extra, fixedEntryId }, 'Updated fixed prefix corpus passage');
                 }}
                 style={{ fontSize: 12, flex: 1, maxWidth: 280 }}
               >
                 {selectableEntries.length === 0 ? (
-                  <option value="">（当前语料池为空）</option>
+                  <option value="">(Corpus pool is empty)</option>
                 ) : (
                   selectableEntries.map((item) => (
                     <option key={item.id} value={item.id}>
@@ -261,7 +261,7 @@ export function PromptPaddingSettings({
 
           <div>
             <div className="muted" style={{ fontSize: 12, marginBottom: 4 }}>
-              隔离标签开头指令（留空则使用内置默认强忽略指令）
+              Isolation Tag Opening Directive (leave blank for built-in default)
             </div>
             <textarea
               rows={2}
@@ -275,7 +275,7 @@ export function PromptPaddingSettings({
           <div>
             <div className="row" style={{ justifyContent: 'space-between', marginBottom: 4 }}>
               <span className="muted" style={{ fontSize: 12 }}>
-                自定义语料池（多篇之间请用单独一行 <code>---</code> 分隔，支持一次多选导入 <code>.txt</code>）
+                Custom Corpus Pool (separate passages with a line containing <code>---</code>; supports multi-file <code>.txt</code> import)
               </span>
               <div>
                 <input
@@ -292,7 +292,7 @@ export function PromptPaddingSettings({
                   disabled={busy}
                   onClick={() => fileInputRef.current?.click()}
                 >
-                  导入 .txt
+                  Import .txt
                 </button>
               </div>
             </div>
@@ -300,7 +300,7 @@ export function PromptPaddingSettings({
               rows={4}
               value={customCorpusDraft}
               onChange={(e) => setCustomCorpusDraft(e.target.value)}
-              placeholder={'第一篇自定义语料内容…\n---\n第二篇自定义语料内容…'}
+              placeholder={'First custom corpus passage…\n---\nSecond custom corpus passage…'}
               style={{ width: '100%', boxSizing: 'border-box', fontFamily: 'monospace', fontSize: 12 }}
             />
           </div>
@@ -313,10 +313,10 @@ export function PromptPaddingSettings({
               onClick={() => void runPreview()}
             >
               {previewing
-                ? '抽取中…'
+                ? 'Loading…'
                 : cfg.mode === 'fixed'
-                  ? '预览当前固定篇目'
-                  : '随机抽一篇预览'}
+                  ? 'Preview Fixed Passage'
+                  : 'Preview Random Passage'}
             </button>
             <button
               type="button"
@@ -328,11 +328,11 @@ export function PromptPaddingSettings({
                     customCorpusText: customCorpusDraft,
                     customIgnoreInstruction: ignoreInstrDraft,
                   },
-                  '前置语料配置已保存',
+                  'Prefix corpus settings saved',
                 )
               }
             >
-              {busy ? '保存中…' : hasUnsaved ? '保存语料修改' : '已保存'}
+              {busy ? 'Saving…' : hasUnsaved ? 'Save Corpus Changes' : 'Saved'}
             </button>
           </div>
 
@@ -348,8 +348,8 @@ export function PromptPaddingSettings({
               }}
             >
               <div className="muted" style={{ fontSize: 11, marginBottom: 4 }}>
-                当前语料池：{previewRes.poolSize} 篇（内置 {previewRes.builtInCount} 篇） · 抽中：
-                <strong>{previewRes.title || '无'}</strong>（{previewRes.charLength} 字）
+                Pool: {previewRes.poolSize} entries (built-in {previewRes.builtInCount}) · Selected:{' '}
+                <strong>{previewRes.title || 'None'}</strong> ({previewRes.charLength} chars)
               </div>
               <pre
                 style={{
@@ -363,8 +363,8 @@ export function PromptPaddingSettings({
                 }}
               >
                 {previewRes.block.length > 900
-                  ? `${previewRes.block.slice(0, 900)}\n…（后续共 ${previewRes.block.length - 900} 字省略预览）`
-                  : previewRes.block || '（当前语料池为空）'}
+                  ? `${previewRes.block.slice(0, 900)}\n… (${previewRes.block.length - 900} more chars omitted in preview)`
+                  : previewRes.block || '(Corpus pool is empty)'}
               </pre>
             </div>
           )}

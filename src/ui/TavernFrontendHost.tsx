@@ -112,7 +112,7 @@ export function TavernFrontendHost({
         if (parsed) onSendSlashOrMessage(parsed);
         else {
           console.warn('[TavernFrontendHost] Unsupported slash command:', msg.cmd);
-          setHostLog(`未支持的斜杠命令：${msg.cmd}`);
+          setHostLog(`Unsupported slash command: ${msg.cmd}`);
         }
       } else if (msg.type === 'tavern:updateStat' && msg.statData && typeof msg.statData === 'object') {
         onUpdateStatData(msg.statData as Record<string, unknown>, msg.scope);
@@ -156,7 +156,7 @@ export function TavernFrontendHost({
           }
         };
         if (!onMutateMessages) {
-          reply(ops.map(() => ({ ok: false, reason: '宿主暂不支持楼层写回' })));
+          reply(ops.map(() => ({ ok: false, reason: 'Host does not support message writeback yet' })));
         } else if (ops.length === 0) {
           reply([]);
         } else {
@@ -166,10 +166,10 @@ export function TavernFrontendHost({
         }
       } else if (msg.type === 'tavern:scriptError' && typeof msg.message === 'string') {
         const name = typeof msg.scriptName === 'string' ? msg.scriptName : 'script';
-        setHostLog(`脚本异常 [${name}]：${msg.message}`);
+        setHostLog(`Script error [${name}]: ${msg.message}`);
         onScriptError?.(name, msg.message);
       } else if (msg.type === 'tavern:toast' && typeof msg.text === 'string' && msg.text.trim()) {
-        setHostLog(`卡片提示：${msg.text.trim()}`);
+        setHostLog(`Card notice: ${msg.text.trim()}`);
       }
     };
     window.addEventListener('message', onMessage);
@@ -233,16 +233,16 @@ export function TavernFrontendHost({
   return (
     <div className="card-box">
       <div className="row">
-        <strong>角色卡调试</strong>
+        <strong>Character Card Debug</strong>
       </div>
 
       {frontend.htmlTemplates.length > 0 && (
         <>
-          <div className="muted">状态栏随正文楼层显示。这里可以单独预览卡片模板。</div>
+          <div className="muted">Status widgets render inline with chat messages. You can preview card templates standalone here.</div>
           <div className="row">
             <select
               className="input"
-              aria-label="预览模板"
+              aria-label="Preview template"
               value={selectedTemplateIdx}
               onChange={(e) => {
                 setSelectedTemplateIdx(Number(e.target.value));
@@ -265,7 +265,7 @@ export function TavernFrontendHost({
                 setHostLog('');
               }}
             >
-              {previewOpen ? '刷新预览' : '打开预览'}
+              {previewOpen ? 'Refresh Preview' : 'Open Preview'}
             </button>
             {previewOpen && (
               <button
@@ -275,7 +275,7 @@ export function TavernFrontendHost({
                   setHostLog('');
                 }}
               >
-                关闭预览
+                Close Preview
               </button>
             )}
           </div>
@@ -285,18 +285,18 @@ export function TavernFrontendHost({
       {frontend.helperScripts.length > 0 && (
         <div className="row">
           <details className="muted">
-            <summary>{helperRuntimeReady ? '后台常驻沙箱运行中' : '后台常驻沙箱初始化中'}（{frontend.helperScripts.length} 个脚本）</summary>
-            {frontend.helperScripts.map((s) => s.name).join('、')}
+            <summary>{helperRuntimeReady ? 'Background sandbox running' : 'Background sandbox initializing'} ({frontend.helperScripts.length} scripts)</summary>
+            {frontend.helperScripts.map((s) => s.name).join(', ')}
           </details>
           {onRestartHelperRuntime && (
             <button
               className="btn"
               onClick={() => {
                 onRestartHelperRuntime();
-                setHostLog('已请求重启后台脚本');
+                setHostLog('Requested background script restart');
               }}
             >
-              重启后台脚本
+              Restart Background Scripts
             </button>
           )}
         </div>
@@ -304,7 +304,7 @@ export function TavernFrontendHost({
 
       {hostLog && <div className="muted">{hostLog}</div>}
       {previewOpen && sampleFloor && (
-        <div className="muted">此模板在开场白隐藏。这里用当前变量预览第 1 楼。</div>
+        <div className="muted">This template is hidden on the greeting message. Previewing message #1 with current variables instead.</div>
       )}
 
       {previewOpen && srcDoc && (

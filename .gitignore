@@ -2,17 +2,43 @@
 node_modules/
 dist/
 coverage/
+.vite/
 *.tsbuildinfo
+*.tmp
+tmp/
+temp/
 
-# Local runtime data & user private presets/cards
+# Secrets, Environment & Credentials (NEVER commit)
+.env
+.env.*
+!.env.example
+im-secrets.json
+*secrets*.json
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Local runtime data & personal user assets (cards, presets, lorebooks, chats)
 data/
+plugin/data/
 .tavern-data/
+/cards/
+/presets/
+/lorebooks/
+/sessions/
+/lore-notebooks/
+/prompt-snapshots/
+/story-logs/
+/exports/
+TavernInAGY_Exports/
+*.jsonl
+*.chara.png
+*.local.json
 卡片参考/
 预设参考/
 插件参考/
 我即浪潮-*.json
-*.chara.png
-*.local.json
 
 # Local WorkBuddy workspace state (memory logs, session data)
 .workbuddy/

@@ -59,7 +59,7 @@ function HistoricalFloor({ turnId, loadSnapshot, ...floor }: StoryFloorProps) {
             setAttempt(current => current + 1);
           }}
         >
-          重试读取本楼变量
+          Retry Loading Floor Variables
         </button>
       )}
     </>

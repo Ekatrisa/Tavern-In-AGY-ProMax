@@ -19,11 +19,11 @@ export async function readWorldbook(app: App, target: WorldbookTarget, format: '
     const page = result.structuredContent as { found?: boolean; entries?: SandboxWorldbookEntry[]; chunk?: string; next?: number | null; revision?: string } | undefined;
     if (!page?.found) return null;
     if (format === 'helper' && offset === 0 && Array.isArray(page.entries)) return { value: page.entries, revision: '' };
-    if (typeof page.chunk !== 'string' || !page.revision || (revision && revision !== page.revision)) throw new Error('世界书分页不完整或已变更');
+    if (typeof page.chunk !== 'string' || !page.revision || (revision && revision !== page.revision)) throw new Error('World Info pagination incomplete or modified');
     revision = page.revision;
     parts.push(page.chunk);
     if (page.next === null) break;
-    if (!page.chunk.length || page.next !== offset + page.chunk.length) throw new Error('世界书分页位置无效');
+    if (!page.chunk.length || page.next !== offset + page.chunk.length) throw new Error('Invalid World Info pagination offset');
     offset = page.next;
   }
   return { value: JSON.parse(parts.join('')) as NativeWorldInfo | SandboxWorldbookEntry[], revision };
@@ -45,9 +45,9 @@ export function createWorldInfoFetch(original: typeof fetch, read: (name: string
     const signal = init?.signal ?? request?.signal;
     signal?.throwIfAborted();
     const body = init?.body != null ? await new Response(init.body).json() : await request?.clone().json();
-    if (!body || typeof body.name !== 'string') return Response.json({ error: '缺少世界书名称' }, { status: 400 });
+    if (!body || typeof body.name !== 'string') return Response.json({ error: 'Missing World Info name' }, { status: 400 });
     const value = await read(body.name);
     signal?.throwIfAborted();
-    return value ? Response.json(value) : Response.json({ error: '找不到世界书' }, { status: 404 });
+    return value ? Response.json(value) : Response.json({ error: 'World Info not found' }, { status: 404 });
   };
 }
