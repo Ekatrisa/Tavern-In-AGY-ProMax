@@ -351,6 +351,7 @@ interface BootstrapData {
   chatSlots?: ChatSlotSummary[];
   activeChatSlot?: string;
   activeChatLorebookIds?: string[];
+  directorTurnBusy?: boolean;
   storyRevision?: string;
   globalRegexScripts?: RegexSummary[];
   globalRegexRevision?: string;
@@ -752,7 +753,13 @@ export function AppView() {
             };
           }),
         }));
-        setPendingSend(null);
+        const latestNotifiedId = sc.storyTurns?.[sc.storyTurns.length - 1]?.turnId ?? null;
+        if (
+          sc.directorTurnBusy === false ||
+          (latestNotifiedId && latestNotifiedId !== pendingBaseLastTurnIdRef.current)
+        ) {
+          setPendingSend(null);
+        }
         setStatusMsg('Story and MVU state synced');
       }
     };
@@ -839,8 +846,9 @@ export function AppView() {
   }, [data?.storyTurns?.[data.storyTurns.length - 1]?.turnId, pendingSend, tab]);
 
   // Adaptive auto-poll while waiting for a reply (2.5s for first 3 min, then 5s up to 20 min)
+  const backendTurnBusy = Boolean(data?.directorTurnBusy);
   useEffect(() => {
-    if (!pendingSend) return;
+    if (!pendingSend && !backendTurnBusy) return;
     let cancelled = false;
     const startedAt = Date.now();
     const MAX_POLL_MS = 20 * 60 * 1000;
@@ -851,6 +859,7 @@ export function AppView() {
       if (cancelled) return;
       if (Date.now() - startedAt > MAX_POLL_MS) {
         setPendingSend(null);
+        setData((prev) => (prev ? { ...prev, directorTurnBusy: false } : prev));
         setStatusMsg('Sync timed out. If the reply finished on the left, click Refresh in the top right.');
         return;
       }
@@ -858,7 +867,7 @@ export function AppView() {
       if (app) {
         try {
           const res = await callAppTool(app, 'story_app_bootstrap', knownStoryRevision ? { knownStoryRevision } : {});
-          const sc = res?.structuredContent as BootstrapData | undefined;
+          const sc = res?.structuredContent as (BootstrapData & { storyUnchanged?: boolean }) | undefined;
           if (!cancelled && sc && sc.config) {
             knownStoryRevision = sc.storyRevision;
             const turns = sc.storyTurns ?? [];
@@ -870,6 +879,13 @@ export function AppView() {
               setStatusMsg(`Auto-synced Message #${latestTurn.index}`);
               return;
             }
+            if (!pendingSend && sc.directorTurnBusy === false) {
+              setData(sc);
+              return;
+            }
+          } else if (!cancelled && sc?.storyUnchanged && !pendingSend && !sc.directorTurnBusy) {
+            setData((prev) => (prev ? { ...prev, directorTurnBusy: false } : prev));
+            return;
           }
         } catch {
           // ignore transient poll errors
@@ -889,7 +905,7 @@ export function AppView() {
     };
     // Keep this wait's initial revision; a render or manual refresh must not reset its timeout.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pendingSend]);
+  }, [pendingSend, backendTurnBusy]);
 
   // Sidebar Relay loop: refreshes relay heartbeat and receives queued external IM inbound messages
   // whenever Sidecar is offline (in 'auto' or 'relay' inbound mode).
@@ -993,9 +1009,9 @@ export function AppView() {
         }
         const latestId = sc.storyTurns?.[sc.storyTurns.length - 1]?.turnId ?? null;
         if (
-          name === 'story_app_bootstrap' ||
           name === 'story_app_rollback_turn' ||
-          (latestId && latestId !== pendingBaseLastTurnIdRef.current)
+          (latestId && latestId !== pendingBaseLastTurnIdRef.current) ||
+          (name === 'story_app_bootstrap' && sc.directorTurnBusy === false)
         ) {
           setPendingSend(null);
         }
@@ -3437,16 +3453,29 @@ export function AppView() {
               {data.statBeforePreview ? 'Settlement Previewed' : 'Preview Settlement'}
             </button>
           )}
-          <button
-            className="btn btn-xs"
-            onClick={() => {
-              if (tab === 'personas') setPersonaRefresh(n => n + 1);
-              void callTool('story_app_bootstrap', {});
-            }}
-            title="Manually sync latest story messages and state"
-          >
-            Refresh
-          </button>
+          {Boolean(pendingSend) || impersonating || continuing || Boolean(data.directorTurnBusy) ? (
+            <button
+              type="button"
+              className="btn btn-xs"
+              disabled
+              aria-busy="true"
+              style={{ opacity: 0.72, cursor: 'default', pointerEvents: 'none' }}
+              title="Story turn in progress — auto-syncs automatically when finished"
+            >
+              Writing...
+            </button>
+          ) : (
+            <button
+              className="btn btn-xs"
+              onClick={() => {
+                if (tab === 'personas') setPersonaRefresh(n => n + 1);
+                void callTool('story_app_bootstrap', {});
+              }}
+              title="Manually sync latest story messages and state"
+            >
+              Refresh
+            </button>
+          )}
           <button
             className={`btn btn-xs ${data.config.enabled ? '' : 'btn-primary'}`}
             onClick={() =>
@@ -4162,7 +4191,7 @@ export function AppView() {
                   {pendingSend}
                 </div>
                 <div className="story-paper">
-                  <div className="muted">🕯️ {activeCard?.name ?? 'Character'} is writing… (if the reply finished in the main chat, click Refresh above)</div>
+                  <div className="muted">🕯️ {activeCard?.name ?? 'Character'} is writing… (auto-syncs automatically when finished)</div>
                   <button className="btn btn-xs" type="button" onClick={() => void restorePendingInput()}>
                     {submissionIdRef.current ? 'Cancel & Restore Input' : 'Stop Waiting'}
                   </button>

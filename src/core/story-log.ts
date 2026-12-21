@@ -931,9 +931,10 @@ export class StoryLogStore {
 
     if (selectedBlocks.length === 0) return '';
     selectedBlocks.reverse();
+    // Static header (no per-turn turn-count number) so Chat History remains 100% append-only for KV prefix caching
     const header = [
-      `[Resumed Story Branch · Last ${selectedBlocks.length} Turns]`,
-      'Continue seamlessly from the exact edited/rolled-back story state below:',
+      '[Resumed Story Branch]',
+      'Continue seamlessly from the exact story state below:',
     ];
     return [...header, ...selectedBlocks].join('\n');
   }

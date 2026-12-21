@@ -127,7 +127,8 @@ describe('StoryLogStore (JSONL story log & rollback)', () => {
     const fullResume = store.formatForForkResume(allTurns, 'Char', 'User', {
       maxContextTokens: 150_000,
     });
-    expect(fullResume).toContain('Last 45 Turns');
+    expect(fullResume).toContain('[Resumed Story Branch]');
+    expect(fullResume).not.toContain('Last 45 Turns');
     expect(fullResume).toContain('Turn 1 (Char)');
     expect(fullResume).toContain('Turn 45 (Char)');
 

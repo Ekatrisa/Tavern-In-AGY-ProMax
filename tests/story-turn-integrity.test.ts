@@ -200,4 +200,34 @@ describe('turn and save integrity across the host hooks', () => {
     expect((await call('story_app_im_poll_inbox',{takeMessage:true})).message?.text).toBe('第二句话');
     expect(popNextReadyInboundMessage(storage)).toBeNull();
   });
+
+  it('never marks an in-flight turn stale on UI Refresh or tab reads, while editing a message invalidates it', async () => {
+    // 1) Seed an initial turn so we can test editing later
+    const initial = await call('story_commit_turn', { narrative: 'First reply.' });
+    const firstTurnId = initial.committedTurn.turnId as string;
+
+    // 2) Dispatch an in-flight turn
+    const inFlightTurnId = hookTurnId(pre('Second user action'));
+    expect(inFlightTurnId).toBeDefined();
+
+    // 3) Simulate clicking Refresh (story_app_bootstrap) & switching tabs (personas / token report) mid-generation
+    const boot1 = await call('story_app_bootstrap');
+    expect(boot1.directorTurnBusy).toBe(true);
+    await call('story_app_user_personas');
+    await call('story_app_token_report');
+    const boot2 = await call('story_app_bootstrap');
+    expect(boot2.directorTurnBusy).toBe(true);
+
+    // 4) In-flight turn MUST still commit cleanly!
+    const committed = await call('story_commit_turn', { turnId: inFlightTurnId, narrative: 'Second reply.' });
+    expect(committed.committedTurn.narrative).toBe('Second reply.');
+    const bootAfter = await call('story_app_bootstrap');
+    expect(bootAfter.directorTurnBusy).toBe(false);
+
+    // 5) Dispatch a 3rd turn, then actually edit a message -> MUST invalidate the 3rd in-flight turn
+    const thirdTurnId = hookTurnId(pre('Third user action'));
+    expect(thirdTurnId).toBeDefined();
+    await call('story_app_edit_turn', { turnId: firstTurnId, narrative: 'Edited first reply.' });
+    expect((await tool('story_commit_turn', { turnId: thirdTurnId, narrative: 'Stale after edit' })).isError).toBe(true);
+  });
 });

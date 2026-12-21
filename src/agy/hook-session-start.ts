@@ -1,6 +1,10 @@
 import { isDirectMain } from './is-direct-main.js';
 import { activePersonaSignature, readTurnPersona } from '../core/user-personas.js';
-import { formatTurnHandoff, formatWriterDispatch } from '../core/story-turn-handoff.js';
+import {
+  extractWriterDispatchTurnId,
+  formatTurnHandoff,
+  isStaticWriterDispatch,
+} from '../core/story-turn-handoff.js';
 import { TavernStorage } from '../core/storage.js';
 import {
   assembleSessionStart,
@@ -142,7 +146,7 @@ export function handleSessionStart(
     const isWriterBootText = (t?: string) =>
       Boolean(
         t &&
-          (t.startsWith('[Tavern RP dispatch:') || t.includes('story_commit_turn')) &&
+          (isStaticWriterDispatch(t) || Boolean(extractWriterDispatchTurnId(t)) || t.includes('story_commit_turn')) &&
           !isAnalyzerSubagentPromptText(t),
       );
     const explicitWriterBoot =
@@ -195,17 +199,13 @@ export function handleSessionStart(
     const rootId = payload.rootConversationId;
     const originId = shared.directorOriginConversationId;
     const id = shared.lastIssuedCommitId;
-    const hasMarker = payload.lastUserInput?.startsWith('[Tavern RP dispatch: ');
+    const trimmedInput = payload.lastUserInput?.trim() ?? '';
+    const markerTurnId = extractWriterDispatchTurnId(trimmedInput);
+    const isStaticDispatch = isStaticWriterDispatch(trimmedInput);
     // Real modern host metadata must match this dispatch's root and distinguish the child.
     // A marked call from an earlier round is rejected, never retagged with the current ID.
     if (rootId && originId && (rootId !== originId || convId === rootId)) return {};
-    const trimmedInput = payload.lastUserInput?.trim();
-    const matchesCurrentDispatch =
-      typeof id === 'string' &&
-      id.length > 0 &&
-      (trimmedInput === formatWriterDispatch(id, 'mcp_tool') ||
-        trimmedInput === formatWriterDispatch(id, 'plain_text_stop_hook'));
-    if (hasMarker && !matchesCurrentDispatch) return {};
+    if (markerTurnId && markerTurnId !== id) return {};
     if (session.isWriterSubagent) return {};
     pendingDirectorInput = shared.pendingDirectorInput!;
     const dispatchedPersona = pendingDirectorInput === shared.lastUserInputForCommit
@@ -216,7 +216,7 @@ export function handleSessionStart(
         session.stopHookTurnId = turnId;
         session.stopHookCommittedTurnId = undefined;
       }
-      if (turnId && rootId && rootId === originId && convId !== rootId && hasMarker) {
+      if (turnId && rootId && rootId === originId && convId !== rootId && (isStaticDispatch || Boolean(markerTurnId))) {
         session.writerTurnBinding = { turnId, rootConversationId: rootId };
         hostBoundWriter = true;
       }
@@ -460,14 +460,16 @@ export function handleSessionStart(
   const plainTextStopMode =
     (config.writerCommitMode ?? 'plain_text_stop_hook') === 'plain_text_stop_hook' &&
     Boolean(session.isWriterSubagent);
-  // Plain-text Stop-hook delivery rules are already stated once concisely in `[Story Panel Delivery]`;
-  // only classic `mcp_tool` mode appends a turnId handoff line.
-  const handoff =
-    !plainTextStopMode && turnId
-      ? hostBoundWriter
+  // Place any per-turn dispatch/delivery metadata strictly at the VERY END of systemMessage
+  // (after Chat History, Current Turn Input, and [Story Panel Delivery]) so Token #0..Chat History
+  // remains 100% static for Gemini KV Prefix Caching.
+  const handoff = !turnId
+    ? ''
+    : plainTextStopMode
+      ? `[Tavern RP dispatch: ${turnId}]`
+      : hostBoundWriter
         ? `The host normally attaches this turn ID. Omit it on the first tool call. Only if the hook was unavailable and this exact turn is still active, use its fixed fallback: ${turnId}. Do not retry a stale reply.`
-        : formatTurnHandoff(turnId)
-      : '';
+        : formatTurnHandoff(turnId);
   const systemMessage = [bundle.systemMessage, handoff].filter(Boolean).join('\n\n');
   const chunks = splitIntoInjectChunks(systemMessage, 20480);
   if (chunks.length === 0) {

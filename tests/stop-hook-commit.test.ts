@@ -75,7 +75,7 @@ describe('plain-text Stop hook auto-commit', () => {
     ).toEqual({});
   });
 
-  it('commits full plain-text reply from transcript_full.jsonl on first Stop, requests 1-line receipt, and stops cleanly on second Stop', async () => {
+  it('commits full plain-text reply from transcript_full.jsonl on first Stop, terminates immediately with zero 2nd LLM turn, and keeps KV prefix static', async () => {
     const { dir, storage } = createTempStorage();
     const rootConvId = 'director-main-conv';
     const childConvId = 'writer-child-conv';
@@ -94,6 +94,8 @@ describe('plain-text Stop hook auto-commit', () => {
     const dispatchMatch = routerMsg.match(/Prompt=("[^"]+")/);
     expect(dispatchMatch).toBeTruthy();
     const dispatchPrompt = JSON.parse(dispatchMatch![1]) as string;
+    // KV Prefix Cache invariant: writer Prompt at Token #0 MUST NOT contain per-turn UUID!
+    expect(dispatchPrompt).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
 
     // Boot writer subagent via SessionStart
     const startRes = handleSessionStart(
@@ -110,6 +112,9 @@ describe('plain-text Stop hook auto-commit', () => {
     expect(injectedAll).not.toContain('Plain-Text Stop-Hook Delivery Mode Active');
     expect(injectedAll).not.toContain('[Response Length Limit]');
     expect(injectedAll).not.toContain('Wrap your brief internal');
+    // Per-turn dispatch UUID is placed strictly at the VERY END of SessionStart systemMessage
+    const activeTurnId = storage.getSession('default').lastIssuedCommitId!;
+    expect(injectedAll.trimEnd().endsWith(`[Tavern RP dispatch: ${activeTurnId}]`)).toBe(true);
 
     // Simulate compact transcript.jsonl (truncated) alongside full transcript_full.jsonl
     const logDir = path.join(dir, 'logs');
@@ -140,7 +145,7 @@ describe('plain-text Stop hook auto-commit', () => {
       'utf8',
     );
 
-    // 1st Stop: auto-commits full prose from transcript_full.jsonl and asks for 1-line receipt
+    // 1st Stop: auto-commits full prose from transcript_full.jsonl and terminates immediately (no wasted 2nd LLM turn)
     const stop1 = await handleStopHook(
       {
         conversationId: childConvId,
@@ -151,8 +156,7 @@ describe('plain-text Stop hook auto-commit', () => {
       },
       storage,
     );
-    expect(stop1.decision).toBe('continue');
-    expect(stop1.reason).toContain('✦ Message #1 • Committed to Tavern');
+    expect(stop1).toEqual({});
 
     const storyLog = new StoryLogStore(storage.rootDir);
     const storyKey = resolveStoryKey('card-stop-test', 'default');
@@ -276,8 +280,7 @@ describe('plain-text Stop hook auto-commit', () => {
       },
       storage,
     );
-    expect(stopRes.decision).toBe('continue');
-    expect(stopRes.reason).toContain('✦ Message #1 • Committed to Tavern');
+    expect(stopRes).toEqual({});
 
     const storyLog = new StoryLogStore(storage.rootDir);
     const turns = storyLog.readTurns(resolveStoryKey('card-stop-test', 'default'));
@@ -319,7 +322,7 @@ describe('plain-text Stop hook auto-commit', () => {
       },
       storage,
     );
-    expect(stopRes2.decision).toBe('continue');
+    expect(stopRes2).toEqual({});
     const turnsAfter2 = storyLog.readTurns(resolveStoryKey('card-stop-test', 'default'));
     expect(turnsAfter2).toHaveLength(2);
     expect(turnsAfter2[1].narrative).toBe('Quiet moonlight fills the study.');

@@ -812,7 +812,7 @@ export function assembleSessionStart(params: {
         cc.enableWebSearch
           ? '2. Plain-Text Stop-Hook Delivery + Web Search: Do NOT call `story_commit_turn` or any file, edit, or terminal tools. You may ONLY call `search_web` when broad canon/arc verification is genuinely needed.'
           : '2. Plain-Text Stop-Hook Delivery (Zero-Tool Mode): Do NOT call `story_commit_turn`, `search_web`, or any other tool.',
-        `3. Output the complete story turn${outputTagsClause} directly as normal plain-text assistant output. A local Stop hook will automatically commit your reply to Tavern and prompt you for a 1-line receipt; when prompted, reply with only that exact line without repeating prose or calling tools.`,
+        `3. Output the complete story turn${outputTagsClause} directly as normal plain-text assistant output and end your turn immediately. A local Stop hook will automatically commit your reply to Tavern.`,
       ].join('\n')
     : [
         '[Story Panel Delivery]',

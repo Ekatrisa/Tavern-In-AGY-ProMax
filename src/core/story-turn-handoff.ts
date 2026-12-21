@@ -31,10 +31,34 @@ export function clearTurnHandoff(session: SessionRuntime): void {
   session.directorCommittedAt = undefined;
 }
 
-// This identifies the parent's invocation, not a secret or a user credential.
+export const STATIC_WRITER_DISPATCH_STOP_HOOK =
+  'Begin the turn. Output the complete story prose directly as plain text without calling any tools (including story_commit_turn); the local Stop hook will commit it automatically.';
+
+export const STATIC_WRITER_DISPATCH_MCP =
+  'Begin the turn and submit the complete output via story_commit_turn.';
+
+export const WRITER_DISPATCH_MARKER_RE = /\[Tavern RP dispatch:\s*([0-9a-f-]{36})\]/i;
+
+/**
+ * 100% static writer dispatch prompt (ZERO per-turn UUID, turn number, or timestamp at Token #0)
+ * so Gemini's KV Prefix Cache stays 95%+ hot from Token #0 through the end of Chat History.
+ */
+export function formatStaticWriterDispatch(mode: WriterCommitMode = 'plain_text_stop_hook'): string {
+  return mode === 'plain_text_stop_hook' ? STATIC_WRITER_DISPATCH_STOP_HOOK : STATIC_WRITER_DISPATCH_MCP;
+}
+
+export function isStaticWriterDispatch(text?: string): boolean {
+  const trimmed = (text ?? '').trim();
+  return trimmed === STATIC_WRITER_DISPATCH_STOP_HOOK || trimmed === STATIC_WRITER_DISPATCH_MCP;
+}
+
+export function extractWriterDispatchTurnId(text?: string): string | undefined {
+  const m = WRITER_DISPATCH_MARKER_RE.exec((text ?? '').trim());
+  return m?.[1];
+}
+
+// Legacy/explicit turn-tagged variant: keeps the static instruction first and places
+// the per-turn dispatch tag strictly at the END (never at Token #0).
 export function formatWriterDispatch(turnId: string, mode: WriterCommitMode = 'mcp_tool'): string {
-  if (mode === 'plain_text_stop_hook') {
-    return `[Tavern RP dispatch: ${turnId}] Begin the turn. Output the complete story prose directly as plain text without calling any tools (including story_commit_turn); the local Stop hook will commit it automatically.`;
-  }
-  return `[Tavern RP dispatch: ${turnId}] Begin the turn and submit the complete output via story_commit_turn.`;
+  return `${formatStaticWriterDispatch(mode)}\n[Tavern RP dispatch: ${turnId}]`;
 }

@@ -56,6 +56,7 @@ import {
   buildSanitizedImBridgeStatus,
   dispatchImTurnOutput,
   ImRelayManager,
+  isDirectorBusy,
   popNextReadyInboundMessage,
   sendImTestMessage,
 } from './im-dispatcher.js';
@@ -545,6 +546,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
       uiStudio: resolveUiStudioConfig(config.uiStudio),
     },
     branchLoreNotebook: opts?.slimForPanelOpen ? { content: '' } : storage.getBranchLoreNotebook(storyKey),
+    directorTurnBusy: opts?.slimForPanelOpen ? false : isDirectorBusy(storage),
     activeChatLorebookIds: config.chatLorebookIds?.[storyKey] ?? [],
     cards: cards.map((c) => {
       const isActiveCard = c.id === config.activeCardId;
@@ -1266,7 +1268,8 @@ registerAppAction(
   },
   async ({ knownStoryRevision }) => {
     if (knownStoryRevision && knownStoryRevision === getActiveStoryRevision(storage.getConfig()).revision) {
-      return { content: [], structuredContent: { storyUnchanged: true } };
+      const busy = isDirectorBusy(storage);
+      return { content: [], structuredContent: busy ? { storyUnchanged: true, directorTurnBusy: true } : { storyUnchanged: true } };
     }
     return {
       content: [{ type: 'text', text: 'ok' }],
@@ -5701,6 +5704,11 @@ registerAppAction(
     if (userMessage !== undefined) {
       storyLog.editTurnUserMessage(storyKey, turnId, userMessage);
     }
+    // Editing committed chat history genuinely invalidates any in-flight generation for this branch
+    const sessionAfterEdit = storage.getSession(DEFAULT_SESSION_ID);
+    sessionAfterEdit.storyContextEpoch = (sessionAfterEdit.storyContextEpoch ?? 0) + 1;
+    clearTurnHandoff(sessionAfterEdit);
+    storage.saveSession(sessionAfterEdit);
     return {
       content: [{ type: 'text', text: 'turn edited' }],
       structuredContent: buildBootstrapPayload(),

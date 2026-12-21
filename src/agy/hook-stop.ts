@@ -122,13 +122,9 @@ export async function handleStopHook(
   session.stopHookCommittedTurnId = boundTurnId ?? committed.turn.turnId;
   storage.saveSession(session);
 
-  const floorReceipt = `✦ Message #${committed.turn.index} • Committed to Tavern${committed.analyzerNotice}`;
-  return {
-    decision: 'continue',
-    reason:
-      `This turn has been automatically saved by the local Stop hook (Message #${committed.turn.index}). ` +
-      `Do NOT call any tools and do NOT repeat the prose. Reply with ONLY this single line and finish immediately:\n${floorReceipt}`,
-  };
+  // Commit succeeded — allow the story-writer subagent to terminate immediately
+  // without wasting a 2nd LLM round-trip for a 1-line receipt.
+  return {};
 }
 
 async function main(): Promise<void> {
