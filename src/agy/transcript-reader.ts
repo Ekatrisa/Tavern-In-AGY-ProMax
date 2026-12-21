@@ -176,6 +176,78 @@ function resolveFullTranscriptPath(transcriptPath: string): string {
   return transcriptPath;
 }
 
+function extractNativeThoughtFromRecord(obj: Record<string, unknown>): string | undefined {
+  const thoughtParts: string[] = [];
+  const directKeys = [
+    'thinking',
+    'thought',
+    'thought_summary',
+    'thoughtSummary',
+    'reasoning',
+    'reasoning_content',
+    'reasoningContent',
+  ];
+  for (const key of directKeys) {
+    const val = obj[key];
+    if (typeof val === 'string' && val.trim().length > 0) {
+      thoughtParts.push(val.trim());
+    } else if (Array.isArray(val)) {
+      for (const item of val) {
+        if (typeof item === 'string' && item.trim().length > 0) {
+          thoughtParts.push(item.trim());
+        } else if (item && typeof item === 'object') {
+          const rec = item as Record<string, unknown>;
+          const txt = rec.text ?? rec.summary ?? rec.content;
+          if (typeof txt === 'string' && txt.trim().length > 0) thoughtParts.push(txt.trim());
+        }
+      }
+    }
+  }
+  const structuredArrays = [obj.parts, obj.content, obj.blocks];
+  for (const arr of structuredArrays) {
+    if (!Array.isArray(arr)) continue;
+    for (const part of arr) {
+      if (!part || typeof part !== 'object') continue;
+      const rec = part as Record<string, unknown>;
+      const isThoughtPart =
+        rec.thought === true ||
+        rec.type === 'thinking' ||
+        rec.type === 'thought' ||
+        rec.type === 'reasoning';
+      if (!isThoughtPart) continue;
+      const txt = rec.text ?? rec.thinking ?? rec.thought ?? rec.content;
+      if (typeof txt === 'string' && txt.trim().length > 0) {
+        thoughtParts.push(txt.trim());
+      }
+    }
+  }
+  const unique = [...new Set(thoughtParts)];
+  return unique.length > 0 ? unique.join('\n\n') : undefined;
+}
+
+function extractTextFromPartsArray(arr: unknown): string {
+  if (!Array.isArray(arr)) return '';
+  const chunks: string[] = [];
+  for (const part of arr) {
+    if (typeof part === 'string') {
+      chunks.push(part);
+    } else if (part && typeof part === 'object') {
+      const rec = part as Record<string, unknown>;
+      if (
+        rec.thought === true ||
+        rec.type === 'thinking' ||
+        rec.type === 'thought' ||
+        rec.type === 'reasoning'
+      ) {
+        continue;
+      }
+      const txt = rec.text ?? rec.content;
+      if (typeof txt === 'string' && txt.length > 0) chunks.push(txt);
+    }
+  }
+  return chunks.join('');
+}
+
 /**
  * Reads the most recent plain-text assistant reply (`PLANNER_RESPONSE` without tool calls)
  * from an Antigravity transcript file, preferring sibling `transcript_full.jsonl` when present
@@ -203,18 +275,19 @@ export function readLatestAssistantReplyFromTranscript(
       const rawContent =
         typeof obj.content === 'string'
           ? obj.content
-          : typeof obj.response === 'string'
-            ? obj.response
-            : typeof obj.text === 'string'
-              ? obj.text
-              : '';
+          : Array.isArray(obj.content)
+            ? extractTextFromPartsArray(obj.content)
+            : typeof obj.response === 'string'
+              ? obj.response
+              : typeof obj.text === 'string'
+                ? obj.text
+                : Array.isArray(obj.parts)
+                  ? extractTextFromPartsArray(obj.parts)
+                  : '';
       const content = rawContent.trim();
       if (!content) continue;
 
-      const thinking =
-        typeof obj.thinking === 'string' && obj.thinking.trim().length > 0
-          ? obj.thinking.trim()
-          : undefined;
+      const thinking = extractNativeThoughtFromRecord(obj);
       return { content, thinking };
     }
     return null;

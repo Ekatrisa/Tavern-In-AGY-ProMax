@@ -150,10 +150,10 @@ export async function commitStoryTurn(
   const normalizedOptions = (args.options ?? [])
     .map((o, idx) => {
       if (typeof o === 'string') {
-        return { label: `选项 ${idx + 1}`, category: '行动', text: o };
+        return { label: `Option ${idx + 1}`, category: 'Action', text: o };
       }
       const text = (o.text ?? o.label ?? '').trim();
-      const label = (o.label ?? o.category ?? `选项 ${idx + 1}`).trim();
+      const label = (o.label ?? o.category ?? `Option ${idx + 1}`).trim();
       return { label, category: (o.category ?? label).trim(), text };
     })
     .filter((o) => o.text.length > 0);
@@ -263,7 +263,7 @@ export async function commitStoryTurn(
     analyzerEval.mode === 'subagent' && analyzerEval.queuedCount > 0
       ? ` [PENDING_ANALYSIS:${analyzerEval.queuedCount} model=${analyzerEval.subagentModel ?? 'flash'}${analyzerTypeSuffix}]`
       : analyzerEval.mode === 'external_api' && analyzerEval.queuedCount > 0
-        ? ` (后台记忆库/档案同步已启动: ${analyzerEval.queuedCount} 项)`
+        ? ` (Background archive/table sync started: ${analyzerEval.queuedCount})`
         : '';
 
   const { statData: _omitTurnStat, ...slimCommittedTurn } = turn;

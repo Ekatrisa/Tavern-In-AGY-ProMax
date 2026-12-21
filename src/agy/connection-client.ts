@@ -12,6 +12,8 @@ export interface ProfileGenerationRequest {
   presencePenalty?: number;
   /** Enable Google Search grounding (`tools: [{ googleSearch: {} }]`) on AI Studio & Vertex AI */
   enableWebSearch?: boolean;
+  /** Request native model thought summaries (`thinkingConfig.includeThoughts` / `reasoning_content`) */
+  includeThoughts?: boolean;
   timeoutMs?: number;
 }
 
@@ -54,19 +56,26 @@ function normalizeOpenAiBaseUrl(raw?: string): string {
 function buildGeminiThinkingConfig(
   modelId: string,
   level?: ThinkingLevel,
+  includeThoughts = true,
 ): Record<string, unknown> | undefined {
-  if (!level || level === 'off') {
+  if (level === 'off') {
     if (/gemini-2\.5-flash/i.test(modelId)) {
       return { thinkingBudget: 0 };
     }
     return undefined;
   }
+  if (!level) {
+    if (includeThoughts && /gemini-(?:2\.5|3)/i.test(modelId)) {
+      return { includeThoughts: true };
+    }
+    return undefined;
+  }
   if (/gemini-3/i.test(modelId)) {
     const mapped = level === 'low' ? 'LOW' : level === 'medium' ? 'MEDIUM' : 'HIGH';
-    return { thinkingLevel: mapped, includeThoughts: true };
+    return { thinkingLevel: mapped, includeThoughts };
   }
   const budget = level === 'low' ? 2048 : level === 'medium' ? 8192 : 24576;
-  return { thinkingBudget: budget, includeThoughts: true };
+  return { thinkingBudget: budget, includeThoughts };
 }
 
 function stripThoughtSignatures(obj: unknown): unknown {
@@ -232,7 +241,11 @@ export async function generateWithProfile(
       if (typeof req.temperature === 'number') generationConfig.temperature = req.temperature;
       if (typeof req.topP === 'number') generationConfig.topP = req.topP;
       if (typeof req.topK === 'number' && req.topK > 0) generationConfig.topK = req.topK;
-      const thinkingConfig = buildGeminiThinkingConfig(resolvedModel, profile.thinkingLevel);
+      const thinkingConfig = buildGeminiThinkingConfig(
+        resolvedModel,
+        profile.thinkingLevel,
+        req.includeThoughts !== false,
+      );
       if (thinkingConfig) generationConfig.thinkingConfig = thinkingConfig;
 
       const rawBody: Record<string, unknown> = {
@@ -285,7 +298,11 @@ export async function generateWithProfile(
       if (typeof req.temperature === 'number') generationConfig.temperature = req.temperature;
       if (typeof req.topP === 'number') generationConfig.topP = req.topP;
       if (typeof req.topK === 'number' && req.topK > 0) generationConfig.topK = req.topK;
-      const thinkingConfig = buildGeminiThinkingConfig(resolvedModel, profile.thinkingLevel);
+      const thinkingConfig = buildGeminiThinkingConfig(
+        resolvedModel,
+        profile.thinkingLevel,
+        req.includeThoughts !== false,
+      );
       if (thinkingConfig) generationConfig.thinkingConfig = thinkingConfig;
 
       const rawBody: Record<string, unknown> = {
@@ -368,7 +385,10 @@ export async function generateWithProfile(
     const rawContent = (msg?.content ?? data.choices?.[0]?.text ?? '').trim();
     const inline = extractThinkingBlocks(rawContent);
     const nativeThought = (msg?.reasoning_content ?? msg?.reasoning ?? msg?.thought ?? '').trim();
-    const combinedThought = [nativeThought, inline.thought ?? ''].filter(Boolean).join('\n\n') || undefined;
+    const combinedThought =
+      req.includeThoughts === false
+        ? undefined
+        : [nativeThought, inline.thought ?? ''].filter(Boolean).join('\n\n') || undefined;
     const text = inline.cleaned || rawContent;
     if (!text) {
       throw new Error(`Endpoint ${base} returned an empty completion.`);

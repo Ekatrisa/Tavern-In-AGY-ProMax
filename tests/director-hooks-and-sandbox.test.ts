@@ -115,7 +115,7 @@ describe('Director Mode multi-agent hook lifecycle', () => {
         .join('\n');
       expect(writerInjectedText).toContain('[Current Turn User Input]');
       expect(writerInjectedText).toContain('[Story Panel Delivery]');
-      expect(writerInjectedText).toContain('当前处于纯净互动小说创作模式');
+      expect(writerInjectedText).toContain('Write the interactive fiction turn');
       expect(writerInjectedText).toContain('继续');
       expect(storage.getSession('writer-conv-1').isWriterSubagent).toBe(true);
       expect(storage.getSession('default').pendingDirectorInput).toBeUndefined();

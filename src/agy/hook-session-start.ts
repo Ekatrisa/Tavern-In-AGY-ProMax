@@ -460,12 +460,10 @@ export function handleSessionStart(
   const plainTextStopMode =
     (config.writerCommitMode ?? 'plain_text_stop_hook') === 'plain_text_stop_hook' &&
     Boolean(session.isWriterSubagent);
-  const webSearchPermitted = Boolean(bundle.tokenReport.settings.enableWebSearch);
-  const handoff = plainTextStopMode
-    ? webSearchPermitted
-      ? '[Plain-Text Stop-Hook Delivery Mode + Web Search Permitted] Override any default instruction to call `story_commit_turn`. Do NOT call `story_commit_turn` or ANY PC file, edit, or terminal tools. ONLY `search_web` is permitted if you genuinely need broad canon verification for an uncertain arc/volume. Keep internal thinking brief and output the complete story turn—including `<think>...</think>`, preset/card tags, `<update>`, `<StatusPlaceHolderImpl/>`, `<memory_summary>`, optional `<scratchpad_update>`, and prose—directly as normal plain-text assistant output. A local Stop hook will automatically commit your reply and prompt you for a 1-line receipt.'
-      : '[Plain-Text Stop-Hook Delivery Mode Active] Override any default instruction to call `story_commit_turn`. Do NOT call `story_commit_turn`, `search_web`, or any other tool in this turn (strict zero-tool single-pass mode). Keep internal thinking brief (key outline only) and output the complete story turn—including all preset/card tags, `<update>`, `<StatusPlaceHolderImpl/>`, `<memory_summary>`, optional `<scratchpad_update>`, and prose—directly as normal plain-text assistant output. A local Stop hook will automatically commit your reply to the side-pane and prompt you for a 1-line receipt.'
-    : turnId
+  // Plain-text Stop-hook delivery rules are already stated once concisely in `[Story Panel Delivery]`;
+  // only classic `mcp_tool` mode appends a turnId handoff line.
+  const handoff =
+    !plainTextStopMode && turnId
       ? hostBoundWriter
         ? `The host normally attaches this turn ID. Omit it on the first tool call. Only if the hook was unavailable and this exact turn is still active, use its fixed fallback: ${turnId}. Do not retry a stale reply.`
         : formatTurnHandoff(turnId)

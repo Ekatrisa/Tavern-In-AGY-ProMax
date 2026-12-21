@@ -1298,7 +1298,7 @@ export function AppView() {
           injectedPrompts,
         });
         if (stageRes?.isError || !stageRes?.structuredContent) throw new Error('Failed to stage input for this turn');
-        outboundText = `第 #${currentTurns.length + 1} 楼 · 开始演绎 [${submissionId}]`;
+        outboundText = `Message #${currentTurns.length + 1} • Generating... [${submissionId}]`;
       } else if (injectedPrompts.length > 0 || origin?.source === 'im') {
         try {
           await callAppTool(app, 'story_app_stage_director_input', {

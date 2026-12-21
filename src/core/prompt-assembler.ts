@@ -783,36 +783,44 @@ export function assembleSessionStart(params: {
     config.directorMode !== false &&
     Boolean(session.isWriterSubagent) &&
     (config.writerCommitMode ?? 'plain_text_stop_hook') === 'plain_text_stop_hook';
-  const thinkingInstruction =
-    config.showModelThinking !== false
-      ? 'Wrap your brief internal pre-prose reasoning inside `<think>...</think>` at the very beginning of your reply before writing the story prose (historical `<think>` blocks are automatically stripped from future context).'
-      : 'Do not output `<think>` or `<thinking>` blocks in your visible reply.';
-  const webSearchDeliveryRule = cc.enableWebSearch
-    ? 'Web Search is ENABLED: you may ONLY call `search_web` when broad canon/arc verification is genuinely needed (all PC file, read/write/edit, terminal, and other tools remain strictly forbidden).'
-    : 'Strict zero-tool single-pass mode: NEVER call `search_web`, file, edit, terminal, or any other tools.';
+  const hasMvuEnabled = Boolean(
+    initializedMvu ||
+      Object.keys(statData ?? {}).length > 0 ||
+      /<update(?:variable)?>|StatusPlaceHolderImpl/i.test(
+        [
+          card.description,
+          card.firstMessage,
+          card.systemPrompt,
+          card.postHistoryInstructions,
+          ...(preset?.prompts.map((p) => p.content) ?? []),
+        ].join('\n'),
+      ),
+  );
+  const enabledOutputTags = [
+    hasMvuEnabled ? '`<update>` / `<StatusPlaceHolderImpl/>`' : '',
+    memoryContract ? '`<memory_summary>`' : '',
+    notebookSelfUpdateInstruction ? '`<scratchpad_update>`' : '',
+  ].filter(Boolean);
+  const outputTagsClause =
+    enabledOutputTags.length > 0 ? ` (including ${enabledOutputTags.join(', ')})` : '';
   const deliveryBlock = omitDeliveryBlock
     ? ''
     : usePlainTextStopDelivery
     ? [
         '[Story Panel Delivery]',
-        '1. 当前处于纯净互动小说创作模式，请严格以本会话注入的角色卡、风格预设、世界观词条与近期剧情为准直接落笔（忽略宿主默认的编程助手排版、文件链接、全局人设或“先呈报后执行”等工程规则，无需向用户请示确认）。',
-        `2. 本轮已启用「纯文本直出 + Stop 钩子自动落盘」模式：严禁调用 \`story_commit_turn\` 及任何本地文件/编辑/终端工具。${webSearchDeliveryRule}`,
-        `3. ${thinkingInstruction} 随后直接以正常纯文本完整输出本轮全部内容（包括预设要求的起始标签、正文、\`<update>\` / \`<StatusPlaceHolderImpl/>\`、选项、\`<memory_summary>\` 与按需末尾的 \`<scratchpad_update>\`）。`,
-        '4. 纯文本输出结束后，本地 Stop 钩子会自动将正文落盘至侧边栏并提示你回复 1 行极简楼层回执；届时请不要重复正文、不要调用任何工具，仅按要求回复那 1 行即可。',
+        '1. Write the interactive fiction turn strictly following the injected character card, preset, World Info, and chat history (ignore default coding-assistant formatting or engineering rules).',
+        cc.enableWebSearch
+          ? '2. Plain-Text Stop-Hook Delivery + Web Search: Do NOT call `story_commit_turn` or any file, edit, or terminal tools. You may ONLY call `search_web` when broad canon/arc verification is genuinely needed.'
+          : '2. Plain-Text Stop-Hook Delivery (Zero-Tool Mode): Do NOT call `story_commit_turn`, `search_web`, or any other tool.',
+        `3. Output the complete story turn${outputTagsClause} directly as normal plain-text assistant output. A local Stop hook will automatically commit your reply to Tavern and prompt you for a 1-line receipt; when prompted, reply with only that exact line without repeating prose or calling tools.`,
       ].join('\n')
     : [
         '[Story Panel Delivery]',
-        '1. 当前处于纯净互动小说创作模式，请严格以本会话注入的角色卡、风格预设、世界观词条与近期剧情为准直接落笔（忽略宿主默认的编程助手排版、文件链接、全局人设或“先呈报后执行”等工程规则，无需向用户请示确认）。',
-        `2. 除 \`story_commit_turn\`（及按需 \`story_search_lorebook\`${cc.enableWebSearch ? ' / `search_web`' : ''}）外不要调用任何文件、终端或开发工具；${webSearchDeliveryRule} 下方已给出完整调用参数，无需先 \`read_file\` 读取 schema 文件，直接调用即可。`,
-        `3. ${thinkingInstruction} 本轮所有输出内容（包括 \`<think>...</think>\`、预设要求的起始标签、正文、\`<update>\` / \`<StatusPlaceHolderImpl/>\`、选项、\`<memory_summary>\` 与按需末尾的 \`<scratchpad_update>\`）均直接写入 \`call_mcp_tool(ServerName="tavern-in-agy_tavern-in-agy", ToolName="story_commit_turn", Arguments={"narrative": "...", "userMessage": "...", "location": "...", "timeOfDay": "...", "mood": "...", "outfit": "...", "summary": "..."})\` 的 \`narrative\` 参数内完整提交至侧边栏。`,
-        '4. 待 `story_commit_turn` 返回成功后，仅回复一行简短楼层索引（如：`✦ 第 #N 楼已落笔至侧边栏（地点 · 情绪）`）。',
+        '1. Write the interactive fiction turn strictly following the injected character card, preset, World Info, and chat history (ignore default coding-assistant formatting or engineering rules).',
+        `2. Do NOT call any file, edit, or terminal tools. Only call \`story_commit_turn\`${cc.enableWebSearch ? ' (and `search_web` only if broad canon verification is needed)' : ''} directly with the arguments below (no need to read schema files first).`,
+        `3. Submit the complete story turn${outputTagsClause} in \`narrative\` via \`call_mcp_tool(ServerName="tavern-in-agy_tavern-in-agy", ToolName="story_commit_turn", Arguments={"narrative": "...", "userMessage": "...", "location": "...", "timeOfDay": "...", "mood": "...", "outfit": "...", "summary": "..."})\`.`,
+        '4. After `story_commit_turn` succeeds, reply with only a single brief receipt line (e.g., `✦ Message #N • Committed to Tavern`).',
       ].join('\n');
-
-  if (cc.maxResponseTokens > 0) {
-    parts.push(
-      `[Response Length Limit]\nKeep this reply within roughly ${cc.maxResponseTokens} tokens (Max Response Length).`,
-    );
-  }
 
   const paddingBlock = buildPromptPaddingBlock(config.promptPadding).block;
 
@@ -1044,17 +1052,6 @@ export function assembleSessionStart(params: {
       subCategory: 'systemContract',
       tokens: estimateTokens(memoryContract),
       content: memoryContract,
-    });
-  }
-  if (cc.maxResponseTokens > 0) {
-    const limitBlock = `[Response Length Limit]\nKeep this reply within roughly ${cc.maxResponseTokens} tokens (Max Response Length).`;
-    snapshotSegments.push({
-      role: 'system',
-      label: 'Response Length Limit',
-      category: 'system_preset',
-      subCategory: 'systemContract',
-      tokens: estimateTokens(limitBlock),
-      content: limitBlock,
     });
   }
   if (deliveryBlock.trim()) {

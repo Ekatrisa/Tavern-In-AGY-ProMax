@@ -185,7 +185,7 @@ describe('SillyTavern Chat Completion workflow', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-budget-'));
     try {
       const store = new StoryLogStore(tmpDir);
-      const t1 = store.appendTurn('card-test', { userMessage: 'FIRST_OLD_TURN ' + 'word '.repeat(200), narrative: 'OLD_REPLY ' + 'text '.repeat(200) });
+      const t1 = store.appendTurn('card-test', { userMessage: 'FIRST_OLD_TURN ' + 'word '.repeat(500), narrative: 'OLD_REPLY ' + 'text '.repeat(500) });
       const t2 = store.appendTurn('card-test', { userMessage: 'HIDDEN_USER', narrative: 'HIDDEN_AI' });
       store.setHidden('card-test', [
         { turnId: t2.turnId, part: 'user', hidden: true },
@@ -1218,5 +1218,82 @@ describe('SillyTavern Chat Completion workflow', () => {
     expect(UI_SELECTOR_GUIDE_MD).toContain('.tis-scene-header');
     expect(UI_SELECTOR_GUIDE_MD).toContain('.tis-pop-graphics');
     expect(UI_SELECTOR_GUIDE_MD).toContain('`gm`');
+  });
+
+  it('omits fake <think> prompt & [Response Length Limit], deduplicates clean English delivery, gates optional tags, and requests native API thoughts', async () => {
+    const cleanCard = makeBaseCard();
+    const session = makeSession();
+    session.isWriterSubagent = true;
+    const bundle = assembleSessionStart({
+      config: {
+        ...makeBaseConfig(),
+        directorMode: true,
+        writerCommitMode: 'plain_text_stop_hook',
+        showModelThinking: true,
+        chatCompletion: { openai_max_context: 145000, openai_max_tokens: 5000 },
+      },
+      card: cleanCard,
+      preset: null,
+      lorebooks: [],
+      session,
+      omitDeliveryBlock: false,
+    });
+
+    // 1) Zero fake <think> prompt, zero [Response Length Limit], zero Chinese delivery text, zero unenabled tag mentions
+    expect(bundle.systemMessage).not.toContain('Wrap your brief internal');
+    expect(bundle.systemMessage).not.toContain('<think>');
+    expect(bundle.systemMessage).not.toContain('[Response Length Limit]');
+    expect(bundle.systemMessage).not.toContain('纯文本直出');
+    expect(bundle.systemMessage).not.toContain('<StatusPlaceHolderImpl/>');
+    expect(bundle.systemMessage).not.toContain('<memory_summary>');
+    expect(bundle.systemMessage).toContain('[Story Panel Delivery]');
+    expect(bundle.systemMessage).toContain('Plain-Text Stop-Hook Delivery');
+    // Effective budget still reserves maxResponseTokens (145k - 5k = 140k)
+    expect(bundle.tokenReport.effectiveContextSize).toBe(140000);
+    expect(bundle.promptSnapshot.segments.some((s) => s.label === 'Response Length Limit')).toBe(false);
+
+    // 2) Direct API connections pass includeThoughts via thinkingConfig and maxOutputTokens via generationConfig
+    const captured: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (_url: unknown, init?: { body?: string }) => {
+      if (init?.body) captured.push(JSON.parse(init.body) as Record<string, unknown>);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  { text: 'Native model summary', thought: true },
+                  { text: 'Clean prose reply' },
+                ],
+              },
+            },
+          ],
+        }),
+        text: async () => '',
+      };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const resOn = await generateWithProfile(
+        { id: 'ai', name: 'AI Studio', type: 'google_ai_studio', apiKey: 'k', modelId: 'gemini-2.5-pro', thinkingLevel: 'medium' },
+        { systemPrompt: 'sys', userPrompt: 'hi', maxTokens: 5000, includeThoughts: true },
+      );
+      expect(resOn.thought).toBe('Native model summary');
+      expect(resOn.text).toBe('Clean prose reply');
+      const genOn = captured[0].generationConfig as Record<string, unknown>;
+      expect(genOn.maxOutputTokens).toBe(5000);
+      expect((genOn.thinkingConfig as Record<string, unknown>).includeThoughts).toBe(true);
+
+      await generateWithProfile(
+        { id: 'ai', name: 'AI Studio', type: 'google_ai_studio', apiKey: 'k', modelId: 'gemini-2.5-pro', thinkingLevel: 'medium' },
+        { systemPrompt: 'sys', userPrompt: 'hi', maxTokens: 5000, includeThoughts: false },
+      );
+      const genOff = captured[1].generationConfig as Record<string, unknown>;
+      expect((genOff.thinkingConfig as Record<string, unknown>).includeThoughts).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

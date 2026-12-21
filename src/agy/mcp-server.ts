@@ -3749,6 +3749,7 @@ registerAppAction(
       frequencyPenalty: cc.frequencyPenalty,
       presencePenalty: cc.presencePenalty,
       enableWebSearch: cc.enableWebSearch,
+      includeThoughts: assembled.config.showModelThinking !== false,
     });
 
     // Clear any stale subagent commit lock so direct external generation commits cleanly
@@ -5113,6 +5114,7 @@ registerAppAction(
       topP: cc.topP,
       topK: cc.topK,
       enableWebSearch: cc.enableWebSearch,
+      includeThoughts: false,
     });
     return {
       content: [{ type: 'text', text: generated.text }],
@@ -5169,6 +5171,7 @@ registerAppAction(
       frequencyPenalty: cc.frequencyPenalty,
       presencePenalty: cc.presencePenalty,
       enableWebSearch: cc.enableWebSearch,
+      includeThoughts: assembled.config.showModelThinking !== false,
     });
     const addition = generated.text.trim();
     if (!addition) throw new Error('Model returned an empty continuation.');

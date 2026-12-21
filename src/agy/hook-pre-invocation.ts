@@ -59,7 +59,8 @@ async function readStdin(): Promise<string> {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-const SIDE_PANE_PLACEHOLDER_RE = /^第\s*#\d+\s*楼\s*·\s*开始演绎(?: \[([0-9a-f-]{36})\])?$/;
+const SIDE_PANE_PLACEHOLDER_RE =
+  /^(?:Message\s*#\d+\s*[•·]\s*(?:Generating\.{0,3}|Start(?:\s+turn)?)|第\s*#\d+\s*楼\s*·\s*开始演绎)(?: \[([0-9a-f-]{36})\])?$/;
 
 function isSidePanePlaceholder(text: string): boolean {
   return SIDE_PANE_PLACEHOLDER_RE.test(text.trim());

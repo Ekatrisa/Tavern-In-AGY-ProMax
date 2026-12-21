@@ -7,11 +7,34 @@ export interface StopHookInput {
   conversationId?: string;
   rootConversationId?: string;
   transcriptPath?: string;
+  transcript_path?: string;
   executionNum?: number;
   terminationReason?: string;
   error?: string;
   fullyIdle?: boolean;
   continuationActive?: boolean;
+  /** Optional native thought summary fields if exposed by the host Stop payload */
+  thinking?: string;
+  thought?: string;
+  thoughtSummary?: string;
+  thought_summary?: string;
+  reasoning?: string;
+  reasoning_content?: string;
+}
+
+function extractPayloadNativeThought(payload: StopHookInput): string | undefined {
+  const candidates = [
+    payload.thinking,
+    payload.thought,
+    payload.thoughtSummary,
+    payload.thought_summary,
+    payload.reasoning,
+    payload.reasoning_content,
+  ]
+    .map((v) => (typeof v === 'string' ? v.trim() : ''))
+    .filter(Boolean);
+  const unique = [...new Set(candidates)];
+  return unique.length > 0 ? unique.join('\n\n') : undefined;
 }
 
 export interface StopHookOutput {
@@ -67,17 +90,26 @@ export async function handleStopHook(
     return {};
   }
 
-  const reply = readLatestAssistantReplyFromTranscript(payload.transcriptPath);
+  const resolvedTranscriptPath = payload.transcriptPath ?? payload.transcript_path;
+  const reply = readLatestAssistantReplyFromTranscript(resolvedTranscriptPath);
   if (!reply || !reply.content) {
     return {};
   }
+
+  // Extract only real native model thoughts from the Stop payload or session transcript (zero extra prompt tokens)
+  const payloadThought = extractPayloadNativeThought(payload);
+  const nativeThought =
+    [reply.thinking, payloadThought]
+      .map((v) => v?.trim() ?? '')
+      .filter((v, idx, arr) => v.length > 0 && arr.indexOf(v) === idx)
+      .join('\n\n') || undefined;
 
   const parsedOptions = extractWaveOptions([reply.content]);
   const committed = await commitStoryTurn(
     {
       turnId: boundTurnId,
       narrative: reply.content,
-      thought: reply.thinking,
+      thought: nativeThought,
       options: parsedOptions.length > 0 ? parsedOptions : undefined,
     },
     storage,
@@ -90,12 +122,12 @@ export async function handleStopHook(
   session.stopHookCommittedTurnId = boundTurnId ?? committed.turn.turnId;
   storage.saveSession(session);
 
-  const floorReceipt = `✦ 第 #${committed.turn.index} 楼已落笔至侧边栏${committed.analyzerNotice}`;
+  const floorReceipt = `✦ Message #${committed.turn.index} • Committed to Tavern${committed.analyzerNotice}`;
   return {
     decision: 'continue',
     reason:
-      `本轮正文已由本地 Stop 钩子自动落盘至侧边栏（第 #${committed.turn.index} 楼）。` +
-      `请严禁调用任何工具，严禁重复任何正文内容，现在只回复下面这一行内容并立刻结束：\n${floorReceipt}`,
+      `This turn has been automatically saved by the local Stop hook (Message #${committed.turn.index}). ` +
+      `Do NOT call any tools and do NOT repeat the prose. Reply with ONLY this single line and finish immediately:\n${floorReceipt}`,
   };
 }
 

@@ -90,7 +90,7 @@ describe('plain-text Stop hook auto-commit', () => {
       storage,
     );
     const routerMsg = preRes.injectSteps?.[0]?.systemMessage?.systemMessage ?? '';
-    expect(routerMsg).toContain('严禁调用任何工具');
+    expect(routerMsg).toContain('without calling any tools');
     const dispatchMatch = routerMsg.match(/Prompt=("[^"]+")/);
     expect(dispatchMatch).toBeTruthy();
     const dispatchPrompt = JSON.parse(dispatchMatch![1]) as string;
@@ -105,7 +105,11 @@ describe('plain-text Stop hook auto-commit', () => {
       storage,
     );
     const injectedAll = (startRes.injectSteps ?? []).map((s) => s.systemMessage.systemMessage).join('\n');
-    expect(injectedAll).toContain('[Plain-Text Stop-Hook Delivery Mode Active]');
+    expect(injectedAll).toContain('[Story Panel Delivery]');
+    expect(injectedAll).toContain('Plain-Text Stop-Hook Delivery');
+    expect(injectedAll).not.toContain('Plain-Text Stop-Hook Delivery Mode Active');
+    expect(injectedAll).not.toContain('[Response Length Limit]');
+    expect(injectedAll).not.toContain('Wrap your brief internal');
 
     // Simulate compact transcript.jsonl (truncated) alongside full transcript_full.jsonl
     const logDir = path.join(dir, 'logs');
@@ -148,7 +152,7 @@ describe('plain-text Stop hook auto-commit', () => {
       storage,
     );
     expect(stop1.decision).toBe('continue');
-    expect(stop1.reason).toContain('✦ 第 #1 楼已落笔至侧边栏');
+    expect(stop1.reason).toContain('✦ Message #1 • Committed to Tavern');
 
     const storyLog = new StoryLogStore(storage.rootDir);
     const storyKey = resolveStoryKey('card-stop-test', 'default');
@@ -169,7 +173,7 @@ describe('plain-text Stop hook auto-commit', () => {
       JSON.stringify({
         type: 'PLANNER_RESPONSE',
         source: 'MODEL',
-        content: '✦ 第 #1 楼已落笔至侧边栏',
+        content: '✦ Message #1 • Committed to Tavern',
       }) + '\n',
       'utf8',
     );
@@ -214,5 +218,111 @@ describe('plain-text Stop hook auto-commit', () => {
     ).toEqual({});
     const storyLog = new StoryLogStore(storage.rootDir);
     expect(storyLog.readTurns(resolveStoryKey('card-stop-test', 'default'))).toHaveLength(0);
+  });
+
+  it('extracts native thought summaries from snake_case transcript_path without prompting <think>, and commits cleanly when absent', async () => {
+    const { dir, storage } = createTempStorage();
+    const rootConvId = 'director-en-conv';
+    const rootSession = storage.getSession(rootConvId);
+    rootSession.rpModeActive = true;
+    storage.saveSession(rootSession);
+
+    // Stage side-pane input and trigger via new English placeholder format
+    const submissionId = '11111111-2222-3333-4444-555555555555';
+    const shared = storage.getSession('default');
+    shared.stagedSidePaneInput = 'I check the lantern.';
+    shared.stagedSidePaneInputAt = Date.now();
+    shared.stagedSubmissionId = submissionId;
+    storage.saveSession(shared);
+
+    const preRes = handlePreInvocation(
+      { conversationId: rootConvId, lastUserInput: `Message #79 • Generating... [${submissionId}]` },
+      storage,
+    );
+    const routerMsg = preRes.injectSteps?.[0]?.systemMessage?.systemMessage ?? '';
+    expect(routerMsg).toContain('[Story Director · Turn Router]');
+    const dispatchMatch = routerMsg.match(/Prompt=("[^"]+")/);
+    expect(dispatchMatch).toBeTruthy();
+    const dispatchPrompt = JSON.parse(dispatchMatch![1]) as string;
+
+    // Boot writer subagent properly via SessionStart to bind turnId
+    handleSessionStart(
+      {
+        conversationId: 'writer-native-thought',
+        rootConversationId: rootConvId,
+        lastUserInput: dispatchPrompt,
+      },
+      storage,
+    );
+    const transcript1 = path.join(dir, 'transcript-parts.jsonl');
+    fs.writeFileSync(
+      transcript1,
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        parts: [
+          { thought: true, text: 'Native host summary.' },
+          { text: 'The lantern flickers softly.' },
+        ],
+      }) + '\n',
+      'utf8',
+    );
+
+    const stopRes = await handleStopHook(
+      {
+        conversationId: 'writer-native-thought',
+        transcript_path: transcript1,
+        terminationReason: 'NO_TOOL_CALL',
+      },
+      storage,
+    );
+    expect(stopRes.decision).toBe('continue');
+    expect(stopRes.reason).toContain('✦ Message #1 • Committed to Tavern');
+
+    const storyLog = new StoryLogStore(storage.rootDir);
+    const turns = storyLog.readTurns(resolveStoryKey('card-stop-test', 'default'));
+    expect(turns).toHaveLength(1);
+    expect(turns[0].narrative).toBe('The lantern flickers softly.');
+    expect(turns[0].thought).toBe('Native host summary.');
+
+    // When no native thought is present in transcript, commit cleanly with thought: undefined
+    const preRes2 = handlePreInvocation(
+      { conversationId: rootConvId, lastUserInput: 'I look out the window.' },
+      storage,
+    );
+    const routerMsg2 = preRes2.injectSteps?.[0]?.systemMessage?.systemMessage ?? '';
+    const dispatchMatch2 = routerMsg2.match(/Prompt=("[^"]+")/);
+    expect(dispatchMatch2).toBeTruthy();
+    handleSessionStart(
+      {
+        conversationId: 'writer-no-thought',
+        rootConversationId: rootConvId,
+        lastUserInput: JSON.parse(dispatchMatch2![1]) as string,
+      },
+      storage,
+    );
+    const transcript2 = path.join(dir, 'transcript-plain.jsonl');
+    fs.writeFileSync(
+      transcript2,
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        content: 'Quiet moonlight fills the study.',
+      }) + '\n',
+      'utf8',
+    );
+    const stopRes2 = await handleStopHook(
+      {
+        conversationId: 'writer-no-thought',
+        transcript_path: transcript2,
+        terminationReason: 'NO_TOOL_CALL',
+      },
+      storage,
+    );
+    expect(stopRes2.decision).toBe('continue');
+    const turnsAfter2 = storyLog.readTurns(resolveStoryKey('card-stop-test', 'default'));
+    expect(turnsAfter2).toHaveLength(2);
+    expect(turnsAfter2[1].narrative).toBe('Quiet moonlight fills the study.');
+    expect(turnsAfter2[1].thought).toBeUndefined();
   });
 });
