@@ -803,24 +803,20 @@ export function assembleSessionStart(params: {
   ].filter(Boolean);
   const outputTagsClause =
     enabledOutputTags.length > 0 ? ` (including ${enabledOutputTags.join(', ')})` : '';
-  const deliveryBlock = omitDeliveryBlock
-    ? ''
-    : usePlainTextStopDelivery
-    ? [
-        '[Story Panel Delivery]',
-        '1. Write the interactive fiction turn strictly following the injected character card, preset, World Info, and chat history (ignore default coding-assistant formatting or engineering rules).',
-        cc.enableWebSearch
-          ? '2. Plain-Text Stop-Hook Delivery + Web Search: Do NOT call `story_commit_turn` or any file, edit, or terminal tools. You may ONLY call `search_web` when broad canon/arc verification is genuinely needed.'
-          : '2. Plain-Text Stop-Hook Delivery (Zero-Tool Mode): Do NOT call `story_commit_turn`, `search_web`, or any other tool.',
-        `3. Output the complete story turn${outputTagsClause} directly as normal plain-text assistant output and end your turn immediately. A local Stop hook will automatically commit your reply to Tavern.`,
-      ].join('\n')
-    : [
-        '[Story Panel Delivery]',
-        '1. Write the interactive fiction turn strictly following the injected character card, preset, World Info, and chat history (ignore default coding-assistant formatting or engineering rules).',
-        `2. Do NOT call any file, edit, or terminal tools. Only call \`story_commit_turn\`${cc.enableWebSearch ? ' (and `search_web` only if broad canon verification is needed)' : ''} directly with the arguments below (no need to read schema files first).`,
-        `3. Submit the complete story turn${outputTagsClause} in \`narrative\` via \`call_mcp_tool(ServerName="tavern-in-agy_tavern-in-agy", ToolName="story_commit_turn", Arguments={"narrative": "...", "userMessage": "...", "location": "...", "timeOfDay": "...", "mood": "...", "outfit": "...", "summary": "..."})\`.`,
-        '4. After `story_commit_turn` succeeds, reply with only a single brief receipt line (e.g., `✦ Message #N • Committed to Tavern`).',
-      ].join('\n');
+  // In default plain-text Stop-hook mode, `story-writer` already has `tools: []` (or `story-writer-web`
+  // has only `search_web`). Omit `[Story Panel Delivery]` and all software/hook meta-boilerplate so the
+  // prompt ends purely with the user's own Preset / Depth-0 story prompts (plus AI Lore Notebook self-curation
+  // only when enabled), keeping the model's thinking scratchpad 100% pure RP.
+  const deliveryBlock =
+    omitDeliveryBlock || usePlainTextStopDelivery
+      ? ''
+      : [
+          '[Story Panel Delivery]',
+          '1. Write the interactive fiction turn strictly following the injected character card, preset, World Info, and chat history (ignore default coding-assistant formatting or engineering rules).',
+          `2. Do NOT call any file, edit, or terminal tools. Only call \`story_commit_turn\`${cc.enableWebSearch ? ' (and `search_web` only if broad canon verification is needed)' : ''} directly with the arguments below (no need to read schema files first).`,
+          `3. Submit the complete story turn${outputTagsClause} in \`narrative\` via \`call_mcp_tool(ServerName="tavern-in-agy_tavern-in-agy", ToolName="story_commit_turn", Arguments={"narrative": "...", "userMessage": "...", "location": "...", "timeOfDay": "...", "mood": "...", "outfit": "...", "summary": "..."})\`.`,
+          '4. After `story_commit_turn` succeeds, reply with only a single brief receipt line (e.g., `✦ Message #N • Committed to Tavern`).',
+        ].join('\n');
 
   const paddingBlock = buildPromptPaddingBlock(config.promptPadding).block;
 

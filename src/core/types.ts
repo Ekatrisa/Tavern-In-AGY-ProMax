@@ -1422,19 +1422,32 @@ export function resolveQuickReplies(buttons?: QuickReplyButton[] | null): QuickR
   return Array.isArray(buttons) ? buttons : createDefaultQuickReplies();
 }
 
+export type ResolvedWriterAgentType =
+  | DirectorSubagentType
+  | 'story-writer-web'
+  | 'story-writer-enhanced-web';
+
 export function resolveDirectorSubagentTypes(
   type?: DirectorSubagentType | string,
+  opts?: { enableWebSearch?: boolean; commitMode?: WriterCommitMode },
 ): {
-  writerType: DirectorSubagentType;
+  writerType: ResolvedWriterAgentType;
   analyzerType: 'story-analyzer' | 'story-analyzer-enhanced';
 } {
+  const useWebVariant = Boolean(opts?.enableWebSearch) && opts?.commitMode !== 'mcp_tool';
   if (type === 'self') {
     return { writerType: 'self', analyzerType: 'story-analyzer' };
   }
   if (type === 'story-writer-enhanced') {
-    return { writerType: 'story-writer-enhanced', analyzerType: 'story-analyzer-enhanced' };
+    return {
+      writerType: useWebVariant ? 'story-writer-enhanced-web' : 'story-writer-enhanced',
+      analyzerType: 'story-analyzer-enhanced',
+    };
   }
-  return { writerType: 'story-writer', analyzerType: 'story-analyzer' };
+  return {
+    writerType: useWebVariant ? 'story-writer-web' : 'story-writer',
+    analyzerType: 'story-analyzer',
+  };
 }
 
 export function createDefaultConfig(): TavernConfig {

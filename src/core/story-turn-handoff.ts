@@ -31,8 +31,7 @@ export function clearTurnHandoff(session: SessionRuntime): void {
   session.directorCommittedAt = undefined;
 }
 
-export const STATIC_WRITER_DISPATCH_STOP_HOOK =
-  'Begin the turn. Output the complete story prose directly as plain text without calling any tools (including story_commit_turn); the local Stop hook will commit it automatically.';
+export const STATIC_WRITER_DISPATCH_STOP_HOOK = 'Continue the story.';
 
 export const STATIC_WRITER_DISPATCH_MCP =
   'Begin the turn and submit the complete output via story_commit_turn.';

@@ -42,7 +42,13 @@ import { embedCardV2IntoPng, toCharacterCardV2Json } from '../src/core/card-expo
 import { parseCharacterCardPng } from '../src/core/card-parser.js';
 import { extractThinkingBlocks, stripThinkingBlocks } from '../src/core/thinking-utils.js';
 import { estimateTokens, formatTokenCount } from '../src/core/tokenizer.js';
-import { createDefaultState, type CharacterCard, type SessionRuntime, type TavernConfig } from '../src/core/types.js';
+import {
+  createDefaultState,
+  resolveDirectorSubagentTypes,
+  type CharacterCard,
+  type SessionRuntime,
+  type TavernConfig,
+} from '../src/core/types.js';
 
 function makeBaseCard(): CharacterCard {
   return {
@@ -1239,18 +1245,49 @@ describe('SillyTavern Chat Completion workflow', () => {
       omitDeliveryBlock: false,
     });
 
-    // 1) Zero fake <think> prompt, zero [Response Length Limit], zero Chinese delivery text, zero unenabled tag mentions
+    // 1) Zero fake <think> prompt, zero [Response Length Limit], zero [Story Panel Delivery] meta-boilerplate in plain-text mode
     expect(bundle.systemMessage).not.toContain('Wrap your brief internal');
     expect(bundle.systemMessage).not.toContain('<think>');
     expect(bundle.systemMessage).not.toContain('[Response Length Limit]');
-    expect(bundle.systemMessage).not.toContain('纯文本直出');
+    expect(bundle.systemMessage).not.toContain('[Story Panel Delivery]');
+    expect(bundle.systemMessage).not.toContain('story_commit_turn');
+    expect(bundle.systemMessage).not.toContain('Stop hook');
     expect(bundle.systemMessage).not.toContain('<StatusPlaceHolderImpl/>');
     expect(bundle.systemMessage).not.toContain('<memory_summary>');
-    expect(bundle.systemMessage).toContain('[Story Panel Delivery]');
-    expect(bundle.systemMessage).toContain('Plain-Text Stop-Hook Delivery');
     // Effective budget still reserves maxResponseTokens (145k - 5k = 140k)
     expect(bundle.tokenReport.effectiveContextSize).toBe(140000);
     expect(bundle.promptSnapshot.segments.some((s) => s.label === 'Response Length Limit')).toBe(false);
+    expect(bundle.promptSnapshot.segments.some((s) => s.label === 'Story Panel Delivery')).toBe(false);
+
+    // 1b) Agent routing: tool-free story-writer by default, story-writer-web ONLY when Enable Web Search is ON
+    expect(resolveDirectorSubagentTypes('story-writer', { enableWebSearch: false }).writerType).toBe('story-writer');
+    expect(resolveDirectorSubagentTypes('story-writer', { enableWebSearch: true }).writerType).toBe('story-writer-web');
+    expect(resolveDirectorSubagentTypes('story-writer-enhanced', { enableWebSearch: false }).writerType).toBe('story-writer-enhanced');
+    expect(resolveDirectorSubagentTypes('story-writer-enhanced', { enableWebSearch: true }).writerType).toBe('story-writer-enhanced-web');
+
+    // 1c) Post-delete trailing User message completion: appendTurn attaches AI reply in-place without duplicating user message
+    const tmpTrailing = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-trailing-user-'));
+    try {
+      const store = new StoryLogStore(tmpTrailing);
+      store.appendTurn('card-test', { userMessage: 'First move', narrative: 'First reply' });
+      store.appendTurn('card-test', { userMessage: 'Second move', narrative: 'Second reply' });
+      store.deleteLastMessages('card-test', 1); // leaves trailing userOnly turn #2
+      const afterDel = store.readTurns('card-test');
+      expect(afterDel).toHaveLength(2);
+      expect(afterDel[1].userOnly).toBe(true);
+      expect(afterDel[1].userMessage).toBe('Second move');
+      const prevUserTurnId = afterDel[1].turnId;
+
+      const completed = store.appendTurn('card-test', { userMessage: 'Second move', narrative: 'Fresh second reply' });
+      const afterReply = store.readTurns('card-test');
+      expect(afterReply).toHaveLength(2);
+      expect(afterReply[1].userOnly).toBeUndefined();
+      expect(afterReply[1].userMessage).toBe('Second move');
+      expect(afterReply[1].narrative).toBe('Fresh second reply');
+      expect(completed.turnId).not.toBe(prevUserTurnId);
+    } finally {
+      fs.rmSync(tmpTrailing, { recursive: true, force: true });
+    }
 
     // 2) Direct API connections pass includeThoughts via thinkingConfig and maxOutputTokens via generationConfig
     const captured: Array<Record<string, unknown>> = [];

@@ -507,6 +507,7 @@ export function AppView() {
   const [pendingSend, setPendingSend] = useState<string | null>(null);
   const sendingRef = useRef<boolean>(false);
   const pendingBaseLastTurnIdRef = useRef<string | null>(null);
+  const pendingIsTrailingReplyRef = useRef<boolean>(false);
   const [cardFrontend, setCardFrontend] = useState<{ signature: string; payload: CardFrontendPayload } | null>(null);
   const helperScriptCache = useRef<HelperScriptCache>(new Map());
   const [frontendRetry, setFrontendRetry] = useState(0);
@@ -1158,7 +1159,16 @@ export function AppView() {
     rawText: string,
     origin?: { source?: 'ui' | 'im'; imTarget?: ImTargetRef },
   ) {
-    const text = rawText.trim();
+    const curStoryTurns = data?.storyTurns ?? [];
+    const trailingUserTurn =
+      curStoryTurns.length > 0 && curStoryTurns[curStoryTurns.length - 1]?.userOnly
+        ? curStoryTurns[curStoryTurns.length - 1]
+        : null;
+    const rawTrimmed = rawText.trim();
+    const replyingToTrailingUser = !rawTrimmed && Boolean(trailingUserTurn);
+    const text = replyingToTrailingUser
+      ? ((trailingUserTurn?.userMessage ?? '').trim() || 'Continue.')
+      : rawTrimmed;
     if (!text || sendingRef.current || pendingSend) return;
     // SillyTavern `/del` and `/del N` commands (preserves previous message and ALL its < 1/N > swipes)
     if (/^\/del(\s|$)/i.test(text)) {
@@ -1233,11 +1243,13 @@ export function AppView() {
       composerTextRef.current = '';
       setComposerText('');
       if (composerRef.current) composerRef.current.value = '';
+      pendingIsTrailingReplyRef.current = replyingToTrailingUser;
       setPendingSend(text);
       setStatusMsg(`Generating reply via ${activeConn.name}${activeConn.modelId ? ` (${activeConn.modelId})` : ''}...`);
       try {
         const res = await callAppTool(app, 'story_app_generate_turn', {
           userMessage: text,
+          ...(replyingToTrailingUser ? { replyToTrailingUser: true } : {}),
           profileId: activeConn.id,
         });
         if (res?.isError) {
@@ -1273,6 +1285,7 @@ export function AppView() {
     }
     const currentTurns = data?.storyTurns ?? [];
     pendingBaseLastTurnIdRef.current = currentTurns[currentTurns.length - 1]?.turnId ?? null;
+    pendingIsTrailingReplyRef.current = replyingToTrailingUser;
     pendingUserTextRef.current = text;
     let submissionId: string | null = null;
     setPendingSend(text);
@@ -2220,6 +2233,14 @@ export function AppView() {
   }
 
   async function handleContinueLastMessage() {
+    const curTurns = data?.storyTurns ?? [];
+    const lastTurnNow = curTurns.length > 0 ? curTurns[curTurns.length - 1] : null;
+    // When the last message is a trailing User message (e.g. after `/del 1`), Continue generates
+    // a new Assistant reply to that trailing User message across both AGY Native and External APIs.
+    if (lastTurnNow?.userOnly) {
+      await sendTextToChat('');
+      return;
+    }
     const app = appRef.current;
     if (!app || continuing || Boolean(pendingSend)) return;
     setContinuing(true);
@@ -4186,10 +4207,12 @@ export function AppView() {
 
             {pendingSend && (
               <>
-                <div className="user-bubble">
-                  <span className="muted">{data.config.userName || 'User'}: </span>
-                  {pendingSend}
-                </div>
+                {!pendingIsTrailingReplyRef.current && (
+                  <div className="user-bubble">
+                    <span className="muted">{data.config.userName || 'User'}: </span>
+                    {pendingSend}
+                  </div>
+                )}
                 <div className="story-paper">
                   <div className="muted">🕯️ {activeCard?.name ?? 'Character'} is writing… (auto-syncs automatically when finished)</div>
                   <button className="btn btn-xs" type="button" onClick={() => void restorePendingInput()}>
@@ -4382,9 +4405,14 @@ export function AppView() {
                         icon: '🔄',
                         label: 'Regenerate',
                         dividerBefore: true,
-                        disabled: !latestTurn || latestTurn.userOnly || !canSendChat || rollingBack || Boolean(pendingSend),
+                        disabled: !latestTurn || !canSendChat || rollingBack || Boolean(pendingSend),
                         onClick: () => {
-                          if (latestTurn && !latestTurn.userOnly) void handleGenerateSwipe(latestTurn);
+                          if (!latestTurn) return;
+                          if (latestTurn.userOnly) {
+                            void sendTextToChat('');
+                          } else {
+                            void handleGenerateSwipe(latestTurn);
+                          }
                         },
                       },
                       {
@@ -4412,53 +4440,69 @@ export function AppView() {
                   />
                 );
               })()}
-              <textarea
-                id="send_textarea"
-                ref={composerRef}
-                className="composer-input"
-                placeholder={
-                  canSendChat
-                    ? 'Type your message (or /hide X-Y, /unhide, /del N) and press Enter...'
-                    : readOnly
-                      ? 'Read-only preview — reopen panel and load Tavern to edit'
-                      : 'Open from an active chat or select an external/local API in Connections to send'
-                }
-                value={composerText}
-                disabled={!canSendChat}
-                onChange={(e) => {
-                  composerTextRef.current = e.target.value;
-                  setComposerText(e.target.value);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-                    e.preventDefault();
-                    sendTextToChat(composerRef.current?.value ?? composerTextRef.current);
-                  }
-                }}
-              />
-              <button
-                type="button"
-                className="btn composer-preview-btn"
-                disabled={!activeCard || Boolean(pendingSend)}
-                title="Preview Prompt Itemization & Full Raw Prompt Transcript before sending"
-                onClick={() =>
-                  void openPromptItemization({
-                    previewInput: composerRef.current?.value ?? composerTextRef.current,
-                    titleHint: 'Preview Before Sending',
-                  })
-                }
-              >
-                📊
-              </button>
-              <button
-                id="send_but"
-                className="btn btn-primary composer-send"
-                disabled={!canSendChat || Boolean(pendingSend) || Boolean(quickReplyRunningId)}
-                style={{ opacity: composerText.trim() ? 1 : 0.65 }}
-                onClick={() => sendTextToChat(composerRef.current?.value ?? composerTextRef.current)}
-              >
-                Send
-              </button>
+              {(() => {
+                const hasTrailingUserMessage = Boolean(
+                  allStoryTurns.length > 0 && allStoryTurns[allStoryTurns.length - 1]?.userOnly,
+                );
+                return (
+                  <>
+                    <textarea
+                      id="send_textarea"
+                      ref={composerRef}
+                      className="composer-input"
+                      placeholder={
+                        canSendChat
+                          ? hasTrailingUserMessage
+                            ? 'Press Enter or click Send to generate AI reply (or type a new message)...'
+                            : 'Type your message (or /hide X-Y, /unhide, /del N) and press Enter...'
+                          : readOnly
+                            ? 'Read-only preview — reopen panel and load Tavern to edit'
+                            : 'Open from an active chat or select an external/local API in Connections to send'
+                      }
+                      value={composerText}
+                      disabled={!canSendChat}
+                      onChange={(e) => {
+                        composerTextRef.current = e.target.value;
+                        setComposerText(e.target.value);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                          e.preventDefault();
+                          sendTextToChat(composerRef.current?.value ?? composerTextRef.current);
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="btn composer-preview-btn"
+                      disabled={!activeCard || Boolean(pendingSend)}
+                      title="Preview Prompt Itemization & Full Raw Prompt Transcript before sending"
+                      onClick={() =>
+                        void openPromptItemization({
+                          previewInput: composerRef.current?.value ?? composerTextRef.current,
+                          titleHint: 'Preview Before Sending',
+                        })
+                      }
+                    >
+                      📊
+                    </button>
+                    <button
+                      id="send_but"
+                      className="btn btn-primary composer-send"
+                      disabled={!canSendChat || Boolean(pendingSend) || Boolean(quickReplyRunningId)}
+                      style={{ opacity: composerText.trim() || hasTrailingUserMessage ? 1 : 0.65 }}
+                      title={
+                        !composerText.trim() && hasTrailingUserMessage
+                          ? 'Generate AI reply to the trailing user message'
+                          : 'Send message'
+                      }
+                      onClick={() => sendTextToChat(composerRef.current?.value ?? composerTextRef.current)}
+                    >
+                      Send
+                    </button>
+                  </>
+                );
+              })()}
             </div>
 
             <div className="muted" style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>

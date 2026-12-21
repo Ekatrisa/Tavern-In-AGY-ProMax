@@ -3721,13 +3721,25 @@ registerAppAction(
     description:
       'Assembles the full SillyTavern prompt (World Info, Outlets, Presets, Token Budget, Prompt-Only Regex) and calls the active external/local Connection Profile directly from Node without using Antigravity quota.',
     inputSchema: {
-      userMessage: z.string(),
+      userMessage: z.string().optional(),
+      replyToTrailingUser: z.boolean().optional(),
       profileId: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ userMessage, profileId }) => {
-    const trimmed = userMessage.trim();
+  async ({ userMessage, replyToTrailingUser, profileId }) => {
+    const configNow = storage.getConfig();
+    const storyKeyNow = getActiveStoryKey(configNow);
+    const allTurnsNow = storyLog.readTurns(storyKeyNow);
+    const lastTurnNow = allTurnsNow.length > 0 ? allTurnsNow[allTurnsNow.length - 1] : undefined;
+    const rawTrimmed = (userMessage ?? '').trim();
+    const isTrailingReply = Boolean(
+      lastTurnNow?.userOnly &&
+        (replyToTrailingUser || !rawTrimmed || rawTrimmed === (lastTurnNow.userMessage ?? '').trim()),
+    );
+    const trimmed = isTrailingReply
+      ? ((lastTurnNow?.userMessage ?? '').trim() || 'Continue.')
+      : rawTrimmed;
     if (!trimmed) throw new Error('Message text cannot be empty.');
     const target = resolveTargetProfile(profileId);
     if (target.type === 'antigravity_native') {
@@ -3735,6 +3747,7 @@ registerAppAction(
     }
     const assembled = await assembleDirectGenerationBundle(storage, storyLog, {
       pendingInput: trimmed,
+      ...(isTrailingReply ? { overrideTurns: allTurnsNow.slice(0, -1) } : {}),
       omitDeliveryBlock: true,
     });
     if (!assembled) {
@@ -3768,7 +3781,7 @@ registerAppAction(
 
     const committed = await commitStoryTurn(
       {
-        userMessage: trimmed,
+        userMessage: isTrailingReply ? (lastTurnNow?.userMessage ?? '') : trimmed,
         narrative: generated.text,
         thought: generated.thought,
         promptSnapshot: {
@@ -5152,6 +5165,59 @@ registerAppAction(
     const config = storage.getConfig();
     const storyKey = getActiveStoryKey(config);
     const turns = storyLog.readTurns(storyKey);
+    const tailTurn = turns.length > 0 ? turns[turns.length - 1] : undefined;
+    // If the latest message is a trailing User message (no Assistant reply after it yet),
+    // generate a new Assistant reply for that trailing User message instead of no-oping.
+    if (tailTurn?.userOnly) {
+      const trailingPrompt = (tailTurn.userMessage ?? '').trim() || 'Continue.';
+      const assembled = await assembleDirectGenerationBundle(storage, storyLog, {
+        pendingInput: trailingPrompt,
+        overrideTurns: turns.slice(0, -1),
+        omitDeliveryBlock: true,
+      });
+      if (!assembled) throw new Error('No active character card selected.');
+      const cc = assembled.bundle.tokenReport.settings;
+      const generated = await generateWithProfile(target, {
+        systemPrompt: assembled.bundle.systemMessage,
+        userPrompt: trailingPrompt,
+        maxTokens: cc.maxResponseTokens,
+        temperature: cc.temperature,
+        topP: cc.topP,
+        topK: cc.topK,
+        frequencyPenalty: cc.frequencyPenalty,
+        presencePenalty: cc.presencePenalty,
+        enableWebSearch: cc.enableWebSearch,
+        includeThoughts: assembled.config.showModelThinking !== false,
+      });
+      const shared = storage.getSession(DEFAULT_SESSION_ID);
+      clearTurnHandoff(shared);
+      shared.lastIssuedCommitId = undefined;
+      shared.variables = assembled.bundle.variables;
+      shared.lorebookTimedState = assembled.bundle.nextLorebookTimedState;
+      storage.saveSession(shared);
+      const committed = await commitStoryTurn(
+        {
+          userMessage: tailTurn.userMessage ?? '',
+          narrative: generated.text,
+          thought: generated.thought,
+          promptSnapshot: {
+            ...assembled.bundle.promptSnapshot,
+            model: generated.model,
+          },
+        },
+        storage,
+        storyLog,
+      );
+      if (!committed.ok) throw new Error(committed.errorMessage);
+      return {
+        content: [{ type: 'text', text: `Generated Message #${committed.turn.index} via ${target.name}` }],
+        structuredContent: {
+          ...buildBootstrapPayload(),
+          generatedModel: generated.model,
+        },
+      };
+    }
+
     const lastAiTurn = [...turns].reverse().find((t) => !t.userOnly && t.narrative.trim().length > 0);
     if (!lastAiTurn) {
       throw new Error('No previous AI message found to continue.');

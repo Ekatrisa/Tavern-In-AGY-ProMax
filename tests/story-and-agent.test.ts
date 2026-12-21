@@ -142,13 +142,22 @@ describe('StoryLogStore (JSONL story log & rollback)', () => {
 });
 
 describe('Built-in story-writer & story-director Custom Agent manifests', () => {
-  it('exists with valid frontmatter and story_commit_turn guidance', () => {
+  it('binds tools: [] on story-writer with zero meta-engineering jargon and provides story-writer-web with only search_web', () => {
     const agentPath = path.resolve(process.cwd(), 'plugin', 'agents', 'story-writer.md');
     expect(fs.existsSync(agentPath)).toBe(true);
     const md = fs.readFileSync(agentPath, 'utf8');
     expect(md).toContain('name: story-writer');
-    expect(md).not.toContain('- call_mcp_tool');
-    expect(md).toContain('story_commit_turn');
+    expect(md).toContain('tools: []');
+    expect(md).not.toContain('call_mcp_tool');
+    expect(md).not.toContain('story_commit_turn');
+    expect(md).not.toContain('Stop hook');
+
+    const webAgentPath = path.resolve(process.cwd(), 'plugin', 'agents', 'story-writer-web.md');
+    expect(fs.existsSync(webAgentPath)).toBe(true);
+    const webMd = fs.readFileSync(webAgentPath, 'utf8');
+    expect(webMd).toContain('name: story-writer-web');
+    expect(webMd).toContain('- search_web');
+    expect(webMd).not.toContain('story_commit_turn');
 
     const directorPath = path.resolve(process.cwd(), 'plugin', 'agents', 'story-director.md');
     expect(fs.existsSync(directorPath)).toBe(true);

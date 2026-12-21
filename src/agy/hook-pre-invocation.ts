@@ -1,5 +1,6 @@
 import { isDirectMain } from './is-direct-main.js';
 import { activePersonaSignature } from '../core/user-personas.js';
+import { resolveChatCompletionSettings } from '../core/chat-completion.js';
 import { beginTurnHandoff, clearTurnHandoff, formatStaticWriterDispatch, formatTurnHandoff } from '../core/story-turn-handoff.js';
 import { publishRuntimeDataDirPointer, TavernStorage } from '../core/storage.js';
 import {
@@ -418,10 +419,16 @@ export function handlePreInvocation(
     if (convId !== 'default') {
       storage.saveSession(session);
     }
-    const { writerType, analyzerType } = resolveDirectorSubagentTypes(config.directorSubagentType);
-    // Keep story-writer's initial Prompt 100% static (zero per-turn UUID at Token #0) for Gemini KV prefix caching;
-    // turnId is bound on disk and placed strictly at the VERY END of SessionStart's systemMessage.
-    const writerDispatchPrompt = formatStaticWriterDispatch(config.writerCommitMode ?? 'plain_text_stop_hook');
+    const activePresetForRouting = config.activePresetId ? storage.getPreset(config.activePresetId) : null;
+    const ccForRouting = resolveChatCompletionSettings(config.chatCompletion, activePresetForRouting?.samplingMeta);
+    const effectiveCommitMode = config.writerCommitMode ?? 'plain_text_stop_hook';
+    const { writerType, analyzerType } = resolveDirectorSubagentTypes(config.directorSubagentType, {
+      enableWebSearch: ccForRouting.enableWebSearch,
+      commitMode: effectiveCommitMode,
+    });
+    // Keep story-writer's initial Prompt 100% static and pure RP (zero per-turn UUID or tool/hook jargon at Token #0)
+    // for Gemini KV prefix caching and clean in-character thinking.
+    const writerDispatchPrompt = formatStaticWriterDispatch(effectiveCommitMode);
     const postCommitAnalysisNote =
       (analyzerEnabled || tableDbEnabled) && analyzerCfg.executor === 'subagent'
         ? ` If the writer reply includes [PENDING_ANALYSIS:<count> model=<tier>...] (optional type=<agent>), dispatch \`${analyzerType}\` (or the specified type) via invoke_subagent(TypeName="${analyzerType}", Role="Story Background Analyzer", Model="<tier>", Prompt="${ANALYZER_PROMPT_MARKER} 执行当前待处理的后台档案分析任务，并通过 story_update_state 提交结果。"), wait for completion, kill it, repeat while [REMAINING:N] > 0 (max 6 tasks), then strip the tag and reply with only the 1-line receipt.`

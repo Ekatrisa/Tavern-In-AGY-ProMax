@@ -289,6 +289,43 @@ export class StoryLogStore {
     input: Omit<StoryTurn, 'turnId' | 'index' | 'createdAt'>,
   ): StoryTurn {
     const existing = this.readTurns(storyKey);
+    const lastExisting = existing.length > 0 ? existing[existing.length - 1] : undefined;
+
+    // Completing a trailing user-only message (e.g. after `/del 1` or deleting an AI reply):
+    // attach the new Assistant reply directly onto that trailing User turn without creating a duplicate/blank user message.
+    if (
+      !input.userOnly &&
+      lastExisting?.userOnly &&
+      (!input.userMessage?.trim() ||
+        input.userMessage.trim() === (lastExisting.userMessage ?? '').trim())
+    ) {
+      const completed: StoryTurn = {
+        ...input,
+        userOnly: undefined,
+        turnId: `turn-${Date.now()}-${lastExisting.index}`,
+        index: lastExisting.index,
+        userMessage: lastExisting.userMessage,
+        userName: lastExisting.userName ?? input.userName,
+        ...(lastExisting.userHidden ? { userHidden: true } : {}),
+        createdAt: new Date().toISOString(),
+      };
+      delete completed.userOnly;
+      const stash = this.takeSwipeStash(storyKey);
+      if (
+        stash &&
+        stash.index === completed.index &&
+        (stash.userMessage ?? '').trim() === (completed.userMessage ?? '').trim()
+      ) {
+        completed.swipes = [...stash.swipes, turnToSwipe(completed)];
+        completed.swipeId = completed.swipes.length - 1;
+        if (stash.hidden) completed.hidden = true;
+        if (stash.userHidden) completed.userHidden = true;
+      }
+      existing[existing.length - 1] = completed;
+      this.replaceTurns(storyKey, existing);
+      return completed;
+    }
+
     const turn: StoryTurn = {
       ...input,
       turnId: `turn-${Date.now()}-${existing.length + 1}`,

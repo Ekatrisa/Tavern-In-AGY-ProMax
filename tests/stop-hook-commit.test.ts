@@ -90,12 +90,15 @@ describe('plain-text Stop hook auto-commit', () => {
       storage,
     );
     const routerMsg = preRes.injectSteps?.[0]?.systemMessage?.systemMessage ?? '';
-    expect(routerMsg).toContain('without calling any tools');
+    expect(routerMsg).toContain('TypeName="story-writer"');
     const dispatchMatch = routerMsg.match(/Prompt=("[^"]+")/);
     expect(dispatchMatch).toBeTruthy();
     const dispatchPrompt = JSON.parse(dispatchMatch![1]) as string;
-    // KV Prefix Cache invariant: writer Prompt at Token #0 MUST NOT contain per-turn UUID!
+    expect(dispatchPrompt).toBe('Continue the story.');
+    // KV Prefix Cache & pure-RP invariant: writer Prompt at Token #0 MUST NOT contain per-turn UUID or tool/hook jargon!
     expect(dispatchPrompt).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
+    expect(dispatchPrompt).not.toContain('story_commit_turn');
+    expect(dispatchPrompt).not.toContain('Stop hook');
 
     // Boot writer subagent via SessionStart
     const startRes = handleSessionStart(
@@ -107,14 +110,14 @@ describe('plain-text Stop hook auto-commit', () => {
       storage,
     );
     const injectedAll = (startRes.injectSteps ?? []).map((s) => s.systemMessage.systemMessage).join('\n');
-    expect(injectedAll).toContain('[Story Panel Delivery]');
-    expect(injectedAll).toContain('Plain-Text Stop-Hook Delivery');
-    expect(injectedAll).not.toContain('Plain-Text Stop-Hook Delivery Mode Active');
+    // Zero meta-engineering / tool-avoidance / delivery boilerplate in default plain-text mode
+    expect(injectedAll).not.toContain('[Story Panel Delivery]');
+    expect(injectedAll).not.toContain('Plain-Text Stop-Hook Delivery');
     expect(injectedAll).not.toContain('[Response Length Limit]');
     expect(injectedAll).not.toContain('Wrap your brief internal');
-    // Per-turn dispatch UUID is placed strictly at the VERY END of SessionStart systemMessage
-    const activeTurnId = storage.getSession('default').lastIssuedCommitId!;
-    expect(injectedAll.trimEnd().endsWith(`[Tavern RP dispatch: ${activeTurnId}]`)).toBe(true);
+    expect(injectedAll).not.toContain('story_commit_turn');
+    expect(injectedAll).not.toContain('[Tavern RP dispatch:');
+    expect(injectedAll).toContain('我推开书房的门。');
 
     // Simulate compact transcript.jsonl (truncated) alongside full transcript_full.jsonl
     const logDir = path.join(dir, 'logs');

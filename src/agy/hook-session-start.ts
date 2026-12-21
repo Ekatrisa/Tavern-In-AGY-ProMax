@@ -336,11 +336,22 @@ export function handleSessionStart(
       recentTurnTexts.push(includeNames ? `${card.name}: ${cleaned}` : cleaned);
     }
   }
+  // If replying directly to an existing trailing user-only turn (e.g. after `/del 1` or deleting an AI reply),
+  // exclude that trailing user-only turn from historyBuilder so it is injected once cleanly via currentUserInput
+  // (preserving exact Depth >= 1 / Depth 0 positioning and avoiding duplicate user messages).
+  const trailingUserTurnMatchesPending = Boolean(
+    pendingDirectorInput &&
+      historyTurns.length > 0 &&
+      historyTurns[historyTurns.length - 1].userOnly &&
+      (historyTurns[historyTurns.length - 1].userMessage ?? '').trim() === pendingDirectorInput.trim(),
+  );
+  const historyForBuilder = trailingUserTurnMatchesPending ? historyTurns.slice(0, -1) : historyTurns;
+
   const historyBuilder: HistoryBuilder | undefined =
-    historyTurns.length > 0
+    historyForBuilder.length > 0
       ? (budgetTokens, opts) =>
           storyLog.formatForForkResume(
-            historyTurns,
+            historyForBuilder,
             card.name,
             config.legacyUserName || config.userName || 'User',
             {
@@ -352,7 +363,7 @@ export function handleSessionStart(
             activeRegexScripts,
           )
       : undefined;
-  if (pendingDirectorInput) {
+  if (pendingDirectorInput && !trailingUserTurnMatchesPending) {
     recentTurnTexts.push(pendingDirectorInput);
   }
 
@@ -460,13 +471,12 @@ export function handleSessionStart(
   const plainTextStopMode =
     (config.writerCommitMode ?? 'plain_text_stop_hook') === 'plain_text_stop_hook' &&
     Boolean(session.isWriterSubagent);
-  // Place any per-turn dispatch/delivery metadata strictly at the VERY END of systemMessage
-  // (after Chat History, Current Turn Input, and [Story Panel Delivery]) so Token #0..Chat History
-  // remains 100% static for Gemini KV Prefix Caching.
-  const handoff = !turnId
-    ? ''
-    : plainTextStopMode
-      ? `[Tavern RP dispatch: ${turnId}]`
+  // In default plain-text Stop-hook mode, stopHookTurnId is persisted on disk in the session
+  // so zero meta-engineering / dispatch UUID text ever pollutes the end of the prompt.
+  // Only classic `mcp_tool` mode appends the turnId tool-call handoff at the end.
+  const handoff =
+    plainTextStopMode || !turnId
+      ? ''
       : hostBoundWriter
         ? `The host normally attaches this turn ID. Omit it on the first tool call. Only if the hook was unavailable and this exact turn is still active, use its fixed fallback: ${turnId}. Do not retry a stale reply.`
         : formatTurnHandoff(turnId);
