@@ -186,6 +186,7 @@ function hydrateLegacyCardHelperScripts(card: CharacterCard): CharacterCard {
 export class TavernStorage {
   readonly rootDir: string;
   private readonly jsonCache = new Map<string, { mtimeMs: number; size: number; data: unknown }>();
+  private lastGoodConfig: TavernConfig | null = null;
 
   constructor(dataDir?: string) {
     this.rootDir = resolveDataDir(dataDir);
@@ -226,17 +227,65 @@ export class TavernStorage {
 
   // --- Config ---
   getConfig(): TavernConfig {
-    const saved = readJsonSafe<Partial<TavernConfig>>(this.subPath('config.json'));
-    return { ...createDefaultConfig(), ...(saved ?? {}) };
+    const configPath = this.subPath('config.json');
+    const saved = readJsonSafe<Partial<TavernConfig>>(configPath);
+    if (saved) {
+      const merged = { ...createDefaultConfig(), ...saved };
+      this.lastGoodConfig = merged;
+      return merged;
+    }
+    if (fs.existsSync(configPath) && this.lastGoodConfig) {
+      return { ...this.lastGoodConfig };
+    }
+    return createDefaultConfig();
   }
 
   saveConfig(patch: Partial<TavernConfig>): TavernConfig {
-    const merged = { ...this.getConfig(), ...patch };
-    if (merged.userPersonas && !patch.userPersonas && (patch.userName !== undefined || patch.userPersona !== undefined)) {
+    const configPath = this.subPath('config.json');
+    let base: TavernConfig;
+    if (fs.existsSync(configPath)) {
+      let disk: Partial<TavernConfig> | null = null;
+      for (let attempt = 0; attempt < 8; attempt++) {
+        disk = readJsonSafe<Partial<TavernConfig>>(configPath);
+        if (disk) break;
+        sleepSync(15 * (attempt + 1));
+      }
+      if (disk) {
+        base = { ...createDefaultConfig(), ...disk };
+      } else if (this.lastGoodConfig) {
+        base = { ...this.lastGoodConfig };
+      } else {
+        throw new Error('Failed to read live config.json on disk; refusing to overwrite with defaults.');
+      }
+    } else {
+      base = createDefaultConfig();
+    }
+    // Guard required/core fields against accidental `undefined` overwrites while still allowing
+    // explicit clearing of optional nullable selection fields (e.g. activeCardId / activePresetId).
+    const CLEARABLE_OPTIONAL_KEYS = new Set<string>([
+      'activeCardId',
+      'activePresetId',
+      'legacyUserName',
+      'userAvatarDataUrl',
+      'activeConnectionProfileId',
+    ]);
+    const mergedRecord: Record<string, unknown> = { ...base };
+    for (const [k, v] of Object.entries(patch as Record<string, unknown>)) {
+      if (v === undefined) {
+        if (CLEARABLE_OPTIONAL_KEYS.has(k)) {
+          delete mergedRecord[k];
+        }
+        continue;
+      }
+      mergedRecord[k] = v;
+    }
+    const merged: TavernConfig = mergedRecord as unknown as TavernConfig;
+    if (merged.userPersonas && patch.userPersonas === undefined && (patch.userName !== undefined || patch.userPersona !== undefined)) {
       // A legacy caller updated only the scalar projection; keep its selected profile in sync.
       merged.userPersonas = readUserPersonas(merged);
     }
-    writeJsonAtomic(this.subPath('config.json'), merged);
+    writeJsonAtomic(configPath, merged);
+    this.lastGoodConfig = merged;
     return merged;
   }
 

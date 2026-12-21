@@ -2554,3 +2554,532 @@ body {
   border: 1px solid var(--ink-border);
   border-radius: 3px;
 }
+
+
+/* ============================================================================
+   TavernInAGY ProMax v2.0 — Vintage Broadsheet Gazette & 85%-Story Shell
+   ============================================================================ */
+
+.app-shell.v2-shell {
+  position: relative;
+  padding: 0;
+  gap: 0;
+  height: 100vh;
+  overflow: hidden;
+}
+
+/* --- 42px Single-Row Newspaper Masthead Top Bar --- */
+.masthead-bar {
+  height: 42px;
+  min-height: 42px;
+  max-height: 42px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 0 8px;
+  background: var(--ink-header);
+  border-bottom: 3px double var(--ink-border-strong);
+  flex-shrink: 0;
+  z-index: 30;
+}
+
+.masthead-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.masthead-status-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 2px;
+  border: 1px solid var(--ink-border);
+  background: var(--ink-surface-2);
+  color: var(--ink-text);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.masthead-status-btn:disabled {
+  cursor: default;
+  opacity: 0.9;
+}
+
+.masthead-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.masthead-dot.ready {
+  background: #2e8b57;
+  box-shadow: 0 0 0 2px rgba(46, 139, 87, 0.22);
+}
+
+.masthead-dot.writing {
+  background: var(--ink-accent);
+  animation: mastheadPulse 1.1s ease-in-out infinite;
+}
+
+.masthead-dot.paused {
+  background: var(--ink-text-dim);
+}
+
+@keyframes mastheadPulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.4; transform: scale(0.82); }
+}
+
+.masthead-avatar {
+  width: 22px;
+  height: 22px;
+  border-radius: 2px;
+  object-fit: cover;
+  border: 1px solid var(--ink-border-strong);
+  flex-shrink: 0;
+}
+
+.masthead-title {
+  font-family: Georgia, "Playfair Display", "Book Antiqua", serif;
+  font-weight: 700;
+  font-size: 14px;
+  color: var(--ink-text-bright);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  letter-spacing: 0.01em;
+}
+
+.masthead-right {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.masthead-token-pill {
+  padding: 2px 6px;
+  border: 1px solid var(--ink-border);
+  border-radius: 2px;
+  background: var(--ink-surface-2);
+  color: var(--ink-text-muted);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.masthead-token-pill:hover {
+  border-color: var(--ink-accent);
+  color: var(--ink-text-bright);
+}
+
+.masthead-token-pill.warn {
+  border-color: #b58328;
+  color: #b58328;
+}
+
+.masthead-token-pill.over {
+  border-color: var(--ink-danger);
+  color: var(--ink-danger);
+}
+
+.masthead-icon-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: 2px;
+  background: transparent;
+  color: var(--ink-text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  position: relative;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.masthead-icon-btn:hover:not(:disabled) {
+  background: var(--ink-surface-2);
+  border-color: var(--ink-border);
+  color: var(--ink-text-bright);
+}
+
+.masthead-icon-btn.active {
+  background: var(--ink-accent-soft);
+  border-color: var(--ink-accent);
+  color: var(--ink-accent);
+}
+
+.masthead-icon-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.masthead-icon-badge {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ink-accent);
+}
+
+.masthead-sep {
+  width: 1px;
+  height: 18px;
+  background: var(--ink-border);
+  margin: 0 2px;
+  flex-shrink: 0;
+}
+
+@container (max-width: 480px) {
+  .masthead-status-label { display: none; }
+  .masthead-token-pill { font-size: 10px; padding: 2px 4px; }
+  .masthead-icon-btn { width: 25px; height: 26px; }
+}
+
+/* --- Main Chat Stage (Always Mounted — Zero Scroll Jump!) --- */
+.chat-stage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  padding: 4px 8px 6px;
+  gap: 4px;
+}
+
+/* --- Slide-Over Overlay Drawer --- */
+.v2-drawer-backdrop {
+  position: absolute;
+  inset: 42px 0 0 0;
+  z-index: 40;
+  background: rgba(12, 10, 8, 0.35);
+  display: flex;
+  justify-content: flex-end;
+  animation: v2FadeIn 0.14s ease;
+}
+
+.v2-drawer-panel {
+  width: min(100%, 720px);
+  height: 100%;
+  background: var(--ink-bg);
+  border-left: 3px double var(--ink-border-strong);
+  box-shadow: -8px 0 28px rgba(0, 0, 0, 0.28);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  animation: v2SlideIn 0.16s ease;
+}
+
+.v2-drawer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--ink-header);
+  border-bottom: 3px double var(--ink-border-strong);
+  flex-shrink: 0;
+}
+
+.v2-drawer-title {
+  font-family: Georgia, "Playfair Display", "Book Antiqua", serif;
+  font-weight: 700;
+  font-size: 14px;
+  color: var(--ink-text-bright);
+  letter-spacing: 0.02em;
+}
+
+.v2-drawer-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px 12px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+@keyframes v2FadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes v2SlideIn {
+  from { transform: translateX(18px); opacity: 0.6; }
+  to { transform: translateX(0); opacity: 1; }
+}
+
+/* --- Novel Broadsheet View vs Card View --- */
+.chat-stream.layout-broadsheet {
+  gap: 2px;
+  padding: 6px 4px 12px;
+}
+
+.chat-stream.layout-broadsheet > .story-paper {
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid var(--ink-border);
+  border-radius: 0;
+  box-shadow: none;
+  padding: 10px 6px 14px;
+}
+
+.chat-stream.layout-broadsheet > .user-bubble {
+  background: var(--ink-accent-soft);
+  border: none;
+  border-left: 3px solid var(--ink-accent);
+  border-radius: 0;
+  padding: 7px 12px;
+  margin-top: 6px;
+  margin-bottom: 4px;
+}
+
+/* Optional subtle Drop-Cap on opening Assistant paragraphs */
+.gazette-drop-caps .story-paper .story-prose > p:first-of-type::first-letter {
+  font-family: Georgia, "Playfair Display", "Book Antiqua", serif;
+  float: left;
+  font-size: 2.35em;
+  line-height: 0.86;
+  padding: 3px 6px 0 0;
+  font-weight: 700;
+  color: var(--ink-accent);
+}
+
+/* --- Visual Context Cutoff Editorial Divider Line --- */
+.context-cutoff-divider {
+  width: 100%;
+  max-width: var(--reading-max-width);
+  margin: 10px auto;
+  padding: 7px 12px;
+  border-top: 3px double var(--ink-accent);
+  border-bottom: 3px double var(--ink-accent);
+  background: var(--ink-accent-soft);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  text-align: center;
+  font-family: Georgia, "Book Antiqua", serif;
+  font-size: 11px;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--ink-accent);
+}
+
+.context-cutoff-divider .cutoff-sub {
+  font-family: var(--font-ui);
+  font-size: 10.5px;
+  letter-spacing: 0.02em;
+  text-transform: none;
+  color: var(--ink-text-muted);
+}
+
+/* --- In-Chat Search & Bookmarks Bar --- */
+.chat-search-bar {
+  background: var(--ink-surface);
+  border: 1px solid var(--ink-border-strong);
+  border-bottom: 3px double var(--ink-border-strong);
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.chat-search-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.chat-search-input {
+  flex: 1;
+  font-size: 12px;
+  padding: 4px 8px;
+}
+
+.chat-search-results {
+  max-height: 210px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  border-top: 1px solid var(--ink-border);
+  padding-top: 5px;
+}
+
+.chat-search-hit {
+  text-align: left;
+  background: var(--ink-surface-2);
+  border: 1px solid var(--ink-border);
+  border-radius: 2px;
+  padding: 5px 8px;
+  cursor: pointer;
+  color: var(--ink-text);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.chat-search-hit:hover {
+  border-color: var(--ink-accent);
+  background: var(--ink-accent-soft);
+}
+
+.chat-search-hit-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.chat-search-hit-snippet {
+  font-size: 11.5px;
+  color: var(--ink-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.msg-jump-highlight {
+  outline: 2px solid var(--ink-accent);
+  outline-offset: 2px;
+  transition: outline-color 0.4s ease;
+}
+
+/* --- Floating "↓ Latest" Pill (Smart Scroll Lock) --- */
+.scroll-latest-pill {
+  position: absolute;
+  right: 16px;
+  bottom: 78px;
+  z-index: 25;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--ink-accent);
+  background: var(--ink-surface);
+  color: var(--ink-text-bright);
+  font-size: 11.5px;
+  font-weight: 600;
+  box-shadow: 0 3px 12px rgba(0, 0, 0, 0.22);
+  cursor: pointer;
+}
+
+.scroll-latest-pill:hover {
+  background: var(--ink-accent);
+  color: #fff;
+}
+
+.scroll-latest-pill .pill-new-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ink-accent);
+}
+
+.scroll-latest-pill:hover .pill-new-dot {
+  background: #fff;
+}
+
+/* --- Decluttered Single-Row Quick Reply Scroll Strip & Slim Composer --- */
+.qr-bar.qr-bar-scroll {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+  padding-bottom: 1px;
+}
+
+.qr-bar.qr-bar-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+.qr-bar.qr-bar-scroll .qr-pill {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.qr-bar.qr-bar-scroll .qr-bar-controls {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.composer-format-strip {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 0;
+}
+
+.composer-format-btn {
+  padding: 2px 8px;
+  font-family: Georgia, serif;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.composer-slim-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 5px;
+}
+
+.composer-slim-input {
+  flex: 1;
+  min-height: 34px;
+  max-height: 140px;
+  height: 34px;
+  padding: 6px 9px;
+  resize: none;
+  overflow-y: auto;
+  line-height: 1.45;
+  font-size: 13px;
+}
+
+.composer-send-icon {
+  min-width: 34px;
+  height: 34px;
+  padding: 0 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  flex-shrink: 0;
+}
+
+.composer-qr-toggle {
+  width: 30px;
+  height: 34px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}

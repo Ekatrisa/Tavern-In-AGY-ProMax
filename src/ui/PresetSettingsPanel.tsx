@@ -25,6 +25,8 @@ export interface TokenReport {
   wiEffectiveBudget?: number;
   turnCount: number;
   hiddenMessageCount: number;
+  contextCutoffMessageId?: number | null;
+  trimmedHistoryCount?: number;
   settings: ChatCompletionSettings;
 }
 

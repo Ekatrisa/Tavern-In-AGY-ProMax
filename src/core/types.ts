@@ -928,6 +928,16 @@ export interface TavernConfig {
   quickReplies?: QuickReplyButton[];
   /** Optional named-branch & fork-checkpoint metadata keyed by storyKey */
   chatSlotMeta?: Record<string, ChatSlotMeta>;
+  /** Chat presentation mode: continuous Novel Broadsheet vs bordered Card View */
+  chatLayoutMode?: 'broadsheet' | 'card';
+  /** Render subtle editorial Drop-Cap on opening Assistant paragraphs in Newspaper themes */
+  dropCaps?: boolean;
+  /** Show compact mobile/iPad formatting helper bar (`" "` and `* *` buttons) above composer */
+  showFormatBar?: boolean;
+  /** Show or collapse the horizontal Quick Reply strip above composer */
+  showQuickReplies?: boolean;
+  /** Bookmarked message keys per branch (`storyKey -> ["greeting:0", "<turnId>:assistant", ...]`) */
+  bookmarkedMessages?: Record<string, string[]>;
   /** Show collapsible "💭 Thought Process" bar on assistant messages & instruct AGY Native writer to emit <think> (default true) */
   showModelThinking?: boolean;
   /** Per-chat/branch linked standalone World Info lorebook IDs (`storyKey -> lorebookId[]`) */
@@ -966,7 +976,7 @@ export function resolveAiLoreNotebookConfig(
 
 export function createDefaultUiStudioConfig(): UiStudioConfig {
   return {
-    activeThemeId: 'catppuccin-mocha-neon',
+    activeThemeId: 'aged-sepia-gazette',
     customCss: '',
     normalizeLegacyInlineStyles: true,
     savedPresets: [],
@@ -1473,12 +1483,17 @@ export function createDefaultConfig(): TavernConfig {
     proseFontSize: 14,
     proseLineHeight: 1.7,
     maxReadingWidth: 0,
-    fontFamily: 'clean_sans',
-    proseColor: '#e2dcd3',
-    dialogueColor: '#99c69b',
-    thoughtColor: '#b9ae9c',
+    fontFamily: 'gazette_serif',
+    proseColor: '',
+    dialogueColor: '',
+    thoughtColor: '',
     thoughtItalic: true,
-    singleQuoteColor: '#d4b483',
+    singleQuoteColor: '',
+    chatLayoutMode: 'broadsheet',
+    dropCaps: true,
+    showFormatBar: false,
+    showQuickReplies: true,
+    bookmarkedMessages: {},
     connectionProfiles: createDefaultConnectionProfiles(),
     activeConnectionProfileId: ANTIGRAVITY_NATIVE_PROFILE_ID,
     quickReplies: createDefaultQuickReplies(),

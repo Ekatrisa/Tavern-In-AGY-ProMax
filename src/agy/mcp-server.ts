@@ -44,6 +44,7 @@ import {
   testConnectionProfile,
 } from './connection-client.js';
 import { estimateTokens } from '../core/tokenizer.js';
+import { extractThinkingBlocks } from '../core/thinking-utils.js';
 import { buildMessageIdMap } from '../core/message-ids.js';
 import {
   MAX_CONTEXT_SIZE,
@@ -519,6 +520,9 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
       ? configuredSlot
       : 'default';
   const storyKey = resolveStoryKey(cardId, activeChatSlot);
+  if (!opts?.slimForPanelOpen) {
+    storyLog.pruneEmptyAssistantStubs(storyKey);
+  }
   const storyTurns = opts?.slimForPanelOpen ? [] : storyLog.readTurns(storyKey);
 
   const activeCardObj = config.activeCardId ? cards.find((c) => c.id === config.activeCardId) : undefined;
@@ -548,6 +552,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
     branchLoreNotebook: opts?.slimForPanelOpen ? { content: '' } : storage.getBranchLoreNotebook(storyKey),
     directorTurnBusy: opts?.slimForPanelOpen ? false : isDirectorBusy(storage),
     activeChatLorebookIds: config.chatLorebookIds?.[storyKey] ?? [],
+    activeBookmarks: config.bookmarkedMessages?.[storyKey] ?? [],
     cards: cards.map((c) => {
       const isActiveCard = c.id === config.activeCardId;
       const avatarSize = c.avatarDataUrl?.length ?? 0;
@@ -605,6 +610,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
               outletName: e.outletName,
               depth: e.depth,
               tokens: estimateTokens(e.content),
+              contentPreview: (e.content ?? '').slice(0, 1600),
             }))
           : undefined,
         hasFrontendHtml: Boolean(
@@ -4528,6 +4534,10 @@ registerAppAction(
       thoughtColor: z.string().max(40).optional(),
       thoughtItalic: z.boolean().optional(),
       singleQuoteColor: z.string().max(40).optional(),
+      chatLayoutMode: z.enum(['broadsheet', 'card']).optional(),
+      dropCaps: z.boolean().optional(),
+      showFormatBar: z.boolean().optional(),
+      showQuickReplies: z.boolean().optional(),
       activeConnectionProfileId: z.string().max(120).optional(),
       connectionProfiles: z
         .array(
@@ -5814,6 +5824,227 @@ registerAppAction(
 );
 
 registerAppAction(
+  'story_app_insert_message',
+  {
+    title: 'Insert Manual Assistant or User Message (Zero AI Call)',
+    description:
+      'Appends or inserts a manual Assistant or User message directly into the active branch without invoking any AI model. Parses <think> blocks and preserves <internal_states> markup.',
+    inputSchema: {
+      role: z.enum(['user', 'assistant']),
+      text: z.string().min(1),
+      afterTurnId: z.string().optional(),
+      afterPart: z.enum(['user', 'assistant']).optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ role, text, afterTurnId, afterPart }) => {
+    const config = storage.getConfig();
+    const storyKey = getActiveStoryKey(config);
+    if (role === 'assistant') {
+      const parsed = storyTurnText(text);
+      const extracted = extractThinkingBlocks(parsed.narrative);
+      const { insertedTurn } = storyLog.insertManualMessage(storyKey, {
+        role: 'assistant',
+        text: extracted.cleaned || parsed.narrative,
+        displayNarrative: parsed.displayNarrative,
+        thought: extracted.thought,
+        afterTurnId,
+        afterPart,
+      });
+      return {
+        content: [{ type: 'text', text: `Added Assistant message at turn #${insertedTurn.index}` }],
+        structuredContent: buildBootstrapPayload(),
+      };
+    }
+    const { insertedTurn } = storyLog.insertManualMessage(storyKey, {
+      role: 'user',
+      text,
+      userName: config.userName || 'User',
+      afterTurnId,
+      afterPart,
+    });
+    return {
+      content: [{ type: 'text', text: `Added User message at turn #${insertedTurn.index}` }],
+      structuredContent: buildBootstrapPayload(),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_add_swipe',
+  {
+    title: 'Paste Manual Text as New Swipe on Assistant Message',
+    description:
+      'Appends manually pasted text as a new swipe alternative on an existing Assistant message and switches active swipe to it.',
+    inputSchema: {
+      turnId: z.string(),
+      text: z.string().min(1),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ turnId, text }) => {
+    const config = storage.getConfig();
+    const storyKey = getActiveStoryKey(config);
+    const parsed = storyTurnText(text);
+    const extracted = extractThinkingBlocks(parsed.narrative);
+    const { updatedTurn } = storyLog.addManualSwipe(storyKey, turnId, {
+      text: extracted.cleaned || parsed.narrative,
+      displayNarrative: parsed.displayNarrative,
+      thought: extracted.thought,
+    });
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `Added swipe ${(updatedTurn.swipeId ?? 0) + 1}/${updatedTurn.swipes?.length ?? 1}`,
+        },
+      ],
+      structuredContent: buildBootstrapPayload(),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_toggle_bookmark',
+  {
+    title: 'Toggle Bookmark on Message',
+    description: 'Bookmarks or unbookmarks a message key (`greeting:0` or `<turnId>:user|assistant`) in the active branch.',
+    inputSchema: {
+      key: z.string().min(1).max(200),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ key }) => {
+    const config = storage.getConfig();
+    const storyKey = getActiveStoryKey(config);
+    const current = new Set(config.bookmarkedMessages?.[storyKey] ?? []);
+    const added = !current.has(key);
+    if (added) current.add(key);
+    else current.delete(key);
+    storage.saveConfig({
+      bookmarkedMessages: {
+        ...(config.bookmarkedMessages ?? {}),
+        [storyKey]: Array.from(current),
+      },
+    });
+    return {
+      content: [{ type: 'text', text: added ? 'Message bookmarked' : 'Bookmark removed' }],
+      structuredContent: buildBootstrapPayload(),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_search_chat',
+  {
+    title: 'Search Full Branch History & Bookmarks',
+    description:
+      'Searches full text across ALL messages in the active branch (even beyond the 200-turn UI boot window), supports direct `#MessageID` lookup, and filters by bookmarks.',
+    inputSchema: {
+      query: z.string().max(400).optional(),
+      bookmarksOnly: z.boolean().optional(),
+      limit: z.number().int().min(1).max(200).optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ query, bookmarksOnly, limit }) => {
+    const config = storage.getConfig();
+    const storyKey = getActiveStoryKey(config);
+    const card = config.activeCardId ? storage.getCard(config.activeCardId) : null;
+    const openingText = card
+      ? resolveActiveOpeningGreeting(card, config.activeGreetingIndices?.[storyKey] ?? 0)
+      : '';
+    const hasOpening = Boolean(openingText);
+    const greetingHidden = Boolean(config.hiddenGreetings?.[storyKey]);
+    const turns = storyLog.readTurns(storyKey);
+    const idMap = buildMessageIdMap(turns, { hasOpening, greetingHidden });
+    const turnById = new Map(turns.map((t) => [t.turnId, t]));
+    const bookmarkSet = new Set(config.bookmarkedMessages?.[storyKey] ?? []);
+    const q = (query ?? '').trim();
+    const qLower = q.toLowerCase();
+    const idMatch = q.match(/^#?(\d+)$/);
+    const targetMsgId = idMatch ? Number(idMatch[1]) : null;
+    const maxResults = limit ?? 80;
+
+    const results: Array<{
+      messageId: number;
+      key: string;
+      turnId?: string;
+      kind: 'greeting' | 'user' | 'assistant';
+      speaker: string;
+      snippet: string;
+      bookmarked: boolean;
+      hidden: boolean;
+      tokens: number;
+    }> = [];
+
+    for (const entry of idMap) {
+      const key = entry.kind === 'greeting' ? 'greeting:0' : `${entry.turnId}:${entry.kind}`;
+      const bookmarked = bookmarkSet.has(key);
+      if (bookmarksOnly && !bookmarked) continue;
+
+      let fullText = '';
+      let speaker = card?.name ?? 'Character';
+      if (entry.kind === 'greeting') {
+        fullText = openingText;
+      } else {
+        const turn = entry.turnId ? turnById.get(entry.turnId) : undefined;
+        if (!turn) continue;
+        if (entry.kind === 'user') {
+          fullText = turn.userMessage ?? '';
+          speaker = turn.userName || config.userName || 'User';
+        } else {
+          fullText = turn.displayNarrative ?? turn.narrative ?? '';
+        }
+      }
+
+      if (q) {
+        const matchesId = targetMsgId !== null && entry.id === targetMsgId;
+        const idx = fullText.toLowerCase().indexOf(qLower);
+        if (!matchesId && idx < 0) continue;
+        const start = idx >= 0 ? Math.max(0, idx - 45) : 0;
+        const snippetRaw = fullText.slice(start, start + 150).replace(/\s+/g, ' ').trim();
+        const snippet = (start > 0 ? '…' : '') + snippetRaw + (start + 150 < fullText.length ? '…' : '');
+        results.push({
+          messageId: entry.id,
+          key,
+          turnId: entry.turnId,
+          kind: entry.kind,
+          speaker,
+          snippet,
+          bookmarked,
+          hidden: entry.hidden,
+          tokens: estimateTokens(fullText),
+        });
+      } else {
+        const snippetRaw = fullText.slice(0, 150).replace(/\s+/g, ' ').trim();
+        results.push({
+          messageId: entry.id,
+          key,
+          turnId: entry.turnId,
+          kind: entry.kind,
+          speaker,
+          snippet: snippetRaw + (fullText.length > 150 ? '…' : ''),
+          bookmarked,
+          hidden: entry.hidden,
+          tokens: estimateTokens(fullText),
+        });
+      }
+      if (results.length >= maxResults) break;
+    }
+
+    return {
+      content: [{ type: 'text', text: `Found ${results.length} matching message(s)` }],
+      structuredContent: {
+        results,
+        totalMessages: idMap.length,
+        totalBookmarks: bookmarkSet.size,
+      },
+    };
+  },
+);
+
+registerAppAction(
   'story_app_edit_turn_summary',
   {
     title: 'Edit Story Turn Memory Summary',
@@ -6043,6 +6274,8 @@ registerAppAction(
     if (canceled) {
       clearTurnHandoff(session);
       storage.saveSession(session);
+      const cfg = storage.getConfig();
+      storyLog.pruneEmptyAssistantStubs(getActiveStoryKey(cfg));
     }
     return {
       content: [{ type: 'text', text: canceled ? 'submission canceled' : 'submission no longer active' }],

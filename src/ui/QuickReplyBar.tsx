@@ -79,7 +79,7 @@ export function QuickReplyBar({
 
   return (
     <div className="qr-bar-wrap">
-      <div className="qr-bar">
+      <div className="qr-bar qr-bar-scroll">
         {activeButtons.map((btn) => {
           const isRunning = runningId === btn.id;
           const targetName = profileNameMap.get(btn.profileId) ?? btn.profileId;
@@ -101,7 +101,7 @@ export function QuickReplyBar({
         {canUndo && (
           <button
             type="button"
-            className="btn btn-xs"
+            className="btn btn-xs qr-pill"
             disabled={Boolean(runningId)}
             title="Restore input box text before last Quick Reply transform"
             onClick={onUndo}
@@ -117,7 +117,7 @@ export function QuickReplyBar({
             title="Add a new Quick Reply / Vibe translator button"
             onClick={openNew}
           >
-            + Add
+            +
           </button>
           <button
             type="button"
@@ -128,7 +128,7 @@ export function QuickReplyBar({
               setEditing(null);
             }}
           >
-            Edit
+            ✎
           </button>
         </div>
       </div>

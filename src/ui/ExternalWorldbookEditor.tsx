@@ -57,17 +57,27 @@ export function ExternalWorldbookEditor({
   const [conflict, setConflict] = useState(false);
   const [dragKey, setDragKey] = useState<string | null>(null);
   const [dropKey, setDropKey] = useState<string | null>(null);
+  const [entrySearch, setEntrySearch] = useState('');
   const dirty = hasEntryChanges(editing);
   const retainDraft = useRef(false);
   retainDraft.current = dirty || saving;
 
-  // Always auto-sort World Info entries by numeric Insertion Order ascending
+  // Always auto-sort World Info entries by numeric Insertion Order ascending,
+  // with full-content search matching titles, primary/secondary keywords, outlets, AND body content!
   const sortedEntries = useMemo(() => {
     if (!snapshot) return [];
+    const q = entrySearch.trim().toLowerCase();
     return Object.entries(snapshot.document.entries)
       .map(([key, entry], idx) => ({ key, entry, idx, order: readEntryOrder(entry) }))
+      .filter(({ entry }) => {
+        if (!q) return true;
+        const keys = Array.isArray(entry.key) ? entry.key.join(' ') : '';
+        const secKeys = Array.isArray(entry.keysecondary) ? entry.keysecondary.join(' ') : '';
+        const hay = `${entry.comment ?? ''} ${keys} ${secKeys} ${entry.content ?? ''} ${entry.outletName ?? ''}`.toLowerCase();
+        return hay.includes(q);
+      })
       .sort((a, b) => (a.order !== b.order ? a.order - b.order : a.idx - b.idx));
-  }, [snapshot]);
+  }, [snapshot, entrySearch]);
 
   const loadEntries = useCallback(async () => {
     const request = ++loadRequest.current;
@@ -185,7 +195,7 @@ export function ExternalWorldbookEditor({
     </div>
   );
 
-  const canDrag = !loading && !saving && !dirty && !editing;
+  const canDrag = !loading && !saving && !dirty && !editing && !entrySearch.trim();
 
   return (
     <div className="worldbook-editor">
@@ -204,8 +214,26 @@ export function ExternalWorldbookEditor({
           <div className="st-prompt-list worldbook-entry-list">
             {loading && !editing && <span className="muted" role="status">Loading World Info…</span>}
             {!editing && (readError || conflict) && retry}
+            {snapshot && !loading && Object.keys(snapshot.document.entries).length > 0 && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 4 }}>
+                <input
+                  className="input"
+                  style={{ flex: 1, fontSize: 12, padding: '3px 7px' }}
+                  placeholder="🔍 Search entries by title, keywords, outlet, or full content…"
+                  value={entrySearch}
+                  onChange={(e) => setEntrySearch(e.target.value)}
+                />
+                {entrySearch && (
+                  <button type="button" className="btn btn-xs" onClick={() => setEntrySearch('')}>
+                    Clear
+                  </button>
+                )}
+              </div>
+            )}
             {!loading && !readError && snapshot && sortedEntries.length === 0 && (
-              <span className="muted">This lorebook has no entries.</span>
+              <span className="muted">
+                {entrySearch.trim() ? 'No entries match your search.' : 'This lorebook has no entries.'}
+              </span>
             )}
             {snapshot && (!loading || editing) && sortedEntries.map(({ key, entry, order }) => {
               const selected = editing?.key === key;

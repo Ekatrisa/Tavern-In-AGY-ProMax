@@ -10,6 +10,7 @@ import { evaluateMacros, type MacroContext } from '../core/macro-engine.js';
 import { groupOutletEntries, resolveStackedLorebooks, scanLorebooks } from '../core/lorebook-engine.js';
 import { SYSTEM_MARKER_MAP } from '../core/preset-parser.js';
 import { resolveRegexScripts } from '../core/regex-engine.js';
+import { buildMessageIdMap } from '../core/message-ids.js';
 import { StoryLogStore, resolveStoryKey, visibleTurnsForContext } from '../core/story-log.js';
 import { stripThinkingBlocks } from '../core/thinking-utils.js';
 import { estimateTokens } from '../core/tokenizer.js';
@@ -30,6 +31,10 @@ export interface PromptTokenReportResult extends PromptTokenReport {
   turnCount: number;
   /** Hidden message count (excluded from context and Total Tokens) */
   hiddenMessageCount: number;
+  /** First (oldest) message ID included in active context when older messages were trimmed; null if all fit */
+  contextCutoffMessageId?: number | null;
+  /** Count of unhidden older messages trimmed outside the active context window */
+  trimmedHistoryCount?: number;
 }
 
 export interface InspectPromptItem {
@@ -233,10 +238,30 @@ export async function buildPromptTokenReport(
 ): Promise<PromptTokenReportResult | null> {
   const assembled = await assembleDirectGenerationBundle(storage, storyLog, opts);
   if (!assembled) return null;
+
+  const idMap = buildMessageIdMap(assembled.turns, {
+    hasOpening: assembled.hasOpeningGreeting,
+    greetingHidden: assembled.greetingHidden,
+  });
+  const visibleIds = idMap.filter((m) => !m.hidden).map((m) => m.id);
+  const includedIds = assembled.bundle.promptSnapshot.segments
+    .filter((s) => s.category === 'chat_history' && typeof s.messageId === 'number')
+    .map((s) => s.messageId as number);
+  const includedSet = new Set(includedIds);
+  const trimmedIds = visibleIds.filter((id) => !includedSet.has(id));
+  const trimmedHistoryCount = trimmedIds.length;
+  const lastTrimmedId = trimmedIds.length > 0 ? Math.max(...trimmedIds) : -1;
+  const contextCutoffMessageId =
+    trimmedHistoryCount > 0
+      ? (includedIds.filter((id) => id > lastTrimmedId).sort((a, b) => a - b)[0] ?? null)
+      : null;
+
   return {
     ...assembled.bundle.tokenReport,
     turnCount: assembled.turns.length,
     hiddenMessageCount: assembled.hiddenMessageCount,
+    contextCutoffMessageId,
+    trimmedHistoryCount,
   };
 }
 

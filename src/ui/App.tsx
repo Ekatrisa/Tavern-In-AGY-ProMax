@@ -93,15 +93,18 @@ import {
 } from './sandbox-shim';
 import { unpackCharacterCardPng } from './png-unpack';
 import { estimateTokens, formatTokenCount } from '../core/tokenizer';
-import { parseDeleteCommand, parseHideCommand } from '../core/message-ids';
+import { parseAddMessageCommand, parseDeleteCommand, parseHideCommand } from '../core/message-ids';
 import { DEFAULT_CHAT_COMPLETION_SETTINGS, type ChatCompletionSettings } from '../core/chat-completion';
 import { PresetSettingsPanel, type TokenReport } from './PresetSettingsPanel';
 import { PresetPromptList, type InspectPromptMarkerResult, type PresetPromptFullItem } from './PresetPromptList';
 import { CharacterCardEditor, type CardDetailsPayload } from './CharacterCardEditor';
 import { ConnectionsPanel } from './ConnectionsPanel';
 import { QuickReplyBar } from './QuickReplyBar';
+import { InsertMessageModal, type InsertMessageModalTarget } from './InsertMessageModal';
+import { ChatSearchBar, type ChatSearchResultItem } from './ChatSearchBar';
 
 const FONT_FAMILY_STACKS: Record<string, string> = {
+  gazette_serif: 'Georgia, "Playfair Display", "Book Antiqua", "Palatino Linotype", serif',
   clean_sans: '"Inter", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif',
   segoe_ui: '"Segoe UI", system-ui, -apple-system, sans-serif',
   book_serif: 'Georgia, "Times New Roman", Cambria, serif',
@@ -148,6 +151,7 @@ interface EmbeddedLoreEntrySummary {
   outletName?: string;
   depth?: number;
   tokens?: number;
+  contentPreview?: string;
 }
 
 interface HelperScriptSummary extends Pick<TavernHelperScript, 'id' | 'button'> {
@@ -308,6 +312,11 @@ interface TavernConfig {
   thoughtColor?: string;
   thoughtItalic?: boolean;
   singleQuoteColor?: string;
+  chatLayoutMode?: 'broadsheet' | 'card';
+  dropCaps?: boolean;
+  showFormatBar?: boolean;
+  showQuickReplies?: boolean;
+  bookmarkedMessages?: Record<string, string[]>;
   connectionProfiles?: ConnectionProfile[];
   activeConnectionProfileId?: string;
   quickReplies?: QuickReplyButton[];
@@ -351,6 +360,7 @@ interface BootstrapData {
   chatSlots?: ChatSlotSummary[];
   activeChatSlot?: string;
   activeChatLorebookIds?: string[];
+  activeBookmarks?: string[];
   directorTurnBusy?: boolean;
   storyRevision?: string;
   globalRegexScripts?: RegexSummary[];
@@ -457,6 +467,16 @@ export function AppView() {
     return work;
   }, []);
   const [memorySubTab, setMemorySubTab] = useState<'lore_notebook' | 'table_db' | 'plot_planner'>('lore_notebook');
+  const [chatSearchOpen, setChatSearchOpen] = useState(false);
+  const [insertModalTarget, setInsertModalTarget] = useState<InsertMessageModalTarget | null>(null);
+  const [embeddedLoreSearch, setEmbeddedLoreSearch] = useState('');
+  const [settingsFilter, setSettingsFilter] = useState('');
+  const [highlightedMsgKey, setHighlightedMsgKey] = useState<string | null>(null);
+  const [showLatestPill, setShowLatestPill] = useState(false);
+  const [hasUnreadLatest, setHasUnreadLatest] = useState(false);
+  const chatStreamRef = useRef<HTMLDivElement | null>(null);
+  const isNearBottomRef = useRef<boolean>(true);
+  const prevLastTurnIdRef = useRef<string | null>(null);
   const [personaRefresh, setPersonaRefresh] = useState(0);
   const requestPersonas = useCallback(async (change?: UserPersonaChange, revision?: string) => {
     const app = appRef.current;
@@ -840,11 +860,131 @@ export function AppView() {
   }, [data?.storyTurns, data?.config.activeCardId, data?.activeChatSlot, data?.config.visibleFloorLimit]);
 
   // Auto-scroll to bottom when new turns arrive or user sends a message
+  // Smart Scroll Lock: never yank scroll downward when user scrolled up to read; show floating "↓ Latest" pill instead
+  const latestTurnIdNow = data?.storyTurns?.[data.storyTurns.length - 1]?.turnId ?? null;
   useEffect(() => {
-    if (tab === 'chat') {
+    const turnChanged = latestTurnIdNow !== prevLastTurnIdRef.current;
+    prevLastTurnIdRef.current = latestTurnIdNow;
+    if (tab !== 'chat') return;
+    if (isNearBottomRef.current) {
       chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+      setHasUnreadLatest(false);
+    } else if (turnChanged && latestTurnIdNow) {
+      setShowLatestPill(true);
+      setHasUnreadLatest(true);
     }
-  }, [data?.storyTurns?.[data.storyTurns.length - 1]?.turnId, pendingSend, tab]);
+  }, [latestTurnIdNow, pendingSend, tab]);
+
+  // Close slide-over overlay drawer on Escape
+  useEffect(() => {
+    if (tab === 'chat') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setTab('chat');
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [tab]);
+
+  // Auto-resize slim 1-line composer textarea smoothly up to 140px
+  const autoResizeComposer = useCallback((el?: HTMLTextAreaElement | null) => {
+    const target = el ?? composerRef.current;
+    if (!target) return;
+    target.style.height = '34px';
+    const next = Math.min(140, Math.max(34, target.scrollHeight));
+    target.style.height = `${next}px`;
+  }, []);
+
+  useEffect(() => {
+    autoResizeComposer();
+  }, [composerText, autoResizeComposer]);
+
+  const insertFormatPair = useCallback((openChar: string, closeChar: string) => {
+    const el = composerRef.current;
+    const current = el?.value ?? composerTextRef.current;
+    const start = el?.selectionStart ?? current.length;
+    const end = el?.selectionEnd ?? current.length;
+    const selected = current.slice(start, end);
+    const next = `${current.slice(0, start)}${openChar}${selected}${closeChar}${current.slice(end)}`;
+    composerTextRef.current = next;
+    setComposerText(next);
+    window.requestAnimationFrame(() => {
+      const target = composerRef.current;
+      if (!target) return;
+      target.focus();
+      const cursor = selected ? start + openChar.length + selected.length + closeChar.length : start + openChar.length;
+      target.setSelectionRange(cursor, cursor);
+      autoResizeComposer(target);
+    });
+  }, [autoResizeComposer]);
+
+  const handleToggleBookmark = useCallback(async (key: string) => {
+    const ok = await callTool('story_app_toggle_bookmark', { key });
+    if (ok) {
+      setStatusMsg('Updated bookmark');
+    }
+  }, []);
+
+  const handleSearchChat = useCallback(async (query: string, bookmarksOnly: boolean) => {
+    const app = appRef.current;
+    if (!app) return { results: [], totalMessages: 0, totalBookmarks: 0 };
+    const res = await callAppTool(app, 'story_app_search_chat', { query, bookmarksOnly, limit: 80 });
+    const sc = res?.structuredContent as
+      | { results?: ChatSearchResultItem[]; totalMessages?: number; totalBookmarks?: number }
+      | undefined;
+    return {
+      results: sc?.results ?? [],
+      totalMessages: sc?.totalMessages ?? 0,
+      totalBookmarks: sc?.totalBookmarks ?? 0,
+    };
+  }, []);
+
+  const handleJumpToMessage = useCallback(async (item: ChatSearchResultItem) => {
+    setTab('chat');
+    const selector = `[data-msg-key="${item.key}"]`;
+    const scrollToEl = () => {
+      const el = document.querySelector(selector) as HTMLElement | null;
+      if (!el) return false;
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      setHighlightedMsgKey(item.key);
+      window.setTimeout(() => {
+        setHighlightedMsgKey((cur) => (cur === item.key ? null : cur));
+      }, 2200);
+      return true;
+    };
+    if (scrollToEl()) return;
+    // Expand visible window so older matched messages mount, then scroll
+    setExtraFloors((prev) => prev + 2000);
+    window.setTimeout(() => {
+      if (!scrollToEl()) {
+        setStatusMsg(`Message #${item.messageId} is in earlier archived history — click "Show earlier" at the top to load it.`);
+      }
+    }, 120);
+  }, []);
+
+  const handleInsertModalSubmit = useCallback(async (target: InsertMessageModalTarget, text: string) => {
+    if (target.mode === 'paste_swipe' && target.turnId) {
+      const ok = await callTool('story_app_add_swipe', { turnId: target.turnId, text });
+      if (ok) {
+        setStatusMsg(`Added manual swipe on Message #${target.messageId ?? '?'}`);
+        void refreshTokenReport();
+      }
+      return;
+    }
+    const role = target.mode === 'add_user' ? 'user' : 'assistant';
+    const ok = await callTool('story_app_insert_message', {
+      role,
+      text,
+      ...(target.turnId ? { afterTurnId: target.turnId, afterPart: target.part } : {}),
+    });
+    if (ok) {
+      setStatusMsg(
+        target.turnId
+          ? `Inserted ${role === 'user' ? 'User' : 'Assistant'} message below #${target.messageId ?? '?'}`
+          : `Added ${role === 'user' ? 'User' : 'Assistant'} message`,
+      );
+      void refreshTokenReport();
+    }
+  }, []);
 
   // Adaptive auto-poll while waiting for a reply (2.5s for first 3 min, then 5s up to 20 min)
   const backendTurnBusy = Boolean(data?.directorTurnBusy);
@@ -1170,6 +1310,29 @@ export function AppView() {
       ? ((trailingUserTurn?.userMessage ?? '').trim() || 'Continue.')
       : rawTrimmed;
     if (!text || sendingRef.current || pendingSend) return;
+    // SillyTavern `/addas <text>` and `/adduser <text>` manual insertion (zero AI call)
+    if (/^\/(addas|adduser)(\s|$)/i.test(text)) {
+      try {
+        const addCmd = parseAddMessageCommand(text);
+        if (addCmd) {
+          composerTextRef.current = '';
+          setComposerText('');
+          if (composerRef.current) composerRef.current.value = '';
+          const ok = await callTool('story_app_insert_message', {
+            role: addCmd.role,
+            text: addCmd.text,
+          });
+          if (ok) {
+            setStatusMsg(`Added manual ${addCmd.role === 'user' ? 'User' : 'Assistant'} message`);
+            void refreshTokenReport();
+          }
+          return;
+        }
+      } catch (err) {
+        setStatusMsg(err instanceof Error ? err.message : String(err));
+        return;
+      }
+    }
     // SillyTavern `/del` and `/del N` commands (preserves previous message and ALL its < 1/N > swipes)
     if (/^\/del(\s|$)/i.test(text)) {
       try {
@@ -3288,13 +3451,29 @@ export function AppView() {
   const proseFontSize = Math.max(12, Math.min(22, draftFontSize ?? data.config.proseFontSize ?? 14));
   const proseLineHeight = Math.max(1.4, Math.min(2.2, draftLineHeight ?? data.config.proseLineHeight ?? 1.7));
   const maxReadingWidth = data.config.maxReadingWidth ?? 0;
-  const fontFamilyKey = data.config.fontFamily ?? 'clean_sans';
-  const fontProseStack = FONT_FAMILY_STACKS[fontFamilyKey] ?? FONT_FAMILY_STACKS.clean_sans;
-  const proseColor = data.config.proseColor || '#e2dcd3';
-  const dialogueColor = data.config.dialogueColor || '#99c69b';
-  const thoughtColor = data.config.thoughtColor || '#b9ae9c';
+  const fontFamilyKey = data.config.fontFamily ?? 'gazette_serif';
+  const fontProseStack = FONT_FAMILY_STACKS[fontFamilyKey] ?? FONT_FAMILY_STACKS.gazette_serif;
+  const isLightNewspaperTheme = uiStudioConfig.activeThemeId === 'aged-sepia-gazette';
+  const defaultProseColor = isLightNewspaperTheme ? '#1c1915' : '#e4dccb';
+  const defaultDialogueColor = isLightNewspaperTheme ? '#214e35' : '#9dc5a0';
+  const defaultThoughtColor = isLightNewspaperTheme ? '#5b4b39' : '#b5a790';
+  const defaultSingleQuoteColor = isLightNewspaperTheme ? '#7a4419' : '#d7ae6a';
+  const proseColor = data.config.proseColor || defaultProseColor;
+  const dialogueColor = data.config.dialogueColor || defaultDialogueColor;
+  const thoughtColor = data.config.thoughtColor || defaultThoughtColor;
   const thoughtItalic = data.config.thoughtItalic !== false;
-  const singleQuoteColor = data.config.singleQuoteColor || '#d4b483';
+  const singleQuoteColor = data.config.singleQuoteColor || defaultSingleQuoteColor;
+  const chatLayoutMode = data.config.chatLayoutMode ?? 'broadsheet';
+  const dropCapsEnabled = data.config.dropCaps !== false;
+  const showFormatBar = Boolean(data.config.showFormatBar);
+  const showQuickReplies = data.config.showQuickReplies !== false;
+  const bookmarkSet = new Set(data.activeBookmarks ?? []);
+  const isGenerating = Boolean(pendingSend) || impersonating || continuing || Boolean(data.directorTurnBusy);
+  const headerStatus: 'writing' | 'ready' | 'paused' = isGenerating
+    ? 'writing'
+    : data.config.enabled
+      ? 'ready'
+      : 'paused';
 
   const connectionProfiles = resolveConnectionProfiles(data.config.connectionProfiles);
   const activeConnectionProfileId = data.config.activeConnectionProfileId || ANTIGRAVITY_NATIVE_PROFILE_ID;
@@ -3310,11 +3489,11 @@ export function AppView() {
     zoom: uiScale / 100,
     height: `${(10000 / uiScale).toFixed(2)}vh`,
     '--font-prose': fontProseStack,
-    '--prose-color': proseColor,
-    '--prose-dialogue-color': dialogueColor,
-    '--prose-thought-color': thoughtColor,
+    ...(data.config.proseColor ? { '--prose-color': data.config.proseColor } : {}),
+    ...(data.config.dialogueColor ? { '--prose-dialogue-color': data.config.dialogueColor } : {}),
+    ...(data.config.thoughtColor ? { '--prose-thought-color': data.config.thoughtColor } : {}),
     '--prose-thought-style': thoughtItalic ? 'italic' : 'normal',
-    '--prose-single-quote-color': singleQuoteColor,
+    ...(data.config.singleQuoteColor ? { '--prose-single-quote-color': data.config.singleQuoteColor } : {}),
     '--prose-font-size': `${proseFontSize}px`,
     '--prose-line-height': String(proseLineHeight),
     '--reading-max-width': maxReadingWidth > 0 ? `${maxReadingWidth}px` : '100%',
@@ -3326,7 +3505,10 @@ export function AppView() {
       : (data.scopedVariables ?? scopedVarsRef.current);
 
   return (
-    <div className="app-shell" style={shellStyle}>
+    <div
+      className={`app-shell v2-shell${dropCapsEnabled ? ' gazette-drop-caps' : ''}`}
+      style={shellStyle}
+    >
       {helperNotice && (
         <dialog ref={noticeDialog} aria-label="Card Notice" className="card-box helper-notice" onClose={() => setHelperNotice('')}>
           <p>{helperNotice}</p>
@@ -3412,101 +3594,289 @@ export function AppView() {
         onSchemaCountChange={setMvuSchemaCount}
         onScriptError={handleScriptError}
       />
-      <div className="header">
-        <div className="header-title">
+      <header className="masthead-bar">
+        <div className="masthead-left">
+          {headerStatus === 'writing' ? (
+            <button
+              type="button"
+              className="masthead-status-btn writing"
+              disabled
+              aria-busy="true"
+              title="Generation in progress — auto-syncs when finished"
+            >
+              <span className="masthead-dot writing" />
+              <span>Writing…</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              className={`masthead-status-btn ${headerStatus}`}
+              title={
+                headerStatus === 'ready'
+                  ? 'RP Active (click to pause)'
+                  : 'RP Paused (click to resume)'
+              }
+              onClick={() =>
+                void callTool('story_app_update_config', { enabled: !data.config.enabled })
+              }
+            >
+              <span className={`masthead-dot ${headerStatus}`} />
+              <span>{headerStatus === 'ready' ? 'Ready' : 'Paused'}</span>
+            </button>
+          )}
           {activeCard?.avatarDataUrl ? (
             <img
               src={activeCard.avatarDataUrl}
               alt={activeCard.name}
-              style={{ width: 22, height: 22, borderRadius: 2, objectFit: 'cover' }}
+              className="masthead-avatar"
             />
-          ) : (
-            <span>🕯️</span>
+          ) : null}
+          <span
+            className="masthead-title"
+            title={activeCard ? activeCard.name : 'TavernInAGY Broadsheet'}
+          >
+            {activeCard ? activeCard.name : 'TavernInAGY'}
+          </span>
+        </div>
+
+        <div className="masthead-right">
+          {readOnly && newestTurnId && frontend?.helperScripts.some((script) => script.enabled) && (
+            <button
+              type="button"
+              className="masthead-token-pill"
+              disabled={!runtimeReady || Boolean(data.statBeforePreview)}
+              title="Run current helper settlement on this message for local preview only"
+              onClick={() => runtimeRef.current?.previewSettlement(newestTurnId)}
+            >
+              {data.statBeforePreview ? 'Previewed' : 'Preview'}
+            </button>
           )}
-          <span>{activeCard ? activeCard.name : 'TavernInAGY'}</span>
-          <span className="badge">{data.config.enabled ? 'RP Active' : 'Paused'}</span>
           {activeCard && (() => {
             const ctxTotal = tokenReport?.contextSize ?? chatCompletionSettings.contextSize;
             const maxResp = tokenReport?.maxResponseTokens ?? chatCompletionSettings.maxResponseTokens;
             const availCtx = tokenReport?.effectiveContextSize ?? Math.max(0, ctxTotal - maxResp);
             const usedTok = tokenReport?.totalTokens ?? 0;
             const fmtK = (n: number) => (n >= 1000 ? `${+(n / 1000).toFixed(1)}k` : String(n));
-            const budgetTip = `${fmtK(ctxTotal)} Context − ${fmtK(maxResp)} Response = ${fmtK(availCtx)} Available (click to refresh)`;
+            const budgetTip = `${usedTok.toLocaleString()} / ${availCtx.toLocaleString()}t (${fmtK(ctxTotal)} Context − ${fmtK(maxResp)} Response) — click to recount`;
             const activeWi = tokenReport?.activeWorldInfo ?? [];
             const activeWiTokens = tokenReport?.worldInfoTokens ?? 0;
+            const tokenClass =
+              tokenReport && usedTok > availCtx
+                ? ' over'
+                : tokenReport && availCtx > 0 && usedTok >= availCtx * 0.85
+                  ? ' warn'
+                  : '';
             return (
               <>
                 <button
                   type="button"
-                  className={`badge st-header-tokens${
-                    tokenReport && usedTok > availCtx
-                      ? ' over'
-                      : tokenReport && availCtx > 0 && usedTok >= availCtx * 0.85
-                        ? ' warn'
-                        : ''
-                  }`}
+                  className={`masthead-token-pill${tokenClass}`}
                   title={budgetTip}
                   onClick={() => void refreshTokenReport()}
                 >
                   {tokenReport
-                    ? `${usedTok.toLocaleString()} / ${availCtx.toLocaleString()}t`
+                    ? `${fmtK(usedTok)}/${fmtK(availCtx)}`
                     : tokenLoading
-                      ? 'Counting…'
-                      : `0 / ${availCtx.toLocaleString()}t`}
+                      ? '…'
+                      : `0/${fmtK(availCtx)}`}
                 </button>
                 <button
                   type="button"
-                  className="badge st-header-wi"
-                  title="Inspect every World Info entry currently active in the assembled context window"
+                  className="masthead-icon-btn"
+                  title={`Active World Info: ${activeWi.length} entries (${formatTokenCount(activeWiTokens)})`}
                   onClick={() => setActiveWiModalOpen(true)}
                 >
-                  📚 WI: {activeWi.length} active ({formatTokenCount(activeWiTokens)})
+                  <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
+                    <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
+                  </svg>
+                  {activeWi.length > 0 && <span className="masthead-badge-num">{activeWi.length}</span>}
                 </button>
               </>
             );
           })()}
-        </div>
-        <div className="row" style={{ gap: 4 }}>
-          {readOnly && newestTurnId && frontend?.helperScripts.some(script => script.enabled) && (
-            <button className="btn btn-xs" disabled={!runtimeReady || Boolean(data.statBeforePreview)}
-              title="Run current helper settlement on this message for local preview only"
-              onClick={() => runtimeRef.current?.previewSettlement(newestTurnId)}>
-              {data.statBeforePreview ? 'Settlement Previewed' : 'Preview Settlement'}
-            </button>
-          )}
-          {Boolean(pendingSend) || impersonating || continuing || Boolean(data.directorTurnBusy) ? (
+
+          <button
+            type="button"
+            className={`masthead-icon-btn${chatSearchOpen ? ' active' : ''}`}
+            title="Search chat messages, jump to #ID, or browse ⭐ Bookmarks"
+            onClick={() => {
+              setTab('chat');
+              setChatSearchOpen((v) => !v);
+            }}
+          >
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <circle cx="11" cy="11" r="8" />
+              <line x1="21" y1="21" x2="16.65" y2="16.65" />
+            </svg>
+          </button>
+
+          <button
+            type="button"
+            className="masthead-icon-btn"
+            title={
+              isLightNewspaperTheme
+                ? 'Switch to Midnight Noir Press (Dark Broadsheet)'
+                : 'Switch to Aged Sepia Gazette (Light Newspaper)'
+            }
+            onClick={() => {
+              const nextTheme = isLightNewspaperTheme ? 'midnight-noir-press' : 'aged-sepia-gazette';
+              void callTool('story_app_update_config', {
+                uiStudio: { activeThemeId: nextTheme },
+              }).then((ok) => {
+                if (ok) {
+                  setStatusMsg(
+                    nextTheme === 'midnight-noir-press'
+                      ? 'Switched edition: Midnight Noir Press'
+                      : 'Switched edition: Aged Sepia Gazette',
+                  );
+                }
+              });
+            }}
+          >
+            {isLightNewspaperTheme ? (
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+              </svg>
+            ) : (
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <circle cx="12" cy="12" r="5" />
+                <line x1="12" y1="1" x2="12" y2="3" />
+                <line x1="12" y1="21" x2="12" y2="23" />
+                <line x1="4.22" y1="4.22" x2="5.64" y2="5.64" />
+                <line x1="18.36" y1="18.36" x2="19.78" y2="19.78" />
+                <line x1="1" y1="12" x2="3" y2="12" />
+                <line x1="21" y1="12" x2="23" y2="12" />
+                <line x1="4.22" y1="19.78" x2="5.64" y2="18.36" />
+                <line x1="18.36" y1="5.64" x2="19.78" y2="4.22" />
+              </svg>
+            )}
+          </button>
+
+          {!isGenerating && (
             <button
               type="button"
-              className="btn btn-xs"
-              disabled
-              aria-busy="true"
-              style={{ opacity: 0.72, cursor: 'default', pointerEvents: 'none' }}
-              title="Story turn in progress — auto-syncs automatically when finished"
-            >
-              Writing...
-            </button>
-          ) : (
-            <button
-              className="btn btn-xs"
+              className="masthead-icon-btn"
+              title="Sync latest story messages and state"
               onClick={() => {
-                if (tab === 'personas') setPersonaRefresh(n => n + 1);
+                if (tab === 'personas') setPersonaRefresh((n) => n + 1);
                 void callTool('story_app_bootstrap', {});
               }}
-              title="Manually sync latest story messages and state"
             >
-              Refresh
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <polyline points="23 4 23 10 17 10" />
+                <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
+              </svg>
             </button>
           )}
+
+          <span className="masthead-divider" aria-hidden="true" />
+
           <button
-            className={`btn btn-xs ${data.config.enabled ? '' : 'btn-primary'}`}
-            onClick={() =>
-              callTool('story_app_update_config', { enabled: !data.config.enabled })
-            }
+            type="button"
+            className={`masthead-icon-btn${tab === 'cards' ? ' active' : ''}`}
+            title={`Characters (${data.cards.length})`}
+            aria-label="Characters"
+            onClick={() => setTab((cur) => (cur === 'cards' ? 'chat' : 'cards'))}
           >
-            {data.config.enabled ? 'Pause' : 'Enable'}
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
+              <circle cx="9" cy="7" r="4" />
+              <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
+              <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+            </svg>
+          </button>
+
+          <button
+            type="button"
+            className={`masthead-icon-btn${tab === 'personas' ? ' active' : ''}`}
+            title={`User Personas (${data.config.userName || 'User'})`}
+            aria-label="Personas"
+            onClick={() => setTab((cur) => (cur === 'personas' ? 'chat' : 'personas'))}
+          >
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
+              <circle cx="12" cy="7" r="4" />
+            </svg>
+          </button>
+
+          <button
+            type="button"
+            className={`masthead-icon-btn${tab === 'presets' ? ' active' : ''}`}
+            title={`Presets (${data.presets.length})`}
+            aria-label="Presets"
+            onClick={() => setTab((cur) => (cur === 'presets' ? 'chat' : 'presets'))}
+          >
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <line x1="4" y1="21" x2="4" y2="14" />
+              <line x1="4" y1="10" x2="4" y2="3" />
+              <line x1="12" y1="21" x2="12" y2="12" />
+              <line x1="12" y1="8" x2="12" y2="3" />
+              <line x1="20" y1="21" x2="20" y2="16" />
+              <line x1="20" y1="12" x2="20" y2="3" />
+              <line x1="1" y1="14" x2="7" y2="14" />
+              <line x1="9" y1="8" x2="15" y2="8" />
+              <line x1="17" y1="16" x2="23" y2="16" />
+            </svg>
+          </button>
+
+          <button
+            type="button"
+            className={`masthead-icon-btn${tab === 'lorebooks' ? ' active' : ''}`}
+            title={`World Info / Lorebooks (${data.lorebooks.length + (activeCard?.hasEmbeddedLorebook ? 1 : 0)})`}
+            aria-label="World Info"
+            onClick={() => setTab((cur) => (cur === 'lorebooks' ? 'chat' : 'lorebooks'))}
+          >
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <circle cx="12" cy="12" r="10" />
+              <line x1="2" y1="12" x2="22" y2="12" />
+              <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
+            </svg>
+          </button>
+
+          <button
+            type="button"
+            className={`masthead-icon-btn${tab === 'connections' ? ' active' : ''}`}
+            title={`Connections / API (${useDirectConnection ? (activeConnectionProfile?.name || 'External') : 'AGY Native'})`}
+            aria-label="Connections"
+            onClick={() => setTab((cur) => (cur === 'connections' ? 'chat' : 'connections'))}
+          >
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+            </svg>
+            {useDirectConnection && <span className="masthead-indicator-dot" />}
+          </button>
+
+          <button
+            type="button"
+            className={`masthead-icon-btn${tab === 'memory' ? ' active' : ''}`}
+            title="Memory & AI Lore Notebook"
+            aria-label="Memory"
+            onClick={() => setTab((cur) => (cur === 'memory' ? 'chat' : 'memory'))}
+          >
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z" />
+              <path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z" />
+            </svg>
+            {(aiLoreNotebookConfig.enabled || data.tableDbStatus?.config.enabled || data.tableDbStatus?.plotPlannerEffectivelyActive) && (
+              <span className="masthead-indicator-dot" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            className={`masthead-icon-btn${tab === 'state' ? ' active' : ''}`}
+            title="Appearance, Themes & Settings"
+            aria-label="Settings"
+            onClick={() => setTab((cur) => (cur === 'state' ? 'chat' : 'state'))}
+          >
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+            </svg>
           </button>
         </div>
-      </div>
+      </header>
 
       {(() => {
         if (dismissedVersionWarning) return null;
@@ -3554,65 +3924,56 @@ export function AppView() {
           <button className="btn btn-xs" onClick={() => setNewOrigins([])} aria-label="Dismiss external domain notice">Close</button>
         </aside>
       )}
-      <div className="tabs">
-        <button className={`tab-btn ${tab === 'chat' ? 'active' : ''}`} onClick={() => setTab('chat')}>
-          Chat<span className="tab-extra"> ({data.storyTurns?.length ?? 0})</span>
-        </button>
-        <button className={`tab-btn ${tab === 'cards' ? 'active' : ''}`} onClick={() => setTab('cards')}>
-          Characters<span className="tab-extra"> ({data.cards.length})</span>
-        </button>
-        <button className={`tab-btn ${tab === 'personas' ? 'active' : ''}`} onClick={() => setTab('personas')}
-          title={`User Persona: ${data.config.userName || 'User'}`}>
-          Personas
-        </button>
-        <button className={`tab-btn ${tab === 'presets' ? 'active' : ''}`} onClick={() => setTab('presets')}>
-          Presets<span className="tab-extra"> ({data.presets.length})</span>
-        </button>
-        <button className={`tab-btn ${tab === 'lorebooks' ? 'active' : ''}`} onClick={() => setTab('lorebooks')}>
-          World Info<span className="tab-extra"> ({data.lorebooks.length + (activeCard?.hasEmbeddedLorebook ? 1 : 0)})</span>
-        </button>
-        <button className={`tab-btn ${tab === 'connections' ? 'active' : ''}`} onClick={() => setTab('connections')}>
-          Connections<span className="tab-extra">{useDirectConnection ? ' ●' : ''}</span>
-        </button>
-        <button className={`tab-btn ${tab === 'memory' ? 'active' : ''}`} onClick={() => setTab('memory')}>
-          Memory<span className="tab-extra">{(data.tableDbStatus?.config.enabled || data.tableDbStatus?.plotPlannerEffectivelyActive) ? ' ●' : ''}</span>
-        </button>
-        <button className={`tab-btn ${tab === 'state' ? 'active' : ''}`} onClick={() => setTab('state')}>
-          <span className="tab-extra">State &amp; </span>Settings
-        </button>
-      </div>
+      <div className="chat-stage">
+        {hasMvuInfo && (
+          <div className="mvu-strip">
+            {data.sessionState.timeOfDay && (
+              <span>Time: <strong>{data.sessionState.timeOfDay}</strong></span>
+            )}
+            {data.sessionState.location && (
+              <span>Location: <strong>{data.sessionState.location}</strong></span>
+            )}
+            {data.sessionState.mood && (
+              <span>Mood: <strong>{data.sessionState.mood}</strong></span>
+            )}
+            {data.sessionState.outfit && (
+              <span>Outfit: <strong>{data.sessionState.outfit}</strong></span>
+            )}
+            {data.sessionState.affection !== 0 && (
+              <span>Affection: <strong>{data.sessionState.affection}</strong></span>
+            )}
+          </div>
+        )}
 
-      {tab === 'chat' && (
-        <>
-          {hasMvuInfo && (
-            <div className="mvu-strip">
-              {data.sessionState.timeOfDay && (
-                <span>Time: <strong>{data.sessionState.timeOfDay}</strong></span>
-              )}
-              {data.sessionState.location && (
-                <span>Location: <strong>{data.sessionState.location}</strong></span>
-              )}
-              {data.sessionState.mood && (
-                <span>Mood: <strong>{data.sessionState.mood}</strong></span>
-              )}
-              {data.sessionState.outfit && (
-                <span>Outfit: <strong>{data.sessionState.outfit}</strong></span>
-              )}
-              {data.sessionState.affection !== 0 && (
-                <span>Affection: <strong>{data.sessionState.affection}</strong></span>
-              )}
-            </div>
-          )}
+        <ChatSearchBar
+          open={chatSearchOpen}
+          bookmarkCount={bookmarkSet.size}
+          onClose={() => setChatSearchOpen(false)}
+          onSearch={handleSearchChat}
+          onJumpToMessage={(item) => void handleJumpToMessage(item)}
+        />
 
-        </>
-      )}
-      {(tab === 'chat' || panelScope) && <div className="chat-stream" style={tab === 'chat' ? undefined : { display: 'none' }}>
-        {tab === 'chat' && (
+        <div
+          ref={chatStreamRef}
+          className={`chat-stream layout-${chatLayoutMode}`}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+            const near = distFromBottom <= 100;
+            isNearBottomRef.current = near;
+            if (near) {
+              setShowLatestPill(false);
+              setHasUnreadLatest(false);
+            } else if (distFromBottom > 260) {
+              setShowLatestPill(true);
+            }
+          }}
+        >
           <>
             {!activeCard && (
               <div className="story-paper">
                 <div className="story-prose">
-                  <p>Welcome to TavernInAGY. Open the Characters and Presets tabs above to import a Character Card and Preset, then start chatting right here.</p>
+                  <p>Welcome to TavernInAGY. Open the Characters and Presets icons in the top masthead to import a Character Card and Preset, then start chatting right here.</p>
                 </div>
                 <div className="row" style={{ justifyContent: 'flex-start' }}>
                   <button className="btn btn-primary" onClick={() => setTab('cards')}>
@@ -3659,13 +4020,18 @@ export function AppView() {
               };
               const greetingTokens = estimateTokens(currentOpening);
               const greetingIsHidden = Boolean(data.greetingHidden);
+              const greetingBookmarked = bookmarkSet.has('greeting:0');
               return (
-                <div className={`story-paper${greetingIsHidden ? ' is-hidden-message' : ''}`}>
+                <div
+                  data-msg-key="greeting:0"
+                  className={`story-paper${greetingIsHidden ? ' is-hidden-message' : ''}${highlightedMsgKey === 'greeting:0' ? ' msg-jump-highlight' : ''}`}
+                >
                   <div className="row">
                     <span className="muted">
                       #0 • {formatTokenCount(greetingTokens)} · Greeting · {activeCard.name}
                     </span>
                     <div className="floor-actions floor-actions-visible">
+                      {greetingBookmarked && <span className="badge" title="Bookmarked">⭐</span>}
                       {greetingIsHidden && <span className="badge">Hidden</span>}
                       <span className="badge">
                         {allGreetings.length > 1 ? `Opening ${gIdx + 1}/${allGreetings.length}` : 'Opening'}
@@ -3684,6 +4050,12 @@ export function AppView() {
                               },
                             },
                             {
+                              id: 'bookmark',
+                              icon: greetingBookmarked ? '★' : '☆',
+                              label: greetingBookmarked ? 'Remove Bookmark' : 'Bookmark Message',
+                              onClick: () => void handleToggleBookmark('greeting:0'),
+                            },
+                            {
                               id: 'branch',
                               icon: '🔀',
                               label: 'Branch from here',
@@ -3695,6 +4067,31 @@ export function AppView() {
                               icon: greetingIsHidden ? '👁️' : '🙈',
                               label: greetingIsHidden ? 'Unhide from AI' : 'Hide from AI',
                               onClick: () => void handleHideToggle(0, !greetingIsHidden),
+                            },
+                            {
+                              id: 'insert-as-below',
+                              icon: '➕',
+                              label: 'Insert Assistant Below',
+                              dividerBefore: true,
+                              disabled: Boolean(pendingSend),
+                              onClick: () =>
+                                setInsertModalTarget({
+                                  mode: 'add_assistant',
+                                  turnId: '__greeting__',
+                                  messageId: 0,
+                                }),
+                            },
+                            {
+                              id: 'insert-user-below',
+                              icon: '➕',
+                              label: 'Insert User Below',
+                              disabled: Boolean(pendingSend),
+                              onClick: () =>
+                                setInsertModalTarget({
+                                  mode: 'add_user',
+                                  turnId: '__greeting__',
+                                  messageId: 0,
+                                }),
                             },
                           ]}
                         />
@@ -3850,14 +4247,46 @@ export function AppView() {
               const totalSwipes = Math.max(1, t.swipeCount ?? 1);
               const currentSwipe = Math.max(0, Math.min(totalSwipes - 1, t.swipeId ?? totalSwipes - 1));
               const showSwipeBar = !t.userOnly && (totalSwipes > 1 || isLatestTurn);
+              const userMsgKey = `${t.turnId}:user`;
+              const aiMsgKey = `${t.turnId}:assistant`;
+              const userBookmarked = bookmarkSet.has(userMsgKey);
+              const aiBookmarked = bookmarkSet.has(aiMsgKey);
+              const cutoffId =
+                (tokenReport?.trimmedHistoryCount ?? 0) > 0
+                  ? (tokenReport?.contextCutoffMessageId ?? null)
+                  : null;
+              const showCutoffBeforeUser = Boolean(
+                includeUserFull && cutoffId !== null && userMsgId === cutoffId,
+              );
+              const showCutoffBeforeAi = Boolean(
+                !t.userOnly && cutoffId !== null && aiMsgId === cutoffId && !showCutoffBeforeUser,
+              );
+              const renderContextCutoffDivider = () => {
+                const effCtx = tokenReport?.effectiveContextSize ?? Math.max(0, chatCompletionSettings.contextSize - chatCompletionSettings.maxResponseTokens);
+                const effLabel = effCtx >= 1000 ? `${+(effCtx / 1000).toFixed(1)}k` : `${effCtx}t`;
+                return (
+                  <div className="context-cutoff-divider" role="separator">
+                    <span className="cutoff-top">
+                      ▲ Outside Active Context Window ({tokenReport?.trimmedHistoryCount ?? 0} older messages trimmed)
+                    </span>
+                    <span className="cutoff-bottom">
+                      ▼ Included in {effLabel} Active Context Window
+                    </span>
+                  </div>
+                );
+              };
               return (
                 <React.Fragment key={t.turnId}>
+                  {showCutoffBeforeUser && renderContextCutoffDivider()}
                   {includeUserFull && (() => {
                     const isEditingUser = editingUserTurnId === t.turnId;
                     const userDelKey = `user:${t.turnId}`;
                     const userDelChecked = selectedDeleteKeys.includes(userDelKey);
                     return (
-                      <div className={`user-bubble${t.userHidden ? ' is-hidden-message' : ''}`}>
+                      <div
+                        data-msg-key={userMsgKey}
+                        className={`user-bubble${t.userHidden ? ' is-hidden-message' : ''}${highlightedMsgKey === userMsgKey ? ' msg-jump-highlight' : ''}`}
+                      >
                         <div className="user-bubble-header">
                           <span className="muted" style={{ display: 'inline-flex', alignItems: 'center' }}>
                             {deleteMode && (
@@ -3873,6 +4302,7 @@ export function AppView() {
                             {t.userName || data.config.legacyUserName || data.config.userName || 'User'}
                           </span>
                           <div className="user-bubble-actions">
+                            {userBookmarked && <span className="badge" title="Bookmarked">⭐</span>}
                             {t.userHidden && <span className="badge">Hidden</span>}
                             {!isEditingUser && userMsgId !== undefined && (
                               <ActionPopover
@@ -3888,6 +4318,12 @@ export function AppView() {
                                     },
                                   },
                                   {
+                                    id: 'bookmark',
+                                    icon: userBookmarked ? '★' : '☆',
+                                    label: userBookmarked ? 'Remove Bookmark' : 'Bookmark Message',
+                                    onClick: () => void handleToggleBookmark(userMsgKey),
+                                  },
+                                  {
                                     id: 'branch',
                                     icon: '🔀',
                                     label: 'Branch from here',
@@ -3899,6 +4335,33 @@ export function AppView() {
                                     icon: t.userHidden ? '👁️' : '🙈',
                                     label: t.userHidden ? 'Unhide from AI' : 'Hide from AI',
                                     onClick: () => void handleHideToggle(userMsgId, !t.userHidden),
+                                  },
+                                  {
+                                    id: 'insert-as-below',
+                                    icon: '➕',
+                                    label: 'Insert Assistant Below',
+                                    dividerBefore: true,
+                                    disabled: Boolean(pendingSend),
+                                    onClick: () =>
+                                      setInsertModalTarget({
+                                        mode: 'add_assistant',
+                                        turnId: t.turnId,
+                                        part: 'user',
+                                        messageId: userMsgId,
+                                      }),
+                                  },
+                                  {
+                                    id: 'insert-user-below',
+                                    icon: '➕',
+                                    label: 'Insert User Below',
+                                    disabled: Boolean(pendingSend),
+                                    onClick: () =>
+                                      setInsertModalTarget({
+                                        mode: 'add_user',
+                                        turnId: t.turnId,
+                                        part: 'user',
+                                        messageId: userMsgId,
+                                      }),
                                   },
                                   {
                                     id: 'del-single',
@@ -3979,7 +4442,12 @@ export function AppView() {
                       </div>
                     );
                   })()}
-                  {!t.userOnly && <div className={`story-paper${t.hidden ? ' is-hidden-message' : ''}`}>
+                  {showCutoffBeforeAi && renderContextCutoffDivider()}
+                  {!t.userOnly && (
+                    <div
+                      data-msg-key={aiMsgKey}
+                      className={`story-paper${t.hidden ? ' is-hidden-message' : ''}${highlightedMsgKey === aiMsgKey ? ' msg-jump-highlight' : ''}`}
+                    >
                     <div className="row">
                       <span className="muted" style={{ display: 'inline-flex', alignItems: 'center' }}>
                         {deleteMode && (
@@ -3995,6 +4463,7 @@ export function AppView() {
                         {t.statsSnapshot?.location ? ` · ${t.statsSnapshot.location}` : ''}
                       </span>
                       <div className="floor-actions floor-actions-visible">
+                        {aiBookmarked && <span className="badge" title="Bookmarked">⭐</span>}
                         {t.hidden && <span className="badge">Hidden</span>}
                         {!isEditing ? (
                           <ActionPopover
@@ -4008,6 +4477,12 @@ export function AppView() {
                                   setEditingTurnId(t.turnId);
                                   setEditingDraft(t.displayNarrative ?? t.narrative);
                                 },
+                              },
+                              {
+                                id: 'bookmark',
+                                icon: aiBookmarked ? '★' : '☆',
+                                label: aiBookmarked ? 'Remove Bookmark' : 'Bookmark Message',
+                                onClick: () => void handleToggleBookmark(aiMsgKey),
                               },
                               {
                                 id: 'itemization',
@@ -4033,6 +4508,46 @@ export function AppView() {
                                 icon: t.hidden ? '👁️' : '🙈',
                                 label: t.hidden ? 'Unhide from AI' : 'Hide from AI',
                                 onClick: () => void handleHideToggle(aiMsgId, !t.hidden),
+                              },
+                              {
+                                id: 'paste-swipe',
+                                icon: '➕',
+                                label: 'Paste as New Swipe',
+                                dividerBefore: true,
+                                disabled: Boolean(pendingSend),
+                                onClick: () =>
+                                  setInsertModalTarget({
+                                    mode: 'paste_swipe',
+                                    turnId: t.turnId,
+                                    part: 'assistant',
+                                    messageId: aiMsgId,
+                                  }),
+                              },
+                              {
+                                id: 'insert-as-below',
+                                icon: '➕',
+                                label: 'Insert Assistant Below',
+                                disabled: Boolean(pendingSend),
+                                onClick: () =>
+                                  setInsertModalTarget({
+                                    mode: 'add_assistant',
+                                    turnId: t.turnId,
+                                    part: 'assistant',
+                                    messageId: aiMsgId,
+                                  }),
+                              },
+                              {
+                                id: 'insert-user-below',
+                                icon: '➕',
+                                label: 'Insert User Below',
+                                disabled: Boolean(pendingSend),
+                                onClick: () =>
+                                  setInsertModalTarget({
+                                    mode: 'add_user',
+                                    turnId: t.turnId,
+                                    part: 'assistant',
+                                    messageId: aiMsgId,
+                                  }),
                               },
                               {
                                 id: 'reroll',
@@ -4187,7 +4702,8 @@ export function AppView() {
                       </div>
                     )}
                     {renderForkBadges(getForkBranchesFor('assistant', t.turnId, aiMsgId))}
-                  </div>}
+                  </div>
+                  )}
                 </React.Fragment>
               );
             })}
@@ -4223,8 +4739,7 @@ export function AppView() {
             )}
 
           </>
-        )}
-        {/* Keep the mount alive across tabs. A stage change discards the whole subtree. */}
+        {/* Keep the mount alive across drawers. A stage change discards the whole subtree. */}
         {panelScope && (
           <div key={panelScope} id="chat" className="st-compat-chat-host">
             <div className="mes" {...{ is_user: 'false', is_system: 'false', ch_name: activeCard?.name }}>
@@ -4237,11 +4752,26 @@ export function AppView() {
             </div>
           </div>
         )}
-        {tab === 'chat' && <div ref={chatEndRef} />}
-      </div>}
-      {tab === 'chat' && (
-        <>
-          <div className="composer-dock">
+        <div ref={chatEndRef} />
+      </div>
+
+      {showLatestPill && (
+        <button
+          type="button"
+          className="scroll-latest-pill"
+          title="Jump to latest message"
+          onClick={() => {
+            chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+            setShowLatestPill(false);
+            setHasUnreadLatest(false);
+          }}
+        >
+          {hasUnreadLatest && <span className="pill-new-dot" />}
+          <span>↓ Latest</span>
+        </button>
+      )}
+
+      <div className="composer-dock">
             <div className="script-shortcuts">
               {frontend?.helperScripts.flatMap(script => {
                 if (!script.enabled || script.button?.enabled === false || !script.id) return [];
@@ -4264,28 +4794,62 @@ export function AppView() {
                 <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{generationReceipt.excerpt || 'No displayable model reply body.'}</div>
               </details>
             )}
-            <QuickReplyBar
-              buttons={quickReplies}
-              profiles={connectionProfiles}
-              runningId={quickReplyRunningId}
-              hasInputText={Boolean(composerText.trim())}
-              canUndo={quickReplyUndoText !== null}
-              disabled={Boolean(pendingSend)}
-              onRun={(btn) => void handleRunQuickReply(btn)}
-              onUndo={() => {
-                if (quickReplyUndoText === null) return;
-                const prev = quickReplyUndoText;
-                setQuickReplyUndoText(null);
-                composerTextRef.current = prev;
-                setComposerText(prev);
-                if (composerRef.current) composerRef.current.value = prev;
-                setStatusMsg('Restored previous input text');
-              }}
-              onSaveButtons={async (next) => {
-                await callTool('story_app_update_config', { quickReplies: next });
-                setStatusMsg('Saved Quick Reply buttons');
-              }}
-            />
+            {showQuickReplies && (
+              <QuickReplyBar
+                buttons={quickReplies}
+                profiles={connectionProfiles}
+                runningId={quickReplyRunningId}
+                hasInputText={Boolean(composerText.trim())}
+                canUndo={quickReplyUndoText !== null}
+                disabled={Boolean(pendingSend)}
+                onRun={(btn) => void handleRunQuickReply(btn)}
+                onUndo={() => {
+                  if (quickReplyUndoText === null) return;
+                  const prev = quickReplyUndoText;
+                  setQuickReplyUndoText(null);
+                  composerTextRef.current = prev;
+                  setComposerText(prev);
+                  if (composerRef.current) {
+                    composerRef.current.value = prev;
+                    autoResizeComposer(composerRef.current);
+                  }
+                  setStatusMsg('Restored previous input text');
+                }}
+                onSaveButtons={async (next) => {
+                  await callTool('story_app_update_config', { quickReplies: next });
+                  setStatusMsg('Saved Quick Reply buttons');
+                }}
+              />
+            )}
+
+            {showFormatBar && (
+              <div className="composer-format-strip">
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  title="Insert spoken quotes (&quot; &quot;) around cursor or selection"
+                  onClick={() => insertFormatPair('"', '"')}
+                >
+                  &quot; &quot; Dialogue
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  title="Insert action/thought asterisks (* *) around cursor or selection"
+                  onClick={() => insertFormatPair('*', '*')}
+                >
+                  * * Action
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  title="Insert single quotes (' ') around cursor or selection"
+                  onClick={() => insertFormatPair("'", "'")}
+                >
+                  &apos; &apos; Thought
+                </button>
+              </div>
+            )}
 
             {deleteMode && (
               <div className="delete-mode-bar">
@@ -4315,7 +4879,7 @@ export function AppView() {
               </div>
             )}
 
-            <div className="composer-row">
+            <div className="composer-slim-row">
               {(() => {
                 const activeSlotObj = (data.chatSlots ?? []).find(
                   (s) => s.slotId === (data.activeChatSlot || 'default'),
@@ -4336,11 +4900,22 @@ export function AppView() {
                 return (
                   <ActionPopover
                     triggerLabel="☰"
-                    triggerTitle="Chat & Generation Menu (Author's Note, Checkpoints, Manage Chats, Delete, Regenerate, Impersonate, Continue)"
+                    triggerTitle="Chat & Generation Menu"
                     triggerClassName="btn composer-hamburger-btn"
                     align="left"
                     direction="up"
                     items={[
+                      {
+                        id: 'preview-prompt',
+                        icon: '📊',
+                        label: 'Preview Prompt',
+                        disabled: !activeCard || Boolean(pendingSend),
+                        onClick: () =>
+                          void openPromptItemization({
+                            previewInput: composerRef.current?.value ?? composerTextRef.current,
+                            titleHint: 'Preview Before Sending',
+                          }),
+                      },
                       {
                         id: 'authors-note',
                         icon: '📝',
@@ -4351,12 +4926,28 @@ export function AppView() {
                           setAuthorsNoteModalOpen(true);
                         },
                       },
+                      {
+                        id: 'add-assistant',
+                        icon: '➕',
+                        label: 'Add Assistant Message',
+                        dividerBefore: true,
+                        disabled: !activeCard || Boolean(pendingSend),
+                        onClick: () => setInsertModalTarget({ mode: 'add_assistant' }),
+                      },
+                      {
+                        id: 'add-user',
+                        icon: '➕',
+                        label: 'Add User Message',
+                        disabled: !activeCard || Boolean(pendingSend),
+                        onClick: () => setInsertModalTarget({ mode: 'add_user' }),
+                      },
                       ...(parentSlotId
                         ? [
                             {
                               id: 'back-parent',
                               icon: '↩️',
                               label: 'Back to parent chat',
+                              dividerBefore: true,
                               disabled: Boolean(pendingSend),
                               onClick: () =>
                                 void callTool('story_app_switch_chat_slot', { slotId: parentSlotId }).then(() =>
@@ -4369,12 +4960,13 @@ export function AppView() {
                         id: 'save-checkpoint',
                         icon: '🔖',
                         label: `Save checkpoint (#${latestMsgId})`,
+                        dividerBefore: !parentSlotId,
                         disabled: !activeCard || Boolean(pendingSend),
                         onClick: () => openBranchModal(latestMsgId, latestKind, latestTurn?.turnId),
                       },
                       {
                         id: 'new-chat',
-                        icon: '➕',
+                        icon: '🆕',
                         label: 'Start new chat',
                         disabled: !activeCard || Boolean(pendingSend),
                         onClick: async () => {
@@ -4430,10 +5022,17 @@ export function AppView() {
                         onClick: () => void handleContinueLastMessage(),
                       },
                       {
+                        id: 'toggle-format-bar',
+                        icon: 'Aa',
+                        label: showFormatBar ? 'Hide Format Bar (" " / * *)' : 'Show Format Bar (" " / * *)',
+                        dividerBefore: true,
+                        onClick: () =>
+                          void callTool('story_app_update_config', { showFormatBar: !showFormatBar }),
+                      },
+                      {
                         id: 'connections-jump',
                         icon: '⚡',
                         label: `API: ${useDirectConnection ? (activeConnectionProfile?.name || 'External') : 'AGY Native'}`,
-                        dividerBefore: true,
                         onClick: () => setTab('connections'),
                       },
                     ]}
@@ -4449,46 +5048,48 @@ export function AppView() {
                     <textarea
                       id="send_textarea"
                       ref={composerRef}
-                      className="composer-input"
+                      rows={1}
+                      className="composer-input composer-slim-input"
                       placeholder={
                         canSendChat
                           ? hasTrailingUserMessage
-                            ? 'Press Enter or click Send to generate AI reply (or type a new message)...'
-                            : 'Type your message (or /hide X-Y, /unhide, /del N) and press Enter...'
+                            ? 'Press Enter to generate AI reply (or type a new message)...'
+                            : 'Write a reply (/hide, /del, /addas, /adduser)...'
                           : readOnly
-                            ? 'Read-only preview — reopen panel and load Tavern to edit'
-                            : 'Open from an active chat or select an external/local API in Connections to send'
+                            ? 'Read-only preview — reopen panel to edit'
+                            : 'Open from a bound chat or pick an external API in Connections'
                       }
                       value={composerText}
                       disabled={!canSendChat}
                       onChange={(e) => {
                         composerTextRef.current = e.target.value;
                         setComposerText(e.target.value);
+                        autoResizeComposer(e.currentTarget);
                       }}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                           e.preventDefault();
                           sendTextToChat(composerRef.current?.value ?? composerTextRef.current);
+                          if (composerRef.current) {
+                            composerRef.current.style.height = 'auto';
+                          }
                         }
                       }}
                     />
                     <button
                       type="button"
-                      className="btn composer-preview-btn"
-                      disabled={!activeCard || Boolean(pendingSend)}
-                      title="Preview Prompt Itemization & Full Raw Prompt Transcript before sending"
+                      className={`btn composer-qr-toggle${showQuickReplies ? ' active' : ''}`}
+                      title={showQuickReplies ? 'Hide Quick Reply strip' : 'Show Quick Reply strip'}
                       onClick={() =>
-                        void openPromptItemization({
-                          previewInput: composerRef.current?.value ?? composerTextRef.current,
-                          titleHint: 'Preview Before Sending',
-                        })
+                        void callTool('story_app_update_config', { showQuickReplies: !showQuickReplies })
                       }
                     >
-                      📊
+                      ⚡
                     </button>
                     <button
                       id="send_but"
-                      className="btn btn-primary composer-send"
+                      type="button"
+                      className="btn btn-primary composer-send-icon"
                       disabled={!canSendChat || Boolean(pendingSend) || Boolean(quickReplyRunningId)}
                       style={{ opacity: composerText.trim() || hasTrailingUserMessage ? 1 : 0.65 }}
                       title={
@@ -4496,27 +5097,71 @@ export function AppView() {
                           ? 'Generate AI reply to the trailing user message'
                           : 'Send message'
                       }
-                      onClick={() => sendTextToChat(composerRef.current?.value ?? composerTextRef.current)}
+                      onClick={() => {
+                        sendTextToChat(composerRef.current?.value ?? composerTextRef.current);
+                        if (composerRef.current) {
+                          composerRef.current.style.height = 'auto';
+                        }
+                      }}
                     >
-                      Send
+                      ➤
                     </button>
                   </>
                 );
               })()}
             </div>
 
-            <div className="muted" style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              {statusMsg}
-            </div>
+            {statusMsg && (
+              <div className="muted" style={{ fontSize: 10.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {statusMsg}
+              </div>
+            )}
           </div>
-        </>
-      )}
+      </div>
 
-      <UserPersonas open={tab === 'personas'} request={requestPersonas} onSnapshot={onPersonaSnapshot}
-        refresh={personaRefresh} pending={Boolean(pendingSend)} />
-
-      {tab !== 'chat' && tab !== 'personas' && (
-        <div className="main-scroll">
+      {tab !== 'chat' && (
+        <div
+          className="v2-drawer-backdrop"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setTab('chat');
+          }}
+        >
+          <div className="v2-drawer-panel" role="dialog" aria-label="Tavern Drawer">
+            <div className="v2-drawer-header">
+              <strong>
+                {tab === 'cards'
+                  ? `Characters (${data.cards.length})`
+                  : tab === 'personas'
+                    ? 'User Personas'
+                    : tab === 'presets'
+                      ? `Presets (${data.presets.length})`
+                      : tab === 'lorebooks'
+                        ? `World Info / Lorebooks (${data.lorebooks.length + (activeCard?.hasEmbeddedLorebook ? 1 : 0)})`
+                        : tab === 'connections'
+                          ? 'Connections / API Profiles'
+                          : tab === 'memory'
+                            ? 'Memory & AI Lore Notebook'
+                            : 'Appearance, Themes & Settings'}
+              </strong>
+              <button
+                type="button"
+                className="btn btn-xs"
+                title="Close drawer and return to chat (Esc)"
+                onClick={() => setTab('chat')}
+              >
+                ✕ Close
+              </button>
+            </div>
+            <div className="v2-drawer-body">
+              <UserPersonas
+                open={tab === 'personas'}
+                request={requestPersonas}
+                onSnapshot={onPersonaSnapshot}
+                refresh={personaRefresh}
+                pending={Boolean(pendingSend)}
+              />
+              {tab !== 'personas' && (
+                <div className="main-scroll">
           {tab === 'cards' && (
             <div className="card-box">
               <div className="row">
@@ -4948,9 +5593,35 @@ export function AppView() {
                       {(activeCard.embeddedLorebookEntries ?? []).filter((e) => e.enabled).length}/{activeCard.embeddedLorebookCount}
                     </span>
                   </button>
-                  {showEmbeddedLore && (
+                  {showEmbeddedLore && (() => {
+                    const q = embeddedLoreSearch.trim().toLowerCase();
+                    const allSorted = sortEntriesByOrder(activeCard.embeddedLorebookEntries ?? []);
+                    const filteredEmbedded = q
+                      ? allSorted.filter((entry) => {
+                          if ((entry.comment || '').toLowerCase().includes(q)) return true;
+                          if ((entry.outletName || '').toLowerCase().includes(q)) return true;
+                          if (entry.keys.some((k) => k.toLowerCase().includes(q))) return true;
+                          if ((entry.contentPreview || '').toLowerCase().includes(q)) return true;
+                          return false;
+                        })
+                      : allSorted;
+                    return (
                     <div className="st-prompt-list">
-                      {sortEntriesByOrder(activeCard.embeddedLorebookEntries ?? []).map((entry, _eIdx, sortedList) => {
+                      <div style={{ padding: '4px 6px', display: 'flex', gap: 6, alignItems: 'center' }}>
+                        <input
+                          className="input"
+                          style={{ flex: 1, fontSize: 12, padding: '4px 8px' }}
+                          placeholder="🔍 Search embedded entries (title, keywords, outlet, content)…"
+                          value={embeddedLoreSearch}
+                          onChange={(e) => setEmbeddedLoreSearch(e.target.value)}
+                        />
+                        {embeddedLoreSearch && (
+                          <span className="muted" style={{ fontSize: 11, whiteSpace: 'nowrap' }}>
+                            {filteredEmbedded.length}/{allSorted.length}
+                          </span>
+                        )}
+                      </div>
+                      {filteredEmbedded.map((entry, _eIdx, sortedList) => {
                         const entryKey = entry.entryKey ?? entry.uid;
                         const entryName = entry.comment || `Entry #${entry.uid}`;
                         const selected = activeEmbeddedEdit?.entryKey === entryKey;
@@ -5062,7 +5733,8 @@ export function AppView() {
                         );
                       })}
                     </div>
-                  )}
+                    );
+                  })()}
                 </div>
               )}
 
@@ -5343,9 +6015,317 @@ export function AppView() {
             );
           })()}
 
-          {tab === 'state' && (
+          {tab === 'state' && (() => {
+            const sf = settingsFilter.trim().toLowerCase();
+            const showSection = (keywords: string) => !sf || keywords.includes(sf);
+            return (
             <>
-              {needsFrontend && (
+              <div className="card-box" style={{ padding: '6px 10px' }}>
+                <div className="row" style={{ gap: 6 }}>
+                  <input
+                    className="input"
+                    style={{ flex: 1, fontSize: 12 }}
+                    placeholder="🔍 Filter settings (theme, font, layout, colors, author's note, director, regex, IM, MVU)…"
+                    value={settingsFilter}
+                    onChange={(e) => setSettingsFilter(e.target.value)}
+                  />
+                  {settingsFilter && (
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      onClick={() => setSettingsFilter('')}
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {showSection('appearance layout theme newspaper gazette broadsheet card drop caps font size scale color prose dialogue thought css studio format bar thinking') && (
+              <div className="card-box">
+                <div className="row">
+                  <strong>Appearance &amp; Layout</strong>
+                  <button
+                    className="btn btn-xs"
+                    onClick={() => {
+                      setDraftUiScale(null);
+                      setDraftFontSize(null);
+                      setDraftLineHeight(null);
+                      callTool('story_app_update_config', {
+                        uiScale: 100,
+                        proseFontSize: 14,
+                        proseLineHeight: 1.7,
+                        maxReadingWidth: 0,
+                        fontFamily: 'gazette_serif',
+                        chatLayoutMode: 'broadsheet',
+                        dropCaps: true,
+                        showFormatBar: false,
+                      });
+                    }}
+                  >
+                    Reset Defaults
+                  </button>
+                </div>
+                <div className="row">
+                  <span className="muted">Reading Layout Style</span>
+                  <div style={{ display: 'inline-flex', gap: 4 }}>
+                    <button
+                      type="button"
+                      className={`btn btn-xs${chatLayoutMode === 'broadsheet' ? ' btn-primary' : ''}`}
+                      onClick={() => callTool('story_app_update_config', { chatLayoutMode: 'broadsheet' })}
+                    >
+                      📰 Novel Broadsheet
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn btn-xs${chatLayoutMode === 'card' ? ' btn-primary' : ''}`}
+                      onClick={() => callTool('story_app_update_config', { chatLayoutMode: 'card' })}
+                    >
+                      🃏 Card View
+                    </button>
+                  </div>
+                </div>
+                <div className="row">
+                  <span className="muted">Editorial Drop-Caps (Opening Paragraph)</span>
+                  <label className="st-switch">
+                    <input
+                      type="checkbox"
+                      checked={dropCapsEnabled}
+                      onChange={(e) =>
+                        callTool('story_app_update_config', { dropCaps: e.target.checked })
+                      }
+                    />
+                    <span className="st-slider" />
+                  </label>
+                </div>
+                <div className="row">
+                  <span className="muted">Compact Formatting Bar (&quot; &quot; / * * above input)</span>
+                  <label className="st-switch">
+                    <input
+                      type="checkbox"
+                      checked={showFormatBar}
+                      onChange={(e) =>
+                        callTool('story_app_update_config', { showFormatBar: e.target.checked })
+                      }
+                    />
+                    <span className="st-slider" />
+                  </label>
+                </div>
+                <div className="row">
+                  <span className="muted">UI Scale: {uiScale}%</span>
+                  <input
+                    type="range"
+                    min={80}
+                    max={130}
+                    step={5}
+                    value={uiScale}
+                    onChange={(e) => setDraftUiScale(Number(e.target.value))}
+                    onPointerUp={() => {
+                      if (draftUiScale !== null) {
+                        const val = draftUiScale;
+                        setDraftUiScale(null);
+                        callTool('story_app_update_config', { uiScale: val });
+                      }
+                    }}
+                    onKeyUp={() => {
+                      if (draftUiScale !== null) {
+                        const val = draftUiScale;
+                        setDraftUiScale(null);
+                        callTool('story_app_update_config', { uiScale: val });
+                      }
+                    }}
+                  />
+                </div>
+                <div className="row">
+                  <span className="muted">Prose Font Size: {proseFontSize}px</span>
+                  <input
+                    type="range"
+                    min={12}
+                    max={22}
+                    step={1}
+                    value={proseFontSize}
+                    onChange={(e) => setDraftFontSize(Number(e.target.value))}
+                    onPointerUp={() => {
+                      if (draftFontSize !== null) {
+                        const val = draftFontSize;
+                        setDraftFontSize(null);
+                        callTool('story_app_update_config', { proseFontSize: val });
+                      }
+                    }}
+                    onKeyUp={() => {
+                      if (draftFontSize !== null) {
+                        const val = draftFontSize;
+                        setDraftFontSize(null);
+                        callTool('story_app_update_config', { proseFontSize: val });
+                      }
+                    }}
+                  />
+                </div>
+                <div className="row">
+                  <span className="muted">Line Height: {proseLineHeight.toFixed(1)}</span>
+                  <input
+                    type="range"
+                    min={1.4}
+                    max={2.2}
+                    step={0.1}
+                    value={proseLineHeight}
+                    onChange={(e) => setDraftLineHeight(Number(Number(e.target.value).toFixed(1)))}
+                    onPointerUp={() => {
+                      if (draftLineHeight !== null) {
+                        const val = draftLineHeight;
+                        setDraftLineHeight(null);
+                        callTool('story_app_update_config', { proseLineHeight: val });
+                      }
+                    }}
+                    onKeyUp={() => {
+                      if (draftLineHeight !== null) {
+                        const val = draftLineHeight;
+                        setDraftLineHeight(null);
+                        callTool('story_app_update_config', { proseLineHeight: val });
+                      }
+                    }}
+                  />
+                </div>
+                <div className="row">
+                  <span className="muted">Show Model Thinking (💭 Thought Process)</span>
+                  <label className="st-switch" title="Display collapsible Thought Process bar on assistant messages">
+                    <input
+                      type="checkbox"
+                      checked={data.config.showModelThinking !== false}
+                      onChange={(e) =>
+                        void callTool('story_app_update_config', {
+                          showModelThinking: e.target.checked,
+                        })
+                      }
+                    />
+                    <span className="st-slider" />
+                  </label>
+                </div>
+                <div className="row">
+                  <span className="muted">Reading Column Width</span>
+                  <select
+                    className="input"
+                    style={{ width: 150 }}
+                    value={maxReadingWidth}
+                    onChange={(e) =>
+                      callTool('story_app_update_config', {
+                        maxReadingWidth: Number(e.target.value),
+                      })
+                    }
+                  >
+                    <option value={0}>Full Width (Auto)</option>
+                    <option value={720}>Narrow (720px)</option>
+                    <option value={860}>Standard (860px)</option>
+                    <option value={1000}>Wide (1000px)</option>
+                  </select>
+                </div>
+                <div className="row">
+                  <span className="muted">Prose Font Family</span>
+                  <select
+                    className="input"
+                    style={{ width: 205 }}
+                    value={fontFamilyKey}
+                    onChange={(e) =>
+                      callTool('story_app_update_config', { fontFamily: e.target.value })
+                    }
+                  >
+                    <option value="gazette_serif">Gazette Broadsheet Serif (Georgia)</option>
+                    <option value="clean_sans">Clean Sans (Inter / System)</option>
+                    <option value="segoe_ui">Segoe UI</option>
+                    <option value="book_serif">Book Serif (Georgia)</option>
+                    <option value="literary_serif">Literary Serif (Palatino)</option>
+                    <option value="mono">Monospace (Consolas)</option>
+                  </select>
+                </div>
+
+                <div style={{ marginTop: 6, paddingTop: 6, borderTop: '1px solid var(--ink-border)' }}>
+                  <div className="row">
+                    <strong style={{ fontSize: 12 }}>Prose &amp; Dialogue Colors</strong>
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      title="Reset custom colors to automatically follow the active theme's ink palette"
+                      onClick={() =>
+                        callTool('story_app_update_config', {
+                          proseColor: '',
+                          dialogueColor: '',
+                          thoughtColor: '',
+                          thoughtItalic: true,
+                          singleQuoteColor: '',
+                        })
+                      }
+                    >
+                      Use Theme Ink
+                    </button>
+                  </div>
+                  <div className="appearance-color-grid">
+                    <label className="appearance-color-row">
+                      <span>Narrator / Plain Prose</span>
+                      <input
+                        type="color"
+                        value={proseColor}
+                        onChange={(e) =>
+                          callTool('story_app_update_config', { proseColor: e.target.value })
+                        }
+                      />
+                    </label>
+                    <label className="appearance-color-row">
+                      <span>Spoken Dialogue (&quot;…&quot;)</span>
+                      <input
+                        type="color"
+                        value={dialogueColor}
+                        onChange={(e) =>
+                          callTool('story_app_update_config', { dialogueColor: e.target.value })
+                        }
+                      />
+                    </label>
+                    <label className="appearance-color-row">
+                      <span>Thoughts / Actions (*…*)</span>
+                      <input
+                        type="color"
+                        value={thoughtColor}
+                        onChange={(e) =>
+                          callTool('story_app_update_config', { thoughtColor: e.target.value })
+                        }
+                      />
+                    </label>
+                    <label className="appearance-color-row">
+                      <span>Single-Quote (&apos;…&apos;)</span>
+                      <input
+                        type="color"
+                        value={singleQuoteColor}
+                        onChange={(e) =>
+                          callTool('story_app_update_config', { singleQuoteColor: e.target.value })
+                        }
+                      />
+                    </label>
+                  </div>
+                  <label className="st-setting-check" style={{ marginTop: 6, fontSize: 12 }}>
+                    <input
+                      type="checkbox"
+                      checked={thoughtItalic}
+                      onChange={(e) =>
+                        callTool('story_app_update_config', { thoughtItalic: e.target.checked })
+                      }
+                    />
+                    <span>Italicize *thoughts / actions*</span>
+                  </label>
+                </div>
+
+                <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid var(--ink-border)' }}>
+                  <UiStudioPanel
+                    config={uiStudioConfig}
+                    busy={Boolean(pendingSend)}
+                    onUpdate={async (patch) => {
+                      await callTool('story_app_update_config', { uiStudio: patch });
+                      setStatusMsg('UI Studio theme updated');
+                    }}
+                  />
+                </div>
+              </div>
+              )}
+
+              {showSection('frontend helper scripts mvu variable tree stat_data basic status bar proxy host dom') && needsFrontend && (
                 frontend ? (
                   <TavernFrontendHost
                     onApiProxy={handleApiProxy}
@@ -5385,7 +6365,7 @@ export function AppView() {
                 )
               )}
 
-              {scriptErrors.length > 0 && (
+              {showSection('helper script errors') && scriptErrors.length > 0 && (
                 <div className="card-box">
                   <details>
                     <summary className="row" style={{ cursor: 'pointer' }}>
@@ -5411,6 +6391,8 @@ export function AppView() {
                 </div>
               )}
 
+              {showSection('mvu variable tree stat_data basic status bar') && (
+              <>
               <div className="card-box">
                 <div className="row">
                   <strong>MVU Variable Tree (stat_data)</strong>
@@ -5433,7 +6415,11 @@ export function AppView() {
                   <div className="muted">Summary: {data.sessionState.summary}</div>
                 )}
               </div>
+              </>
+              )}
 
+              {showSection('helper scripts proxy external api host dom') && (
+              <>
               <label className="card-box proxy-setting">
                 <input type="checkbox" checked={Boolean(data.config.allowHostDomHelperMount)}
                   onChange={e => void callTool('story_app_update_config', { allowHostDomHelperMount: e.currentTarget.checked })} />
@@ -5451,7 +6437,10 @@ export function AppView() {
                   }} />
                 Allow card scripts to proxy custom external model APIs (uses only endpoints you configure inside cards; does not use AGY quota)
               </label>
+              </>
+              )}
 
+              {showSection('periodic analyzer dynamic archive memory') && (
               <PeriodicAnalyzerSettings
                 status={data.analyzerStatus}
                 onSaveConfig={async (payload) => {
@@ -5598,7 +6587,9 @@ export function AppView() {
                   setStatusMsg('Enabled Table Database');
                 }}
               />
+              )}
 
+              {showSection('sensitive word filter censor') && (
               <SensitiveFilterSettings
                 config={data.config.sensitiveWordFilter}
                 onSave={async (patch, toast) => {
@@ -5620,7 +6611,9 @@ export function AppView() {
                   return sc ?? null;
                 }}
               />
+              )}
 
+              {showSection('prompt padding') && (
               <PromptPaddingSettings
                 config={data.config.promptPadding}
                 onSave={async (patch, toast) => {
@@ -5641,7 +6634,9 @@ export function AppView() {
                   return sc ?? null;
                 }}
               />
+              )}
 
+              {showSection('im bridge telegram discord external chat') && (
               <ImBridgeSettings
                 config={data.config.imBridge}
                 status={data.imBridgeStatus}
@@ -5664,238 +6659,9 @@ export function AppView() {
                   setStatusMsg(sc?.detail ? `IM Test: ${sc.detail}` : res?.isError ? 'IM test send failed' : 'IM test message sent');
                 }}
               />
+              )}
 
-              <div className="card-box">
-                <div className="row">
-                  <strong>Appearance &amp; Layout</strong>
-                  <button
-                    className="btn btn-xs"
-                    onClick={() => {
-                      setDraftUiScale(null);
-                      setDraftFontSize(null);
-                      setDraftLineHeight(null);
-                      callTool('story_app_update_config', {
-                        uiScale: 100,
-                        proseFontSize: 14,
-                        proseLineHeight: 1.7,
-                        maxReadingWidth: 0,
-                      });
-                    }}
-                  >
-                    Reset Defaults
-                  </button>
-                </div>
-                <div className="row">
-                  <span className="muted">UI Scale: {uiScale}%</span>
-                  <input
-                    type="range"
-                    min={80}
-                    max={130}
-                    step={5}
-                    value={uiScale}
-                    onChange={(e) => setDraftUiScale(Number(e.target.value))}
-                    onPointerUp={() => {
-                      if (draftUiScale !== null) {
-                        const val = draftUiScale;
-                        setDraftUiScale(null);
-                        callTool('story_app_update_config', { uiScale: val });
-                      }
-                    }}
-                    onKeyUp={() => {
-                      if (draftUiScale !== null) {
-                        const val = draftUiScale;
-                        setDraftUiScale(null);
-                        callTool('story_app_update_config', { uiScale: val });
-                      }
-                    }}
-                  />
-                </div>
-                <div className="row">
-                  <span className="muted">Prose Font Size: {proseFontSize}px</span>
-                  <input
-                    type="range"
-                    min={12}
-                    max={22}
-                    step={1}
-                    value={proseFontSize}
-                    onChange={(e) => setDraftFontSize(Number(e.target.value))}
-                    onPointerUp={() => {
-                      if (draftFontSize !== null) {
-                        const val = draftFontSize;
-                        setDraftFontSize(null);
-                        callTool('story_app_update_config', { proseFontSize: val });
-                      }
-                    }}
-                    onKeyUp={() => {
-                      if (draftFontSize !== null) {
-                        const val = draftFontSize;
-                        setDraftFontSize(null);
-                        callTool('story_app_update_config', { proseFontSize: val });
-                      }
-                    }}
-                  />
-                </div>
-                <div className="row">
-                  <span className="muted">Line Height: {proseLineHeight.toFixed(1)}</span>
-                  <input
-                    type="range"
-                    min={1.4}
-                    max={2.2}
-                    step={0.1}
-                    value={proseLineHeight}
-                    onChange={(e) => setDraftLineHeight(Number(Number(e.target.value).toFixed(1)))}
-                    onPointerUp={() => {
-                      if (draftLineHeight !== null) {
-                        const val = draftLineHeight;
-                        setDraftLineHeight(null);
-                        callTool('story_app_update_config', { proseLineHeight: val });
-                      }
-                    }}
-                    onKeyUp={() => {
-                      if (draftLineHeight !== null) {
-                        const val = draftLineHeight;
-                        setDraftLineHeight(null);
-                        callTool('story_app_update_config', { proseLineHeight: val });
-                      }
-                    }}
-                  />
-                </div>
-                <div className="row">
-                  <span className="muted">Show Model Thinking (💭 Thought Process)</span>
-                  <label className="st-switch" title="Display collapsible Thought Process bar on assistant messages & instruct AGY Native writer to wrap reasoning in <think>">
-                    <input
-                      type="checkbox"
-                      checked={data.config.showModelThinking !== false}
-                      onChange={(e) =>
-                        void callTool('story_app_update_config', {
-                          showModelThinking: e.target.checked,
-                        })
-                      }
-                    />
-                    <span className="st-slider" />
-                  </label>
-                </div>
-                <div className="row">
-                  <span className="muted">Reading Column Width</span>
-                  <select
-                    className="input"
-                    style={{ width: 150 }}
-                    value={maxReadingWidth}
-                    onChange={(e) =>
-                      callTool('story_app_update_config', {
-                        maxReadingWidth: Number(e.target.value),
-                      })
-                    }
-                  >
-                    <option value={0}>Full Width (Auto)</option>
-                    <option value={720}>Narrow (720px)</option>
-                    <option value={860}>Standard (860px)</option>
-                    <option value={1000}>Wide (1000px)</option>
-                  </select>
-                </div>
-                <div className="row">
-                  <span className="muted">Prose Font Family</span>
-                  <select
-                    className="input"
-                    style={{ width: 185 }}
-                    value={fontFamilyKey}
-                    onChange={(e) =>
-                      callTool('story_app_update_config', { fontFamily: e.target.value })
-                    }
-                  >
-                    <option value="clean_sans">Clean Sans (Inter / System)</option>
-                    <option value="segoe_ui">Segoe UI</option>
-                    <option value="book_serif">Book Serif (Georgia)</option>
-                    <option value="literary_serif">Literary Serif (Palatino)</option>
-                    <option value="mono">Monospace (Consolas)</option>
-                  </select>
-                </div>
-
-                <div style={{ marginTop: 6, paddingTop: 6, borderTop: '1px solid var(--ink-border)' }}>
-                  <div className="row">
-                    <strong style={{ fontSize: 12 }}>Prose &amp; Dialogue Colors</strong>
-                    <button
-                      type="button"
-                      className="btn btn-xs"
-                      onClick={() =>
-                        callTool('story_app_update_config', {
-                          proseColor: '#e2dcd3',
-                          dialogueColor: '#99c69b',
-                          thoughtColor: '#b9ae9c',
-                          thoughtItalic: true,
-                          singleQuoteColor: '#d4b483',
-                        })
-                      }
-                    >
-                      Reset Colors
-                    </button>
-                  </div>
-                  <div className="appearance-color-grid">
-                    <label className="appearance-color-row">
-                      <span>Narrator / Plain Prose</span>
-                      <input
-                        type="color"
-                        value={proseColor}
-                        onChange={(e) =>
-                          callTool('story_app_update_config', { proseColor: e.target.value })
-                        }
-                      />
-                    </label>
-                    <label className="appearance-color-row">
-                      <span>Spoken Dialogue (&quot;…&quot;)</span>
-                      <input
-                        type="color"
-                        value={dialogueColor}
-                        onChange={(e) =>
-                          callTool('story_app_update_config', { dialogueColor: e.target.value })
-                        }
-                      />
-                    </label>
-                    <label className="appearance-color-row">
-                      <span>Thoughts / Actions (*…*)</span>
-                      <input
-                        type="color"
-                        value={thoughtColor}
-                        onChange={(e) =>
-                          callTool('story_app_update_config', { thoughtColor: e.target.value })
-                        }
-                      />
-                    </label>
-                    <label className="appearance-color-row">
-                      <span>Single-Quote (&apos;…&apos;)</span>
-                      <input
-                        type="color"
-                        value={singleQuoteColor}
-                        onChange={(e) =>
-                          callTool('story_app_update_config', { singleQuoteColor: e.target.value })
-                        }
-                      />
-                    </label>
-                  </div>
-                  <label className="st-setting-check" style={{ marginTop: 6, fontSize: 12 }}>
-                    <input
-                      type="checkbox"
-                      checked={thoughtItalic}
-                      onChange={(e) =>
-                        callTool('story_app_update_config', { thoughtItalic: e.target.checked })
-                      }
-                    />
-                    <span>Italicize *thoughts / actions*</span>
-                  </label>
-                </div>
-
-                <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid var(--ink-border)' }}>
-                  <UiStudioPanel
-                    config={uiStudioConfig}
-                    busy={Boolean(pendingSend)}
-                    onUpdate={async (patch) => {
-                      await callTool('story_app_update_config', { uiStudio: patch });
-                      setStatusMsg('UI Studio theme updated');
-                    }}
-                  />
-                </div>
-              </div>
-
+              {showSection("author's note authors note pacing injection") && (
               <div className="card-box">
                 <div className="row">
                   <strong>Author&apos;s Note</strong>
@@ -5925,7 +6691,9 @@ export function AppView() {
                   }
                 />
               </div>
+              )}
 
+              {showSection('rendering world info regex xml tags visible messages cooldown') && (
               <div className="card-box">
                 <strong>Rendering &amp; World Info Settings</strong>
                 <div className="row">
@@ -6010,8 +6778,9 @@ export function AppView() {
                   />
                 </div>
               </div>
+              )}
 
-              {activeCard && (data.chatSlots?.length ?? 0) > 0 && (
+              {showSection('chat branches saves jsonl import') && activeCard && (data.chatSlots?.length ?? 0) > 0 && (
                 <div className="card-box">
                   <div className="row">
                     <strong>Chat Branches &amp; Saves ({activeCard.name})</strong>
@@ -6078,6 +6847,7 @@ export function AppView() {
                 </div>
               )}
 
+              {showSection('runtime architecture director mode subagent writer commit stop hook mcp') && (
               <div className="card-box">
                 <strong>Runtime Architecture (Single-Window Director Mode)</strong>
                 <div className="row">
@@ -6150,10 +6920,16 @@ export function AppView() {
                   </select>
                 </div>
               </div>
+              )}
             </>
-          )}
+            );
+          })()}
 
           <div className="status-banner">{statusMsg}</div>
+                </div>
+              )}
+            </div>
+          </div>
         </div>
       )}
       {manageChatsOpen && activeCard && (
@@ -6418,6 +7194,14 @@ export function AppView() {
           onLinkLorebooks={(id) => setLinkingLoreCardId(id)}
         />
       )}
+      <InsertMessageModal
+        target={insertModalTarget}
+        charName={activeCard?.name ?? 'Character'}
+        userName={data.config.userName || 'User'}
+        busy={Boolean(pendingSend)}
+        onClose={() => setInsertModalTarget(null)}
+        onSubmit={handleInsertModalSubmit}
+      />
     </div>
   );
 }

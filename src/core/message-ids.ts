@@ -88,3 +88,26 @@ export function parseDeleteCommand(text: string): DeleteCommand | null {
   }
   return { count };
 }
+
+export interface AddMessageCommand {
+  role: 'assistant' | 'user';
+  text: string;
+}
+
+/**
+ * Parses `/addas <text>` (append manual Assistant message) or `/adduser <text>` (append manual User message).
+ * Returns null when the input is not an add-message command; throws when text is missing.
+ */
+export function parseAddMessageCommand(input: string): AddMessageCommand | null {
+  const m = input.trim().match(/^\/(addas|adduser)(?:\s+([\s\S]*))?$/i);
+  if (!m) return null;
+  const cmd = m[1].toLowerCase();
+  const text = (m[2] ?? '').trim();
+  if (!text) {
+    throw new Error(`Usage: /${cmd} <message text>`);
+  }
+  return {
+    role: cmd === 'addas' ? 'assistant' : 'user',
+    text,
+  };
+}

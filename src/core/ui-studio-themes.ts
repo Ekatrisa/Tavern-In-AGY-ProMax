@@ -108,13 +108,268 @@ const BASE_TIS_STRUCTURE_CSS = `
 }
 `;
 
+const PAPER_GRAIN_SVG =
+  "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.045'/%3E%3C/svg%3E\")";
+
 export const BUILT_IN_UI_THEMES: ReadonlyArray<BuiltInUiThemePreset> = [
+  {
+    id: 'aged-sepia-gazette',
+    name: 'Aged Sepia Gazette',
+    description: 'Default classic Vintage Broadsheet Newspaper — warm aged newsprint (#ebe3d1), charcoal press ink, burgundy accents, double hairline rules & editorial datelines.',
+    css: `${BASE_TIS_STRUCTURE_CSS}
+/* === Theme: Aged Sepia Gazette (Default Vintage Broadsheet) === */
+:root {
+  --ink-bg: #ebe3d1;
+  --ink-surface: #f3ecdd;
+  --ink-surface-2: #e2d8c3;
+  --ink-header: #dfd4be;
+  --ink-border: #c2b49a;
+  --ink-border-strong: #87775e;
+  --ink-text: #1c1915;
+  --ink-text-bright: #100e0b;
+  --ink-text-muted: #5a5042;
+  --ink-text-dim: #7b6f5e;
+  --ink-quote-bar: #7d2020;
+  --ink-quote-text: #4c4236;
+  --ink-toggle-on: #7d2020;
+  --ink-toggle-knob: #f5efe2;
+  --ink-toggle-off-border: #8c7d64;
+  --ink-accent: #7d2020;
+  --ink-accent-soft: rgba(125, 32, 32, 0.10);
+  --ink-danger: #9b2222;
+  --prose-color: #1c1915;
+  --prose-dialogue-color: #214e35;
+  --prose-thought-color: #5b4b39;
+  --prose-single-quote-color: #7a4419;
+}
+body {
+  background-color: #ebe3d1;
+  background-image: ${PAPER_GRAIN_SVG}, linear-gradient(180deg, rgba(135, 119, 94, 0.06) 0%, transparent 120px);
+  color: #1c1915;
+}
+.story-paper {
+  background: #f3ecdd;
+  border-color: #c2b49a;
+  border-radius: 1px;
+  box-shadow: 0 1px 0 rgba(28, 25, 21, 0.06);
+}
+.user-bubble {
+  background: #e5dbc7;
+  border-color: #bfb196;
+  border-left: 3px solid #7d2020;
+  color: #1c1915;
+  border-radius: 1px;
+}
+.btn {
+  background: #e7decb;
+  border-color: #b7a88c;
+  color: #1c1915;
+  border-radius: 2px;
+}
+.btn:hover:not(:disabled) {
+  background: #ddd1ba;
+  border-color: #7d2020;
+}
+.btn-primary {
+  background: #7d2020;
+  border-color: #631818;
+  color: #f6efe2;
+}
+.btn-primary:hover:not(:disabled) {
+  background: #671919;
+  border-color: #4f1212;
+}
+.badge {
+  background: #e2d8c3;
+  border-color: #b9aa8e;
+  color: #3d352a;
+}
+.input, .textarea, .select, .composer-input {
+  background: #f6f0e3;
+  border-color: #b7a88c;
+  color: #1c1915;
+}
+.input:focus, .textarea:focus, .select:focus, .composer-input:focus {
+  border-color: #7d2020;
+}
+.tis-scene-header {
+  justify-content: center;
+  background: linear-gradient(180deg, rgba(125, 32, 32, 0.05), rgba(135, 119, 94, 0.08));
+  border-top: 3px double #87775e;
+  border-bottom: 3px double #87775e;
+  border-left: none;
+  border-right: none;
+  border-radius: 0;
+  padding: 5px 10px;
+  color: #3a2f24;
+  font-family: Georgia, "Book Antiqua", serif;
+  font-size: 11.5px;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+}
+.tis-scene-sep { color: #7d2020; opacity: 0.7; }
+.tis-outer-details {
+  background: #ede5d3;
+  border: 1px solid #b5a689;
+  border-top: 3px double #87775e;
+  border-radius: 1px;
+  box-shadow: 0 2px 6px rgba(28, 25, 21, 0.08);
+}
+.tis-outer-summary {
+  background: linear-gradient(90deg, rgba(125, 32, 32, 0.10), rgba(135, 119, 94, 0.05));
+  color: #3f1818;
+  border-bottom: 1px solid #c7b99f;
+  font-family: Georgia, "Book Antiqua", serif;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  font-size: 11.5px;
+}
+.tis-section {
+  background: #f5efe2;
+  border: 1px solid #cbbda3;
+  border-left-width: 3px;
+  border-radius: 1px;
+}
+.tis-section-body { color: #26221c; }
+.tis-row { background: rgba(135, 119, 94, 0.07); border-bottom: 1px dotted rgba(135, 119, 94, 0.25); border-radius: 0; }
+.tis-section-body b, .tis-section-body strong { color: #6e1c1c; }
+.tis-section[data-section="npc"] { border-left-color: #2f5d62; }
+.tis-section[data-section="npc"] > .tis-section-summary { background: rgba(47, 93, 98, 0.09); color: #214549; }
+.tis-section[data-section="thoughts"] { border-left-color: #6b4668; }
+.tis-section[data-section="thoughts"] > .tis-section-summary { background: rgba(107, 70, 104, 0.09); color: #51324f; }
+.tis-section[data-section="bonds"] { border-left-color: #8f2d3c; }
+.tis-section[data-section="bonds"] > .tis-section-summary { background: rgba(143, 45, 60, 0.09); color: #6e1e2b; }
+.tis-section[data-section="inventory"] { border-left-color: #8c5a1b; }
+.tis-section[data-section="inventory"] > .tis-section-summary { background: rgba(140, 90, 27, 0.10); color: #6b4310; }
+.tis-section[data-section="dnd"] { border-left-color: #8b1e1e; }
+.tis-section[data-section="dnd"] > .tis-section-summary { background: rgba(139, 30, 30, 0.10); color: #6e1515; }
+.tis-section[data-section="worldsim"] { border-left-color: #2a4d69; }
+.tis-section[data-section="worldsim"] > .tis-section-summary { background: rgba(42, 77, 105, 0.09); color: #1e3a50; }
+.tis-section[data-section="chekhov"] { border-left-color: #2d5a3c; }
+.tis-section[data-section="chekhov"] > .tis-section-summary { background: rgba(45, 90, 60, 0.09); color: #1f442c; }
+.tis-section[data-section="gm"] { border-left-color: #7c5c1e; }
+.tis-section[data-section="gm"] > .tis-section-summary { background: rgba(124, 92, 30, 0.11); color: #5c4312; }
+.tis-section[data-section="physics"] { border-left-color: #3d5266; }
+.tis-section[data-section="physics"] > .tis-section-summary { background: rgba(61, 82, 102, 0.09); color: #2b3c4d; }
+.tis-section[data-section="generic"] { border-left-color: #6f6556; }
+.tis-section[data-section="generic"] > .tis-section-summary { background: rgba(111, 101, 86, 0.09); color: #3d352a; }
+`,
+  },
+  {
+    id: 'midnight-noir-press',
+    name: 'Midnight Noir Press',
+    description: 'Dark Broadsheet Edition for night reading — charcoal-inked newsprint (#161411), warm antique cream ink, muted brass & crimson press rules.',
+    css: `${BASE_TIS_STRUCTURE_CSS}
+/* === Theme: Midnight Noir Press (Dark Broadsheet Edition) === */
+:root {
+  --ink-bg: #161411;
+  --ink-surface: #1e1b17;
+  --ink-surface-2: #26221c;
+  --ink-header: #12100d;
+  --ink-border: #3a3329;
+  --ink-border-strong: #5a4f3f;
+  --ink-text: #dfd6c3;
+  --ink-text-bright: #f0e8d6;
+  --ink-text-muted: #9a8f7c;
+  --ink-text-dim: #6e6556;
+  --ink-quote-bar: #c59b57;
+  --ink-quote-text: #b9ae9a;
+  --ink-toggle-on: #c59b57;
+  --ink-toggle-knob: #161411;
+  --ink-toggle-off-border: #6e6455;
+  --ink-accent: #c59b57;
+  --ink-accent-soft: rgba(197, 155, 87, 0.14);
+  --ink-danger: #c4564e;
+  --prose-color: #e4dccb;
+  --prose-dialogue-color: #9dc5a0;
+  --prose-thought-color: #b5a790;
+  --prose-single-quote-color: #d7ae6a;
+}
+body {
+  background-color: #161411;
+  background-image: ${PAPER_GRAIN_SVG}, linear-gradient(180deg, rgba(197, 155, 87, 0.04) 0%, transparent 140px);
+  color: #dfd6c3;
+}
+.story-paper {
+  background: #1e1b17;
+  border-color: #3a3329;
+  border-radius: 1px;
+}
+.user-bubble {
+  background: rgba(197, 155, 87, 0.07);
+  border-color: #3a3329;
+  border-left: 3px solid #c59b57;
+  border-radius: 1px;
+}
+.tis-scene-header {
+  justify-content: center;
+  background: linear-gradient(180deg, rgba(197, 155, 87, 0.08), rgba(180, 74, 74, 0.06));
+  border-top: 3px double #5a4f3f;
+  border-bottom: 3px double #5a4f3f;
+  border-left: none;
+  border-right: none;
+  border-radius: 0;
+  padding: 5px 10px;
+  color: #e5d5b3;
+  font-family: Georgia, "Book Antiqua", serif;
+  font-size: 11.5px;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+}
+.tis-scene-sep { color: #c59b57; opacity: 0.75; }
+.tis-outer-details {
+  background: #1a1713;
+  border: 1px solid #3f372b;
+  border-top: 3px double #6a5c46;
+  border-radius: 1px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.4);
+}
+.tis-outer-summary {
+  background: linear-gradient(90deg, rgba(197, 155, 87, 0.12), rgba(180, 74, 74, 0.06));
+  color: #ebd6ab;
+  border-bottom: 1px solid #352e24;
+  font-family: Georgia, "Book Antiqua", serif;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  font-size: 11.5px;
+}
+.tis-section {
+  background: #211d18;
+  border: 1px solid #383127;
+  border-left-width: 3px;
+  border-radius: 1px;
+}
+.tis-section-body { color: #dfd6c3; }
+.tis-row { background: rgba(197, 155, 87, 0.05); border-bottom: 1px dotted rgba(197, 155, 87, 0.16); border-radius: 0; }
+.tis-section-body b, .tis-section-body strong { color: #dfba77; }
+.tis-section[data-section="npc"] { border-left-color: #6ba8a9; }
+.tis-section[data-section="npc"] > .tis-section-summary { background: rgba(107, 168, 169, 0.12); color: #9fd1d2; }
+.tis-section[data-section="thoughts"] { border-left-color: #b68fb8; }
+.tis-section[data-section="thoughts"] > .tis-section-summary { background: rgba(182, 143, 184, 0.12); color: #d6b6d8; }
+.tis-section[data-section="bonds"] { border-left-color: #c97380; }
+.tis-section[data-section="bonds"] > .tis-section-summary { background: rgba(201, 115, 128, 0.12); color: #e6a2ac; }
+.tis-section[data-section="inventory"] { border-left-color: #d49b54; }
+.tis-section[data-section="inventory"] > .tis-section-summary { background: rgba(212, 155, 84, 0.12); color: #ecc086; }
+.tis-section[data-section="dnd"] { border-left-color: #c95d5d; }
+.tis-section[data-section="dnd"] > .tis-section-summary { background: rgba(201, 93, 93, 0.13); color: #ea9999; }
+.tis-section[data-section="worldsim"] { border-left-color: #6d9dc5; }
+.tis-section[data-section="worldsim"] > .tis-section-summary { background: rgba(109, 157, 197, 0.12); color: #a3c8e6; }
+.tis-section[data-section="chekhov"] { border-left-color: #74ad86; }
+.tis-section[data-section="chekhov"] > .tis-section-summary { background: rgba(116, 173, 134, 0.12); color: #a5d4b4; }
+.tis-section[data-section="gm"] { border-left-color: #c59b57; }
+.tis-section[data-section="gm"] > .tis-section-summary { background: rgba(197, 155, 87, 0.15); color: #e9c98d; }
+.tis-section[data-section="physics"] { border-left-color: #7d98b3; }
+.tis-section[data-section="physics"] > .tis-section-summary { background: rgba(125, 152, 179, 0.12); color: #b1c7dd; }
+.tis-section[data-section="generic"] { border-left-color: #9a8f7c; }
+.tis-section[data-section="generic"] > .tis-section-summary { background: rgba(154, 143, 124, 0.11); color: #dfd6c3; }
+`,
+  },
   {
     id: 'catppuccin-mocha-neon',
     name: 'Catppuccin Mocha Neon',
-    description: 'Default sleek dark theme with distinct neon accent borders & subtle gradient headers per section.',
+    description: 'Sleek dark theme with distinct neon accent borders & subtle gradient headers per section.',
     css: `${BASE_TIS_STRUCTURE_CSS}
-/* === Theme: Catppuccin Mocha Neon (Default) === */
+/* === Theme: Catppuccin Mocha Neon === */
 .tis-scene-header {
   background: linear-gradient(90deg, rgba(203, 166, 247, 0.14), rgba(137, 180, 250, 0.08));
   border: 1px solid rgba(203, 166, 247, 0.35);

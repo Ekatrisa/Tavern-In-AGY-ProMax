@@ -687,6 +687,220 @@ export class StoryLogStore {
     return next;
   }
 
+  /**
+   * Automatically cleans up failed/canceled 0-token empty Assistant stubs (`!userOnly` with
+   * empty narrative/displayNarrative and no non-empty swipes). If the turn had a userMessage,
+   * converts it cleanly to `userOnly: true` so the user's message is preserved; otherwise drops it.
+   */
+  pruneEmptyAssistantStubs(storyKey: string): number {
+    const turns = this.readTurns(storyKey);
+    if (turns.length === 0) return 0;
+    let changed = 0;
+    const cleaned: StoryTurn[] = [];
+    for (const t of turns) {
+      if (t.userOnly) {
+        cleaned.push(t);
+        continue;
+      }
+      const hasBody = Boolean((t.narrative ?? '').trim() || (t.displayNarrative ?? '').trim());
+      const hasNonEmptySwipe = Boolean(
+        t.swipes?.some((s) => Boolean((s.narrative ?? '').trim() || (s.displayNarrative ?? '').trim())),
+      );
+      if (hasBody || hasNonEmptySwipe) {
+        cleaned.push(t);
+        continue;
+      }
+      changed += 1;
+      if ((t.userMessage ?? '').trim()) {
+        cleaned.push({
+          ...t,
+          userOnly: true,
+          narrative: '',
+          displayNarrative: undefined,
+          thought: undefined,
+          swipes: undefined,
+          swipeId: undefined,
+        });
+      }
+    }
+    if (changed > 0) {
+      const reindexed = cleaned.map((t, idx) => ({ ...t, index: idx + 1 }));
+      this.replaceTurns(storyKey, reindexed);
+    }
+    return changed;
+  }
+
+  /**
+   * Manually insert an Assistant or User message (zero AI call) either at the end of the branch
+   * or immediately below a specific message (`afterTurnId` + `afterPart`).
+   */
+  insertManualMessage(
+    storyKey: string,
+    opts: {
+      role: 'user' | 'assistant';
+      text: string;
+      userName?: string;
+      thought?: string;
+      displayNarrative?: string;
+      afterTurnId?: string;
+      afterPart?: 'user' | 'assistant';
+    },
+  ): { turns: StoryTurn[]; insertedTurn: StoryTurn } {
+    const trimmed = opts.text.trim();
+    if (!trimmed) throw new Error('Message content cannot be empty.');
+    const existing = this.readTurns(storyKey);
+    const nowIso = new Date().toISOString();
+    const makeId = (idx: number) => `turn-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`;
+
+    // Case 1: Append at end (no afterTurnId)
+    if (!opts.afterTurnId) {
+      if (opts.role === 'user') {
+        const insertedTurn = this.appendTurn(storyKey, {
+          userOnly: true,
+          userMessage: trimmed,
+          userName: opts.userName || 'User',
+          narrative: '',
+        });
+        return { turns: this.readTurns(storyKey), insertedTurn };
+      }
+      const insertedTurn = this.appendTurn(storyKey, {
+        narrative: trimmed,
+        ...(opts.displayNarrative !== undefined ? { displayNarrative: opts.displayNarrative } : {}),
+        ...(opts.thought ? { thought: opts.thought } : {}),
+      });
+      return { turns: this.readTurns(storyKey), insertedTurn };
+    }
+
+    // Case 2: Insert immediately below Greeting (#0) — prepend to start of turn list
+    if (opts.afterTurnId === '__greeting__') {
+      const firstTurn: StoryTurn =
+        opts.role === 'user'
+          ? {
+              turnId: makeId(1),
+              index: 1,
+              userOnly: true,
+              userMessage: trimmed,
+              userName: opts.userName || 'User',
+              narrative: '',
+              createdAt: nowIso,
+            }
+          : {
+              turnId: makeId(1),
+              index: 1,
+              narrative: trimmed,
+              ...(opts.displayNarrative !== undefined ? { displayNarrative: opts.displayNarrative } : {}),
+              ...(opts.thought ? { thought: opts.thought } : {}),
+              createdAt: nowIso,
+            };
+      const reindexed = [firstTurn, ...existing].map((t, i) => ({ ...t, index: i + 1 }));
+      this.replaceTurns(storyKey, reindexed);
+      return { turns: reindexed, insertedTurn: reindexed[0] };
+    }
+
+    // Case 3: Insert immediately below a specific message
+    const targetIdx = existing.findIndex((t) => t.turnId === opts.afterTurnId);
+    if (targetIdx < 0) {
+      throw new Error(`Target message not found: ${opts.afterTurnId}`);
+    }
+    const target = existing[targetIdx];
+    const part = opts.afterPart ?? (target.userOnly ? 'user' : 'assistant');
+    const newTurn: StoryTurn =
+      opts.role === 'user'
+        ? {
+            turnId: makeId(targetIdx + 2),
+            index: targetIdx + 2,
+            userOnly: true,
+            userMessage: trimmed,
+            userName: opts.userName || 'User',
+            narrative: '',
+            createdAt: nowIso,
+          }
+        : {
+            turnId: makeId(targetIdx + 2),
+            index: targetIdx + 2,
+            narrative: trimmed,
+            ...(opts.displayNarrative !== undefined ? { displayNarrative: opts.displayNarrative } : {}),
+            ...(opts.thought ? { thought: opts.thought } : {}),
+            createdAt: nowIso,
+          };
+
+    const nextTurns = [...existing];
+    if (part === 'user' && !target.userOnly && (target.userMessage ?? '').trim()) {
+      // Split combined user+assistant turn so the inserted message sits strictly below the user message
+      const userPart: StoryTurn = {
+        turnId: makeId(targetIdx + 1),
+        index: targetIdx + 1,
+        userOnly: true,
+        userMessage: target.userMessage,
+        userName: target.userName,
+        ...(target.userHidden ? { userHidden: true } : {}),
+        narrative: '',
+        createdAt: target.createdAt,
+      };
+      const aiPart: StoryTurn = {
+        ...target,
+        userMessage: undefined,
+        userHidden: undefined,
+      };
+      delete aiPart.userMessage;
+      delete aiPart.userHidden;
+      nextTurns.splice(targetIdx, 1, userPart, newTurn, aiPart);
+    } else if (target.userOnly && opts.role === 'assistant') {
+      // Completing a userOnly turn right below it
+      const completed: StoryTurn = {
+        ...target,
+        userOnly: undefined,
+        turnId: makeId(targetIdx + 1),
+        narrative: trimmed,
+        ...(opts.displayNarrative !== undefined ? { displayNarrative: opts.displayNarrative } : {}),
+        ...(opts.thought ? { thought: opts.thought } : {}),
+        createdAt: nowIso,
+      };
+      delete completed.userOnly;
+      nextTurns[targetIdx] = completed;
+      const reindexed = nextTurns.map((t, i) => ({ ...t, index: i + 1 }));
+      this.replaceTurns(storyKey, reindexed);
+      return { turns: reindexed, insertedTurn: reindexed[targetIdx] };
+    } else {
+      nextTurns.splice(targetIdx + 1, 0, newTurn);
+    }
+
+    const reindexed = nextTurns.map((t, i) => ({ ...t, index: i + 1 }));
+    this.replaceTurns(storyKey, reindexed);
+    const inserted = reindexed.find((t) => t.turnId === newTurn.turnId) ?? newTurn;
+    return { turns: reindexed, insertedTurn: inserted };
+  }
+
+  /**
+   * Appends manually pasted text as a new swipe alternative on an existing Assistant turn
+   * and switches active swipe to the newly added entry.
+   */
+  addManualSwipe(
+    storyKey: string,
+    turnId: string,
+    opts: { text: string; displayNarrative?: string; thought?: string },
+  ): { turns: StoryTurn[]; updatedTurn: StoryTurn } {
+    const trimmed = opts.text.trim();
+    if (!trimmed) throw new Error('Swipe content cannot be empty.');
+    const turns = this.readTurns(storyKey);
+    const idx = turns.findIndex((t) => t.turnId === turnId);
+    if (idx < 0) throw new Error(`Message not found: ${turnId}`);
+    const target = turns[idx];
+    if (target.userOnly) throw new Error('Cannot add a swipe to a user-only message.');
+
+    const existingSwipes = normalizedSwipes(target);
+    const newSwipe: StorySwipe = {
+      narrative: trimmed,
+      ...(opts.displayNarrative !== undefined ? { displayNarrative: opts.displayNarrative } : {}),
+      ...(opts.thought ? { thought: opts.thought } : {}),
+      createdAt: new Date().toISOString(),
+    };
+    existingSwipes.push(newSwipe);
+    turns[idx] = applySwipeList(target, existingSwipes, existingSwipes.length - 1);
+    this.rewrite(storyKey, turns);
+    return { turns, updatedTurn: turns[idx] };
+  }
+
   /** Switches the live reply of a turn to another swipe (`< i/N >`). */
   selectSwipe(storyKey: string, turnId: string, swipeIndex: number): StoryTurn[] {
     const turns = this.readTurns(storyKey);

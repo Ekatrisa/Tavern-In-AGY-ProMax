@@ -33,10 +33,15 @@ import http from 'node:http';
 import { ensureSystemMarkers, parsePresetJson, toSillyTavernPresetJson } from '../src/core/preset-parser.js';
 import { StoryLogStore } from '../src/core/story-log.js';
 import { TavernStorage } from '../src/core/storage.js';
-import { getOrReconstructPromptSnapshot } from '../src/agy/prompt-report.js';
+import { buildPromptTokenReport, getOrReconstructPromptSnapshot } from '../src/agy/prompt-report.js';
 import { formatRawPromptTranscript } from '../src/ui/PromptItemizationModal.js';
 import { parseSillyTavernChatJsonl, parseSillyTavernChatJsonlStream } from '../src/core/st-chat-importer.js';
-import { buildMessageIdMap, parseDeleteCommand, parseHideCommand } from '../src/core/message-ids.js';
+import {
+  buildMessageIdMap,
+  parseAddMessageCommand,
+  parseDeleteCommand,
+  parseHideCommand,
+} from '../src/core/message-ids.js';
 import { exportChatAsMarkdown, exportChatAsSillyTavernJsonl } from '../src/core/chat-exporter.js';
 import { embedCardV2IntoPng, toCharacterCardV2Json } from '../src/core/card-exporter.js';
 import { parseCharacterCardPng } from '../src/core/card-parser.js';
@@ -1208,8 +1213,10 @@ describe('SillyTavern Chat Completion workflow', () => {
     const preserved = styleNativeInternalStates(raw, { normalizeLegacyInlineStyles: false });
     expect(preserved).toContain('color:lime');
 
-    // 3) UI Studio themes & selector guide
-    expect(BUILT_IN_UI_THEMES).toHaveLength(5);
+    // 3) UI Studio themes & selector guide (2 Vintage Newspaper editions + 5 classic themes = 7)
+    expect(BUILT_IN_UI_THEMES).toHaveLength(7);
+    expect(BUILT_IN_UI_THEMES.map((t) => t.id)).toContain('aged-sepia-gazette');
+    expect(BUILT_IN_UI_THEMES.map((t) => t.id)).toContain('midnight-noir-press');
     for (const theme of BUILT_IN_UI_THEMES) {
       const css = resolveUiStudioThemeCss({
         activeThemeId: theme.id,
@@ -1331,6 +1338,105 @@ describe('SillyTavern Chat Completion workflow', () => {
       expect((genOff.thinkingConfig as Record<string, unknown>).includeThoughts).toBe(false);
     } finally {
       vi.unstubAllGlobals();
+    }
+  });
+
+  it('v2.0: preserves config.json on partial/undefined saves, prunes 0t stubs, supports manual message/swipe insertion & /addas /adduser, and computes visual Context Cutoff boundary', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-v2-qol-'));
+    try {
+      const storage = new TavernStorage(tmpDir);
+      const card = makeBaseCard();
+      storage.saveCard(card);
+      storage.saveConfig({ enabled: true, activeCardId: card.id, userName: 'Arthur' });
+
+      // 1) Partial save with undefined core keys MUST NOT overwrite enabled: true or directorMode
+      storage.saveConfig({
+        userName: 'Elena',
+        enabled: undefined as unknown as boolean,
+        directorMode: undefined as unknown as boolean,
+      });
+      const reloadedCfg = storage.getConfig();
+      expect(reloadedCfg.enabled).toBe(true);
+      expect(reloadedCfg.activeCardId).toBe(card.id);
+      expect(reloadedCfg.userName).toBe('Elena');
+
+      // 2) Manual message & swipe insertion + /addas /adduser command parser
+      expect(parseAddMessageCommand('/addas The rain lashed the cobblestones.')).toEqual({
+        role: 'assistant',
+        text: 'The rain lashed the cobblestones.',
+      });
+      expect(parseAddMessageCommand('/adduser I step beneath the awning.')).toEqual({
+        role: 'user',
+        text: 'I step beneath the awning.',
+      });
+      expect(parseAddMessageCommand('Just normal dialogue')).toBeNull();
+
+      const log = new StoryLogStore(tmpDir);
+      // Append combined turn, then insert below user (splits turn), insert below greeting, and paste swipe
+      const t1 = log.appendTurn(card.id, { userMessage: 'Hello there', narrative: 'Good evening.' });
+      const belowUser = log.insertManualMessage(card.id, {
+        role: 'assistant',
+        text: 'Inserted between user and original reply.',
+        afterTurnId: t1.turnId,
+        afterPart: 'user',
+      });
+      expect(belowUser.turns).toHaveLength(3);
+      expect(belowUser.turns[0].userOnly).toBe(true);
+      expect(belowUser.turns[0].userMessage).toBe('Hello there');
+      expect(belowUser.turns[1].narrative).toBe('Inserted between user and original reply.');
+      expect(belowUser.turns[2].narrative).toBe('Good evening.');
+
+      const belowGreeting = log.insertManualMessage(card.id, {
+        role: 'user',
+        text: 'Inserted right after greeting #0.',
+        userName: 'Elena',
+        afterTurnId: '__greeting__',
+      });
+      expect(belowGreeting.turns[0].userMessage).toBe('Inserted right after greeting #0.');
+
+      const targetAiTurn = belowGreeting.turns[2];
+      const swiped = log.addManualSwipe(card.id, targetAiTurn.turnId, {
+        text: 'Alternative pasted swipe prose.',
+      });
+      expect(swiped.updatedTurn.swipes).toHaveLength(2);
+      expect(swiped.updatedTurn.swipeId).toBe(1);
+      expect(swiped.updatedTurn.narrative).toBe('Alternative pasted swipe prose.');
+
+      // 3) Prune 0t empty assistant stubs & reject 0t commits
+      log.appendTurn(card.id, { userMessage: 'Stuck prompt', narrative: '   ' });
+      log.appendTurn(card.id, { narrative: '   ' });
+      const pruned = log.pruneEmptyAssistantStubs(card.id);
+      expect(pruned).toBe(2);
+      const afterPrune = log.readTurns(card.id);
+      expect(afterPrune.at(-1)?.userOnly).toBe(true);
+      expect(afterPrune.at(-1)?.userMessage).toBe('Stuck prompt');
+
+      const emptyCommit = await commitStoryTurn({ narrative: '   ' }, storage, log);
+      expect(emptyCommit.ok).toBe(false);
+
+      // 4) Visual Context Cutoff Divider calculation when history exceeds budget
+      const cutoffLog = new StoryLogStore(tmpDir);
+      const longChunk = 'The antique printing press clattered rhythmically through the misty London night. '.repeat(20);
+      for (let i = 1; i <= 6; i++) {
+        cutoffLog.appendTurn('cutoff-story', {
+          userMessage: `Question ${i}: ${longChunk}`,
+          narrative: `Answer ${i}: ${longChunk}`,
+        });
+      }
+      const cutoffCard = { ...card, id: 'cutoff-story' };
+      storage.saveCard(cutoffCard);
+      storage.saveConfig({
+        enabled: true,
+        activeCardId: 'cutoff-story',
+        chatCompletion: { openai_max_context: 1800, openai_max_tokens: 400 },
+      });
+      const report = await buildPromptTokenReport(storage, cutoffLog);
+      expect(report.trimmedHistoryCount ?? 0).toBeGreaterThan(0);
+      expect(report.contextCutoffMessageId).not.toBeNull();
+      expect(typeof report.contextCutoffMessageId).toBe('number');
+      expect((report.contextCutoffMessageId ?? 0)).toBeGreaterThan(1);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

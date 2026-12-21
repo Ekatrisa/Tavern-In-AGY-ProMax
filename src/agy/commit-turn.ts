@@ -173,10 +173,17 @@ export async function commitStoryTurn(
     [args.thought?.trim() ?? '', extractedThinking.thought ?? ''].filter(Boolean).join('\n\n') || undefined;
   const cleanedDisplay =
     text.displayNarrative !== undefined ? stripScratchpadUpdateTags(text.displayNarrative) : undefined;
+  const finalNarrative = (extractedThinking.cleaned || text.narrative).trim();
+  if (!finalNarrative && !(cleanedDisplay ?? '').trim()) {
+    return {
+      ok: false,
+      errorMessage: 'Empty assistant reply; skipped committing 0t stub.',
+    };
+  }
   const turn = storyLog.appendTurn(storyKey, {
     userMessage: resolvedUserMessage,
     userName,
-    narrative: extractedThinking.cleaned || text.narrative,
+    narrative: finalNarrative,
     ...(cleanedDisplay !== undefined ? { displayNarrative: cleanedDisplay } : {}),
     ...(mvuCommands.length ? { mvuCommands } : {}),
     thought: combinedThought,
