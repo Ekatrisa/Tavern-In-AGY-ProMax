@@ -4,7 +4,6 @@ description: "Enhanced isolated interactive fiction & roleplay writer with web s
 mainAgent: false
 subagent: true
 excludeDefaultComponents: true
-inheritCustomizations: false
 inheritMcp: false
 tools:
   - search_web

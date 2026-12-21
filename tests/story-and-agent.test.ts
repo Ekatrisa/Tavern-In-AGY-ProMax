@@ -151,7 +151,7 @@ describe('Built-in story-writer & story-director Custom Agent manifests', () => 
     expect(md).toContain('mainAgent: false');
     expect(md).toContain('subagent: true');
     expect(md).toContain('excludeDefaultComponents: true');
-    expect(md).toContain('inheritCustomizations: false');
+    expect(md).not.toContain('inheritCustomizations: false');
     expect(md).toContain('inheritMcp: false');
     expect(md).toContain('tools: []');
     expect(md).toContain('agents: []');
@@ -164,7 +164,7 @@ describe('Built-in story-writer & story-director Custom Agent manifests', () => 
     const webMd = fs.readFileSync(webAgentPath, 'utf8');
     expect(webMd).toContain('name: story-writer-web');
     expect(webMd).toContain('excludeDefaultComponents: true');
-    expect(webMd).toContain('inheritCustomizations: false');
+    expect(webMd).not.toContain('inheritCustomizations: false');
     expect(webMd).toContain('inheritMcp: false');
     expect(webMd).toContain('- search_web');
     expect(webMd).toContain('agents: []');

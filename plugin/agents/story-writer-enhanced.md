@@ -4,7 +4,6 @@ description: "Enhanced blank-slate interactive fiction & roleplay writer (zero t
 mainAgent: false
 subagent: true
 excludeDefaultComponents: true
-inheritCustomizations: false
 inheritMcp: false
 tools: []
 agents: []

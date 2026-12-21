@@ -4,7 +4,6 @@ description: "Isolated interactive fiction & roleplay writer with web search ena
 mainAgent: false
 subagent: true
 excludeDefaultComponents: true
-inheritCustomizations: false
 inheritMcp: false
 tools:
   - search_web
