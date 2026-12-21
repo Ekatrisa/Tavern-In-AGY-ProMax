@@ -142,24 +142,34 @@ describe('StoryLogStore (JSONL story log & rollback)', () => {
 });
 
 describe('Built-in story-writer & story-director Custom Agent manifests', () => {
-  it('binds tools: [] on story-writer with zero meta-engineering jargon and provides story-writer-web with only search_web', () => {
+  it('configures blank-slate isolation frontmatter on story-writer (tools: []) and story-writer-web (search_web only)', () => {
     const agentPath = path.resolve(process.cwd(), 'plugin', 'agents', 'story-writer.md');
     expect(fs.existsSync(agentPath)).toBe(true);
     const md = fs.readFileSync(agentPath, 'utf8');
+    const body = md.split('---').slice(2).join('---');
     expect(md).toContain('name: story-writer');
+    expect(md).toContain('mainAgent: false');
+    expect(md).toContain('subagent: true');
+    expect(md).toContain('excludeDefaultComponents: true');
+    expect(md).toContain('inheritCustomizations: false');
+    expect(md).toContain('inheritMcp: false');
     expect(md).toContain('tools: []');
-    expect(md).toContain('Write the story response directly as plain assistant text rather than sending it through parent-messaging tools.');
-    expect(md).not.toContain('call_mcp_tool');
-    expect(md).not.toContain('story_commit_turn');
-    expect(md).not.toContain('Stop hook');
-    expect(md).not.toContain('MCP');
-    expect(md).not.toContain('side-pane');
+    expect(md).toContain('agents: []');
+    expect(md).toContain('rules: []');
+    expect(md).toContain('skills: []');
+    expect(body).not.toMatch(/tool|parent-messaging|send_message|story_commit_turn|Stop hook|MCP|side-pane|subagent/i);
 
     const webAgentPath = path.resolve(process.cwd(), 'plugin', 'agents', 'story-writer-web.md');
     expect(fs.existsSync(webAgentPath)).toBe(true);
     const webMd = fs.readFileSync(webAgentPath, 'utf8');
     expect(webMd).toContain('name: story-writer-web');
+    expect(webMd).toContain('excludeDefaultComponents: true');
+    expect(webMd).toContain('inheritCustomizations: false');
+    expect(webMd).toContain('inheritMcp: false');
     expect(webMd).toContain('- search_web');
+    expect(webMd).toContain('agents: []');
+    expect(webMd).toContain('rules: []');
+    expect(webMd).toContain('skills: []');
     expect(webMd).not.toContain('story_commit_turn');
 
     const directorPath = path.resolve(process.cwd(), 'plugin', 'agents', 'story-director.md');
