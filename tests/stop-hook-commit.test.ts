@@ -94,10 +94,11 @@ describe('plain-text Stop hook auto-commit', () => {
     );
     const routerMsg = preRes.injectSteps?.[0]?.systemMessage?.systemMessage ?? '';
     expect(routerMsg).toContain('TypeName="story-writer"');
+    expect(routerMsg).toContain('Role="Narrator"');
     const dispatchMatch = routerMsg.match(/Prompt=("[^"]+")/);
     expect(dispatchMatch).toBeTruthy();
     const dispatchPrompt = JSON.parse(dispatchMatch![1]) as string;
-    expect(dispatchPrompt).toBe('Continue the story.');
+    expect(dispatchPrompt).toBe('Continue.');
     // KV Prefix Cache & pure-RP invariant: writer Prompt at Token #0 MUST NOT contain per-turn UUID or tool/hook jargon!
     expect(dispatchPrompt).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
     expect(dispatchPrompt).not.toContain('story_commit_turn');
@@ -663,5 +664,89 @@ describe('plain-text Stop hook auto-commit', () => {
     expect(turns[0].userMessage).toBe('I knock twice on the study door.');
     expect(turns[0].narrative).toBe(raceProse);
     expect(turns[0].thought).toBe('Open the door promptly.');
+  });
+
+  it('sanitizes invoke_subagent Role & Prompt via PreToolUse overwrite for story-writer and story-writer-web', () => {
+    const { storage } = createTempStorage();
+    const rootConvId = 'director-sanitize-conv';
+
+    // 1) Ad-libbed turn numbers & state-sync jargon on story-writer -> strictly overwritten
+    const res1 = handlePreToolUse(
+      {
+        conversationId: rootConvId,
+        rootConversationId: rootConvId,
+        toolCall: {
+          name: 'invoke_subagent',
+          args: {
+            TypeName: 'story-writer',
+            Role: 'Turn 85 State Synchronization Writer',
+            Prompt: 'Message #85 • Continue turn 85 with state sync [abc-123]',
+            Model: 'inherit',
+          },
+        },
+      },
+      storage,
+    );
+    expect(res1).toEqual({
+      decision: 'allow',
+      overwrite: { Role: 'Narrator', Prompt: 'Continue.' },
+    });
+
+    // 2) Same sanitization on story-writer-web
+    const res2 = handlePreToolUse(
+      {
+        conversationId: rootConvId,
+        rootConversationId: rootConvId,
+        toolCall: {
+          name: 'invoke_subagent',
+          args: {
+            TypeName: 'story-writer-web',
+            Role: 'Web Story Writer #86',
+            Prompt: 'Continue the story for floor 86.',
+          },
+        },
+      },
+      storage,
+    );
+    expect(res2).toEqual({
+      decision: 'allow',
+      overwrite: { Role: 'Narrator', Prompt: 'Continue.' },
+    });
+
+    // 3) Already exact canonical Role="Narrator" & Prompt="Continue." -> allow with no redundant overwrite
+    const res3 = handlePreToolUse(
+      {
+        conversationId: rootConvId,
+        rootConversationId: rootConvId,
+        toolCall: {
+          name: 'invoke_subagent',
+          args: {
+            TypeName: 'story-writer',
+            Role: 'Narrator',
+            Prompt: 'Continue.',
+          },
+        },
+      },
+      storage,
+    );
+    expect(res3).toEqual({ decision: 'allow' });
+
+    // 4) Non-writer subagents (e.g. story-analyzer, research) are NEVER touched
+    const res4 = handlePreToolUse(
+      {
+        conversationId: rootConvId,
+        rootConversationId: rootConvId,
+        toolCall: {
+          name: 'invoke_subagent',
+          args: {
+            TypeName: 'story-analyzer',
+            Role: 'Story Background Analyzer',
+            Prompt: '[STORY_BG_JOB] Run archive update.',
+          },
+        },
+      },
+      storage,
+    );
+    expect(res4).toEqual({ decision: 'allow' });
   });
 });

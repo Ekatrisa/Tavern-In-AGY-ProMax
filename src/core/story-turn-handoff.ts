@@ -33,7 +33,9 @@ export function clearTurnHandoff(session: SessionRuntime): void {
   session.activeWriterTranscriptPath = undefined;
 }
 
-export const STATIC_WRITER_DISPATCH_STOP_HOOK = 'Continue the story.';
+export const STATIC_WRITER_ROLE = 'Narrator';
+
+export const STATIC_WRITER_DISPATCH_STOP_HOOK = 'Continue.';
 
 export const STATIC_WRITER_DISPATCH_MCP =
   'Begin the turn and submit the complete output via story_commit_turn.';
@@ -50,7 +52,11 @@ export function formatStaticWriterDispatch(mode: WriterCommitMode = 'plain_text_
 
 export function isStaticWriterDispatch(text?: string): boolean {
   const trimmed = (text ?? '').trim();
-  return trimmed === STATIC_WRITER_DISPATCH_STOP_HOOK || trimmed === STATIC_WRITER_DISPATCH_MCP;
+  return (
+    trimmed === STATIC_WRITER_DISPATCH_STOP_HOOK ||
+    trimmed === 'Continue the story.' ||
+    trimmed === STATIC_WRITER_DISPATCH_MCP
+  );
 }
 
 export function extractWriterDispatchTurnId(text?: string): string | undefined {

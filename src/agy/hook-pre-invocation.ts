@@ -429,6 +429,7 @@ export function handlePreInvocation(
     // Keep story-writer's initial Prompt 100% static and pure RP (zero per-turn UUID or tool/hook jargon at Token #0)
     // for Gemini KV prefix caching and clean in-character thinking.
     const writerDispatchPrompt = formatStaticWriterDispatch(effectiveCommitMode);
+    const literalArgsRule = `STRICT: Pass the exact literal Role="Narrator" and Prompt=${JSON.stringify(writerDispatchPrompt)} — NEVER add turn numbers, floor counts, session IDs, state-sync phrases, or extra instructions inside Role or Prompt.`;
     const postCommitAnalysisNote =
       (analyzerEnabled || tableDbEnabled) && analyzerCfg.executor === 'subagent'
         ? ` If the writer reply includes [PENDING_ANALYSIS:<count> model=<tier>...] (optional type=<agent>), dispatch \`${analyzerType}\` (or the specified type) via invoke_subagent(TypeName="${analyzerType}", Role="Story Background Analyzer", Model="<tier>", Prompt="${ANALYZER_PROMPT_MARKER} 执行当前待处理的后台档案分析任务，并通过 story_update_state 提交结果。"), wait for completion, kill it, repeat while [REMAINING:N] > 0 (max 6 tasks), then strip the tag and reply with only the 1-line receipt.`
@@ -442,7 +443,7 @@ export function handlePreInvocation(
             {
               systemMessage: {
                 systemMessage:
-                  `[Story Director · Two-Stage Plot + Turn Router] Step 1: Run pre-generation plot planning via call_mcp_tool(ServerName="tavern-in-agy_tavern-in-agy", ToolName="story_get_state", Arguments={"runPlotPlan": true}). Step 2: Immediately delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer", Prompt=${JSON.stringify(writerDispatchPrompt)}), wait for completion, kill the subagent, and reply with only a brief 1-line status (e.g. "✦ Committed to Tavern"). [turnId: ${turnId}]`,
+                  `[Story Director · Two-Stage Plot + Turn Router] Step 1: Run pre-generation plot planning via call_mcp_tool(ServerName="tavern-in-agy_tavern-in-agy", ToolName="story_get_state", Arguments={"runPlotPlan": true}). Step 2: Immediately delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Narrator", Prompt=${JSON.stringify(writerDispatchPrompt)}), wait for completion, kill the subagent, and reply with only a brief 1-line status (e.g. "✦ Committed to Tavern"). ${literalArgsRule} [turnId: ${turnId}]`,
               },
             },
           ],
@@ -459,7 +460,7 @@ export function handlePreInvocation(
           {
             systemMessage: {
               systemMessage:
-                `[Story Director · Two-Stage Plot + Turn Router] Step 1: Dispatch \`${analyzerType}\` via invoke_subagent(TypeName="${analyzerType}", Role="Story Plot Planner", Model="${analyzerCfg.subagentModel}", Prompt="${ANALYZER_PROMPT_MARKER} 执行前置剧情规划并通过 story_update_state 提交结果。"), wait for completion, and immediately kill that subagent. Step 2: Immediately delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer", Prompt=${JSON.stringify(writerDispatchPrompt)}), wait for completion, kill the subagent, and reply with only a brief 1-line status (e.g. "✦ Committed to Tavern").${postCommitAnalysisNote} [turnId: ${turnId}]`,
+                `[Story Director · Two-Stage Plot + Turn Router] Step 1: Dispatch \`${analyzerType}\` via invoke_subagent(TypeName="${analyzerType}", Role="Story Plot Planner", Model="${analyzerCfg.subagentModel}", Prompt="${ANALYZER_PROMPT_MARKER} 执行前置剧情规划并通过 story_update_state 提交结果。"), wait for completion, and immediately kill that subagent. Step 2: Immediately delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Narrator", Prompt=${JSON.stringify(writerDispatchPrompt)}), wait for completion, kill the subagent, and reply with only a brief 1-line status (e.g. "✦ Committed to Tavern"). ${literalArgsRule}${postCommitAnalysisNote} [turnId: ${turnId}]`,
             },
           },
         ],
@@ -470,7 +471,7 @@ export function handlePreInvocation(
         {
           systemMessage: {
             systemMessage:
-              `[Story Director · Turn Router] Delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer", Prompt=${JSON.stringify(writerDispatchPrompt)}), wait for completion, kill the subagent, and reply with only a brief 1-line status (e.g. "✦ Committed to Tavern").${postCommitAnalysisNote} [turnId: ${turnId}]`,
+              `[Story Director · Turn Router] Delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Narrator", Prompt=${JSON.stringify(writerDispatchPrompt)}), wait for completion, kill the subagent, and reply with only a brief 1-line status (e.g. "✦ Committed to Tavern"). ${literalArgsRule}${postCommitAnalysisNote} [turnId: ${turnId}]`,
           },
         },
       ],

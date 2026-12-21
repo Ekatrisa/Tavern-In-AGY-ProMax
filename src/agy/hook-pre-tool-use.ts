@@ -2,6 +2,7 @@ import { isDirectMain } from './is-direct-main.js';
 import { resolveChatCompletionSettings } from '../core/chat-completion.js';
 import { TavernStorage } from '../core/storage.js';
 import { resolveStoryKey } from '../core/story-log.js';
+import { formatStaticWriterDispatch, STATIC_WRITER_ROLE } from '../core/story-turn-handoff.js';
 import { readTurnPersona } from '../core/user-personas.js';
 import { isParentMessagingToolName } from './transcript-reader.js';
 import {
@@ -10,6 +11,12 @@ import {
   tryCommitWriterTurnSync,
 } from './writer-auto-commit.js';
 
+const STORY_WRITER_AGENT_TYPES = new Set([
+  'story-writer',
+  'story-writer-web',
+  'story-writer-enhanced',
+  'story-writer-enhanced-web',
+]);
 const WEB_SEARCH_TOOL_NAMES = new Set(['search_web', 'web_search']);
 const FORBIDDEN_WRITER_TOOLS = new Set([
   'read_file',
@@ -50,11 +57,34 @@ export function handlePreToolUse(payload: PreToolUseInput, storage = new TavernS
   const args = asRecord(toolCall.args) ?? {};
   const resolvedTranscriptPath = payload.transcriptPath ?? payload.transcript_path;
 
-  // 1) Parent-session pre-kill safeguard: RIGHT BEFORE `kill_subagent` or `manage_subagents(kill/kill_all)`
-  //    terminates `story-writer`, read the writer's transcript/output and commit any unsaved story turn +
-  //    native thoughts to disk FIRST so termination (`USER_CANCELED`) can never lose a completed reply or leave WRITING... stuck.
+  // 1) Parent-session hooks:
+  //    (a) Sanitize `invoke_subagent` targeting `story-writer` / `story-writer-web` (and enhanced variants)
+  //        so the Parent Director can NEVER ad-lib turn numbers, session IDs, or state-sync jargon
+  //        into Role or Prompt (keeps KV prefix 100% static and writer thinking 100% pure RP).
+  //    (b) Pre-kill safeguard: RIGHT BEFORE `kill_subagent` or `manage_subagents(kill/kill_all)`
+  //        terminates `story-writer`, commit any unsaved story turn + native thoughts to disk FIRST.
   const isParentContext = !rootConversationId || !conversationId || conversationId === rootConversationId;
   if (isParentContext) {
+    if (toolName === 'invoke_subagent') {
+      const targetType = String(args.TypeName ?? args.typeName ?? '').trim();
+      if (STORY_WRITER_AGENT_TYPES.has(targetType)) {
+        const cfg = storage.getConfig();
+        const canonicalPrompt = formatStaticWriterDispatch(cfg.writerCommitMode ?? 'plain_text_stop_hook');
+        const currentRole = typeof args.Role === 'string' ? args.Role : undefined;
+        const currentPrompt = typeof args.Prompt === 'string' ? args.Prompt : undefined;
+        if (currentRole !== STATIC_WRITER_ROLE || currentPrompt !== canonicalPrompt) {
+          return {
+            decision: 'allow',
+            overwrite: {
+              Role: STATIC_WRITER_ROLE,
+              Prompt: canonicalPrompt,
+            },
+          };
+        }
+      }
+      return ALLOW;
+    }
+
     const shared = storage.getSession('default');
     const killTargets = extractKillTargetConversationIds(
       toolName,
