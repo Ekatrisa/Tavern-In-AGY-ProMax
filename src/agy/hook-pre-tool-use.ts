@@ -3,6 +3,12 @@ import { resolveChatCompletionSettings } from '../core/chat-completion.js';
 import { TavernStorage } from '../core/storage.js';
 import { resolveStoryKey } from '../core/story-log.js';
 import { readTurnPersona } from '../core/user-personas.js';
+import { isParentMessagingToolName } from './transcript-reader.js';
+import {
+  extractKillTargetConversationIds,
+  extractSendMessageStoryText,
+  tryCommitWriterTurnSync,
+} from './writer-auto-commit.js';
 
 const WEB_SEARCH_TOOL_NAMES = new Set(['search_web', 'web_search']);
 const FORBIDDEN_WRITER_TOOLS = new Set([
@@ -20,9 +26,11 @@ const FORBIDDEN_WRITER_TOOLS = new Set([
   'delete_file',
 ]);
 
-interface PreToolUseInput {
+export interface PreToolUseInput {
   conversationId?: string;
   rootConversationId?: string;
+  transcriptPath?: string;
+  transcript_path?: string;
   toolCall?: { name?: string; args?: unknown };
 }
 
@@ -37,10 +45,47 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 
 export function handlePreToolUse(payload: PreToolUseInput, storage = new TavernStorage()): Result {
   const { toolCall, conversationId, rootConversationId } = payload;
-  if (!toolCall || !conversationId || !rootConversationId || conversationId === rootConversationId) return ALLOW;
+  if (!toolCall) return ALLOW;
   const toolName = toolCall.name ?? '';
-  const childSession = storage.getSession(conversationId);
   const args = asRecord(toolCall.args) ?? {};
+  const resolvedTranscriptPath = payload.transcriptPath ?? payload.transcript_path;
+
+  // 1) Parent-session pre-kill safeguard: RIGHT BEFORE `kill_subagent` or `manage_subagents(kill/kill_all)`
+  //    terminates `story-writer`, read the writer's transcript/output and commit any unsaved story turn +
+  //    native thoughts to disk FIRST so termination (`USER_CANCELED`) can never lose a completed reply or leave WRITING... stuck.
+  const isParentContext = !rootConversationId || !conversationId || conversationId === rootConversationId;
+  if (isParentContext) {
+    const shared = storage.getSession('default');
+    const killTargets = extractKillTargetConversationIds(
+      toolName,
+      args,
+      shared.activeWriterConversationId,
+    );
+    for (const targetConvId of killTargets) {
+      tryCommitWriterTurnSync(storage, {
+        writerConversationId: targetConvId,
+        parentTranscriptPath: resolvedTranscriptPath,
+      });
+    }
+    return ALLOW;
+  }
+
+  if (!conversationId) return ALLOW;
+  const childSession = storage.getSession(conversationId);
+
+  // 2) Immediate commit on `story-writer` calling `send_message` ("Messaged Parent Agent"):
+  //    commit the full story prose + native thoughts atomically to disk BEFORE the message even
+  //    wakes up the parent Director (which immediately triggers `kill_subagent`), transitioning
+  //    `directorTurnState` to `'committed'` (`Ready`) right away and idempotently.
+  if (childSession.isWriterSubagent && !childSession.isAnalyzerSubagent && isParentMessagingToolName(toolName)) {
+    const storyText = extractSendMessageStoryText(toolCall.args);
+    tryCommitWriterTurnSync(storage, {
+      writerConversationId: conversationId,
+      narrativeOverride: storyText || undefined,
+      transcriptPath: resolvedTranscriptPath,
+    });
+    return ALLOW;
+  }
 
   const eager = toolName === 'mcp_tavern-in-agy_tavern-in-agy_story_commit_turn';
   const lazy = toolName === 'call_mcp_tool' &&

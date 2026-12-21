@@ -230,4 +230,20 @@ describe('turn and save integrity across the host hooks', () => {
     await call('story_app_edit_turn', { turnId: firstTurnId, narrative: 'Edited first reply.' });
     expect((await tool('story_commit_turn', { turnId: thirdTurnId, narrative: 'Stale after edit' })).isError).toBe(true);
   });
+
+  it('preserves inFlightUserMessage and never deletes committed user-only turns on panel reopen/bootstrap', async () => {
+    // 1) Insert a committed user-only turn and verify bootstrap NEVER deletes it
+    log.insertManualMessage('hero', { role: 'user', text: 'Committed user turn survives reopen' });
+    const bootWithUserOnly = await call('story_app_bootstrap');
+    expect(bootWithUserOnly.storyTurns).toHaveLength(1);
+    expect(bootWithUserOnly.storyTurns[0].userOnly).toBe(true);
+    expect(bootWithUserOnly.storyTurns[0].userMessage).toBe('Committed user turn survives reopen');
+
+    // 2) While a turn is in-flight, bootstrap exposes `inFlightUserMessage` so closing/reopening the panel keeps the user bubble visible
+    pre('Pending in-flight user action');
+    const bootBusy = await call('story_app_bootstrap');
+    expect(bootBusy.directorTurnBusy).toBe(true);
+    expect(bootBusy.inFlightUserMessage).toBe('Pending in-flight user action');
+    expect(bootBusy.storyTurns).toHaveLength(1);
+  });
 });

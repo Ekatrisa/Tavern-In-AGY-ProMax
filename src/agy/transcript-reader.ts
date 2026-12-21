@@ -260,7 +260,7 @@ const PARENT_MESSAGE_TOOL_EXACT = new Set([
   'send_to_parent',
 ]);
 
-function isParentMessagingToolName(rawName: unknown): boolean {
+export function isParentMessagingToolName(rawName: unknown): boolean {
   if (typeof rawName !== 'string') return false;
   const name = rawName.trim().toLowerCase();
   if (!name) return false;
@@ -293,7 +293,7 @@ function parseMaybeJsonRecord(value: unknown): Record<string, unknown> | null {
   return null;
 }
 
-function extractMessageTextFromToolArgs(rawArgs: unknown): string {
+export function extractMessageTextFromToolArgs(rawArgs: unknown): string {
   const args = parseMaybeJsonRecord(rawArgs);
   if (!args) return '';
   const keys = ['Message', 'message', 'content', 'Content', 'text', 'Text', 'body', 'Body', 'response', 'narrative'];
@@ -561,5 +561,92 @@ export function readLatestAssistantReplyFromTranscript(
     return pickBestReplyCandidate(candidates, latestThinking);
   } catch {
     return null;
+  }
+}
+
+/**
+ * Extracts ONLY substantive parent-messaging (`send_message`) story payloads (and native thinking)
+ * from the latest turn in a transcript. Used by the `Stop` hook when `kill_subagent` causes
+ * `terminationReason === 'USER_CANCELED'` AFTER the writer already sent its completed story to parent.
+ */
+export function readLatestParentMessageFromTranscript(
+  transcriptPath: string | undefined,
+): LatestAssistantReply | null {
+  if (!transcriptPath) return null;
+  const targetPath = resolveFullTranscriptPath(transcriptPath);
+  if (!fs.existsSync(targetPath)) return null;
+  try {
+    const { lines } = readTailLines(targetPath, EXTENDED_STAMP_TAIL_BYTES);
+    const turnRecords: Record<string, unknown>[] = [];
+    for (let i = lines.length - 1; i >= 0; i--) {
+      let obj: Record<string, unknown>;
+      try {
+        obj = JSON.parse(lines[i]) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      if (obj.type === 'USER_INPUT' || obj.source === 'USER_EXPLICIT') {
+        break;
+      }
+      turnRecords.push(obj);
+    }
+    turnRecords.reverse();
+
+    const candidates: ReplyCandidate[] = [];
+    let latestThinking: string | undefined;
+    let order = 0;
+
+    for (const obj of turnRecords) {
+      const isPlanner = obj.type === 'PLANNER_RESPONSE' || obj.source === 'MODEL';
+      const recordThinking = isPlanner ? extractNativeThoughtFromRecord(obj) : undefined;
+      if (recordThinking) latestThinking = recordThinking;
+
+      const parentMsgs = extractParentMessagePayloadsFromRecord(obj);
+      for (const msg of parentMsgs) {
+        candidates.push({
+          content: msg,
+          thinking: recordThinking,
+          source: 'parent_message',
+          isReceipt: isShortDeliveryReceipt(msg),
+          order: order++,
+        });
+      }
+    }
+
+    return pickBestReplyCandidate(candidates, latestThinking);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Extracts only the latest native model thought summary from a transcript file (no prose needed),
+ * used when `PreToolUse(send_message)` already has the story text in `toolCall.args.Message`
+ * and wants to attach any native thinking recorded in `transcript_path`.
+ */
+export function readLatestThinkingFromTranscript(transcriptPath: string | undefined): string | undefined {
+  if (!transcriptPath) return undefined;
+  const targetPath = resolveFullTranscriptPath(transcriptPath);
+  if (!fs.existsSync(targetPath)) return undefined;
+  try {
+    const { lines } = readTailLines(targetPath, EXTENDED_STAMP_TAIL_BYTES);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      let obj: Record<string, unknown>;
+      try {
+        obj = JSON.parse(lines[i]) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      if (obj.type === 'USER_INPUT' || obj.source === 'USER_EXPLICIT') {
+        break;
+      }
+      const isPlanner = obj.type === 'PLANNER_RESPONSE' || obj.source === 'MODEL';
+      if (!isPlanner) continue;
+      const thinking = extractNativeThoughtFromRecord(obj);
+      if (thinking) return thinking;
+    }
+    return undefined;
+  } catch {
+    return undefined;
   }
 }

@@ -362,6 +362,8 @@ interface BootstrapData {
   activeChatLorebookIds?: string[];
   activeBookmarks?: string[];
   directorTurnBusy?: boolean;
+  /** Preserves the in-flight user message bubble across panel close/reopen so it never visually disappears */
+  inFlightUserMessage?: string;
   storyRevision?: string;
   globalRegexScripts?: RegexSummary[];
   globalRegexRevision?: string;
@@ -775,10 +777,7 @@ export function AppView() {
           }),
         }));
         const latestNotifiedId = sc.storyTurns?.[sc.storyTurns.length - 1]?.turnId ?? null;
-        if (
-          sc.directorTurnBusy === false ||
-          (latestNotifiedId && latestNotifiedId !== pendingBaseLastTurnIdRef.current)
-        ) {
+        if (latestNotifiedId && latestNotifiedId !== pendingBaseLastTurnIdRef.current) {
           setPendingSend(null);
         }
         setStatusMsg('Story and MVU state synced');
@@ -1151,8 +1150,7 @@ export function AppView() {
         const latestId = sc.storyTurns?.[sc.storyTurns.length - 1]?.turnId ?? null;
         if (
           name === 'story_app_rollback_turn' ||
-          (latestId && latestId !== pendingBaseLastTurnIdRef.current) ||
-          (name === 'story_app_bootstrap' && sc.directorTurnBusy === false)
+          (latestId && latestId !== pendingBaseLastTurnIdRef.current)
         ) {
           setPendingSend(null);
         }
@@ -3602,10 +3600,10 @@ export function AppView() {
               className="masthead-status-btn writing"
               disabled
               aria-busy="true"
-              title="Generation in progress — auto-syncs when finished"
+              title="Writing… (Generation in progress — auto-syncs when finished)"
             >
               <span className="masthead-dot writing" />
-              <span>Writing…</span>
+              <span className="masthead-status-label">Writing…</span>
             </button>
           ) : (
             <button
@@ -3613,15 +3611,15 @@ export function AppView() {
               className={`masthead-status-btn ${headerStatus}`}
               title={
                 headerStatus === 'ready'
-                  ? 'RP Active (click to pause)'
-                  : 'RP Paused (click to resume)'
+                  ? 'Ready — RP Active (click to pause)'
+                  : 'Paused — RP Paused (click to resume)'
               }
               onClick={() =>
                 void callTool('story_app_update_config', { enabled: !data.config.enabled })
               }
             >
               <span className={`masthead-dot ${headerStatus}`} />
-              <span>{headerStatus === 'ready' ? 'Ready' : 'Paused'}</span>
+              <span className="masthead-status-label">{headerStatus === 'ready' ? 'Ready' : 'Paused'}</span>
             </button>
           )}
           {activeCard?.avatarDataUrl ? (
@@ -4721,7 +4719,7 @@ export function AppView() {
               </div>
             )}
 
-            {pendingSend && (
+            {pendingSend ? (
               <>
                 {!pendingIsTrailingReplyRef.current && (
                   <div className="user-bubble">
@@ -4736,7 +4734,23 @@ export function AppView() {
                   </button>
                 </div>
               </>
-            )}
+            ) : data.directorTurnBusy && data.inFlightUserMessage ? (
+              <>
+                {!(
+                  allStoryTurns.length > 0 &&
+                  allStoryTurns[allStoryTurns.length - 1]?.userOnly &&
+                  (allStoryTurns[allStoryTurns.length - 1]?.userMessage ?? '').trim() === data.inFlightUserMessage.trim()
+                ) && (
+                  <div className="user-bubble">
+                    <span className="muted">{data.config.userName || 'User'}: </span>
+                    {data.inFlightUserMessage}
+                  </div>
+                )}
+                <div className="story-paper">
+                  <div className="muted">🕯️ {activeCard?.name ?? 'Character'} is writing… (auto-syncs automatically when finished)</div>
+                </div>
+              </>
+            ) : null}
 
           </>
         {/* Keep the mount alive across drawers. A stage change discards the whole subtree. */}

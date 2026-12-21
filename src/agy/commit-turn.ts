@@ -73,11 +73,11 @@ function getActiveStoryKey(config: TavernConfig): string {
   return resolveStoryKey(cardId, slotId);
 }
 
-export async function commitStoryTurn(
+export function commitStoryTurnSync(
   args: CommitStoryTurnInput,
   storage: TavernStorage,
   storyLog = new StoryLogStore(storage.rootDir),
-): Promise<CommitStoryTurnResult> {
+): CommitStoryTurnResult {
   const config = storage.getConfig();
   // Always use the shared canonical session store ('default') so UI, hooks, and subagents never split-brain
   const session = storage.getSession(DEFAULT_SESSION_ID);
@@ -286,4 +286,12 @@ export async function commitStoryTurn(
     analyzerNotice,
     summaryText: `Committed turn #${turn.index} (${turn.turnId}). MVU patches applied: ${mvuRes.appliedCount}.${analyzerNotice}`,
   };
+}
+
+export async function commitStoryTurn(
+  args: CommitStoryTurnInput,
+  storage: TavernStorage,
+  storyLog = new StoryLogStore(storage.rootDir),
+): Promise<CommitStoryTurnResult> {
+  return commitStoryTurnSync(args, storage, storyLog);
 }

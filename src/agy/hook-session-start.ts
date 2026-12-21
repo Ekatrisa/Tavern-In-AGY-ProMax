@@ -49,6 +49,7 @@ export interface SessionStartInput {
   lastUserInput?: string;
   workspacePaths?: string[];
   transcriptPath?: string;
+  transcript_path?: string;
   modelName?: string;
 }
 
@@ -223,6 +224,7 @@ export function handleSessionStart(
       config = { ...config, userName: dispatchedPersona.userName, userPersona: dispatchedPersona.userPersona };
     }
     scriptInjectedPrompts = shared.pendingDirectorScriptPrompts;
+    const bootTranscriptPath = payload.transcriptPath ?? payload.transcript_path;
     shared.pendingDirectorInput = undefined;
     shared.pendingDirectorInputAt = undefined;
     shared.stagedSidePaneInput = undefined;
@@ -231,6 +233,11 @@ export function handleSessionStart(
     shared.pendingDirectorScriptPrompts = undefined;
     shared.stagedScriptPrompts = undefined;
     shared.stagedScriptPromptsAt = undefined;
+    shared.activeWriterConversationId = convId !== 'default' ? convId : undefined;
+    if (bootTranscriptPath) {
+      shared.activeWriterTranscriptPath = bootTranscriptPath;
+      session.writerTranscriptPath = bootTranscriptPath;
+    }
     storage.saveSession(shared);
     session.isWriterSubagent = true;
   } else {

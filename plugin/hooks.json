@@ -9,12 +9,24 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "call_mcp_tool|mcp_tavern-in-agy_tavern-in-agy_story_commit_turn",
+        "matcher": "call_mcp_tool|mcp_tavern-in-agy_tavern-in-agy_story_commit_turn|send_message|message_parent|send_parent_message|notify_parent|reply_to_parent|send_to_parent|kill_subagent|manage_subagents|search_web|web_search|read_file|write_file|edit_file|run_command|delete_file|list_dir|grep_search|find_by_name|view_file|write_to_file|replace_file_content|multi_replace_file_content",
         "hooks": [
           {
             "type": "command",
             "command": "node ./dist/agy/hook-pre-tool-use.js",
-            "timeout": 5
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "send_message|message_parent|send_parent_message|notify_parent|reply_to_parent|send_to_parent|invoke_subagent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./dist/agy/hook-post-tool-use.js",
+            "timeout": 10
           }
         ]
       }

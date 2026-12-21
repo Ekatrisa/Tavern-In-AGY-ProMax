@@ -2570,6 +2570,7 @@ body {
 
 /* --- 42px Single-Row Newspaper Masthead Top Bar --- */
 .masthead-bar {
+  container-type: inline-size;
   height: 42px;
   min-height: 42px;
   max-height: 42px;
@@ -2581,15 +2582,17 @@ body {
   background: var(--ink-header);
   border-bottom: 3px double var(--ink-border-strong);
   flex-shrink: 0;
+  overflow: hidden;
   z-index: 30;
 }
 
 .masthead-left {
   display: flex;
   align-items: center;
-  gap: 6px;
-  min-width: 0;
-  flex: 1;
+  gap: 5px;
+  min-width: 84px;
+  flex: 1 1 84px;
+  overflow: hidden;
 }
 
 .masthead-status-btn {
@@ -2660,6 +2663,7 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
   min-width: 0;
+  flex: 1 1 0;
   letter-spacing: 0.01em;
 }
 
@@ -2667,7 +2671,17 @@ body {
   display: flex;
   align-items: center;
   gap: 3px;
-  flex-shrink: 0;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: calc(100% - 92px);
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.masthead-right::-webkit-scrollbar {
+  display: none;
 }
 
 .masthead-token-pill {
@@ -2679,6 +2693,7 @@ body {
   font-size: 10.5px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
 }
 
@@ -2731,17 +2746,37 @@ body {
   cursor: default;
 }
 
-.masthead-icon-badge {
+.masthead-icon-badge,
+.masthead-indicator-dot {
   position: absolute;
-  top: 1px;
-  right: 1px;
+  top: 2px;
+  right: 2px;
   width: 6px;
   height: 6px;
   border-radius: 50%;
   background: var(--ink-accent);
+  pointer-events: none;
 }
 
-.masthead-sep {
+.masthead-badge-num {
+  position: absolute;
+  top: -1px;
+  right: -2px;
+  min-width: 13px;
+  height: 13px;
+  padding: 0 2px;
+  border-radius: 999px;
+  background: var(--ink-accent);
+  color: #fff;
+  font-size: 8.5px;
+  font-weight: 700;
+  line-height: 13px;
+  text-align: center;
+  pointer-events: none;
+}
+
+.masthead-sep,
+.masthead-divider {
   width: 1px;
   height: 18px;
   background: var(--ink-border);
@@ -2749,10 +2784,26 @@ body {
   flex-shrink: 0;
 }
 
-@container (max-width: 480px) {
+@container (max-width: 540px) {
+  .masthead-bar { gap: 4px; padding: 0 6px; }
+  .masthead-left { min-width: 28px; flex: 1 1 28px; }
+  .masthead-right { max-width: calc(100% - 36px); gap: 2px; }
+  .masthead-status-btn { padding: 4px 5px; }
   .masthead-status-label { display: none; }
-  .masthead-token-pill { font-size: 10px; padding: 2px 4px; }
-  .masthead-icon-btn { width: 25px; height: 26px; }
+  .masthead-avatar { display: none; }
+  .masthead-token-pill { font-size: 10px; padding: 2px 5px; }
+  .masthead-icon-btn { width: 25px; height: 25px; }
+}
+
+@media (max-width: 540px) {
+  .masthead-bar { gap: 4px; padding: 0 6px; }
+  .masthead-left { min-width: 28px; flex: 1 1 28px; }
+  .masthead-right { max-width: calc(100% - 36px); gap: 2px; }
+  .masthead-status-btn { padding: 4px 5px; }
+  .masthead-status-label { display: none; }
+  .masthead-avatar { display: none; }
+  .masthead-token-pill { font-size: 10px; padding: 2px 5px; }
+  .masthead-icon-btn { width: 25px; height: 25px; }
 }
 
 /* --- Main Chat Stage (Always Mounted — Zero Scroll Jump!) --- */

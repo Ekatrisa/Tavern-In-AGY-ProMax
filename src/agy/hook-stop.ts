@@ -4,6 +4,7 @@ import {
   extractAssistantReplyFromStopPayload,
   extractWaveOptions,
   readLatestAssistantReplyFromTranscript,
+  readLatestParentMessageFromTranscript,
 } from './transcript-reader.js';
 import { TavernStorage } from '../core/storage.js';
 
@@ -98,13 +99,21 @@ export async function handleStopHook(
     return {};
   }
 
-  if (payload.terminationReason === 'USER_CANCELED' || payload.terminationReason === 'ERROR') {
+  if (payload.terminationReason === 'ERROR') {
     return {};
   }
 
   const resolvedTranscriptPath = payload.transcriptPath ?? payload.transcript_path;
-  const transcriptReply = readLatestAssistantReplyFromTranscript(resolvedTranscriptPath);
-  const payloadReply = extractAssistantReplyFromStopPayload(payload as unknown as Record<string, unknown>);
+  // When the parent Director calls `kill_subagent` right after `story-writer` delivers via
+  // `send_message`, Antigravity logs `terminationReason === 'USER_CANCELED'`.
+  // Recover any completed `send_message` payload (ignoring partial plain-text streams).
+  const isCanceledByKill = payload.terminationReason === 'USER_CANCELED';
+  const transcriptReply = isCanceledByKill
+    ? readLatestParentMessageFromTranscript(resolvedTranscriptPath)
+    : readLatestAssistantReplyFromTranscript(resolvedTranscriptPath);
+  const payloadReply = isCanceledByKill
+    ? null
+    : extractAssistantReplyFromStopPayload(payload as unknown as Record<string, unknown>);
   const reply =
     transcriptReply && payloadReply
       ? payloadReply.content.length > transcriptReply.content.length

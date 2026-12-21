@@ -520,10 +520,16 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
       ? configuredSlot
       : 'default';
   const storyKey = resolveStoryKey(cardId, activeChatSlot);
-  if (!opts?.slimForPanelOpen) {
+  const directorBusyNow = opts?.slimForPanelOpen ? false : isDirectorBusy(storage);
+  // Only clean up truly empty 0t assistant placeholders when idle (NEVER touches user messages or in-flight turns)
+  if (!opts?.slimForPanelOpen && !directorBusyNow) {
     storyLog.pruneEmptyAssistantStubs(storyKey);
   }
   const storyTurns = opts?.slimForPanelOpen ? [] : storyLog.readTurns(storyKey);
+  const inFlightUserMessage =
+    directorBusyNow
+      ? (session.lastUserInputForCommit ?? session.pendingDirectorInput ?? session.stagedSidePaneInput ?? '').trim() || undefined
+      : undefined;
 
   const activeCardObj = config.activeCardId ? cards.find((c) => c.id === config.activeCardId) : undefined;
   const activePresetObj = config.activePresetId ? presets.find((p) => p.id === config.activePresetId) : undefined;
@@ -550,7 +556,8 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
       uiStudio: resolveUiStudioConfig(config.uiStudio),
     },
     branchLoreNotebook: opts?.slimForPanelOpen ? { content: '' } : storage.getBranchLoreNotebook(storyKey),
-    directorTurnBusy: opts?.slimForPanelOpen ? false : isDirectorBusy(storage),
+    directorTurnBusy: directorBusyNow,
+    ...(inFlightUserMessage ? { inFlightUserMessage } : {}),
     activeChatLorebookIds: config.chatLorebookIds?.[storyKey] ?? [],
     activeBookmarks: config.bookmarkedMessages?.[storyKey] ?? [],
     cards: cards.map((c) => {

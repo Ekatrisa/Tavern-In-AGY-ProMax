@@ -4,7 +4,10 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { handlePreInvocation } from '../src/agy/hook-pre-invocation.js';
 import { handleSessionStart } from '../src/agy/hook-session-start.js';
+import { handlePreToolUse } from '../src/agy/hook-pre-tool-use.js';
+import { handlePostToolUse } from '../src/agy/hook-post-tool-use.js';
 import { handleStopHook } from '../src/agy/hook-stop.js';
+import { isDirectorBusy } from '../src/agy/im-dispatcher.js';
 import { TavernStorage } from '../src/core/storage.js';
 import { StoryLogStore, resolveStoryKey } from '../src/core/story-log.js';
 
@@ -433,5 +436,232 @@ describe('plain-text Stop hook auto-commit', () => {
     );
     expect(stop2).toEqual({});
     expect(storyLog.readTurns(resolveStoryKey('card-stop-test', 'default'))).toHaveLength(1);
+  });
+
+  it('commits immediately on PreToolUse(send_message), clears directorTurnBusy, and prevents duplicate commit on PostToolUse / kill_subagent / Stop(USER_CANCELED)', async () => {
+    const { dir, storage } = createTempStorage();
+    const rootConvId = 'director-sendmsg-conv';
+    const childConvId = 'writer-sendmsg-child';
+    const rootSession = storage.getSession(rootConvId);
+    rootSession.rpModeActive = true;
+    storage.saveSession(rootSession);
+
+    const pre = handlePreInvocation(
+      { conversationId: rootConvId, lastUserInput: 'I light the brass candle.' },
+      storage,
+    );
+    const dispatch = JSON.parse(
+      (pre.injectSteps?.[0]?.systemMessage?.systemMessage ?? '').match(/Prompt=("[^"]+")/)![1],
+    ) as string;
+    expect(isDirectorBusy(storage)).toBe(true);
+
+    const writerTranscript = path.join(dir, 'writer-sendmsg-transcript.jsonl');
+    fs.writeFileSync(
+      writerTranscript,
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        thinking: 'Warm candlelight reveals the parchment scroll.',
+      }) + '\n',
+      'utf8',
+    );
+    handleSessionStart(
+      {
+        conversationId: childConvId,
+        rootConversationId: rootConvId,
+        lastUserInput: dispatch,
+        transcriptPath: writerTranscript,
+      },
+      storage,
+    );
+
+    const fullStory =
+      'A warm amber glow blossomed across the mahogany desk as the wick caught, illuminating the wax-sealed parchment Shizi had left beside the inkwell.';
+
+    // 1) PreToolUse on `send_message` commits IMMEDIATELY and transitions busy -> Ready
+    const preTool = handlePreToolUse(
+      {
+        conversationId: childConvId,
+        rootConversationId: rootConvId,
+        transcriptPath: writerTranscript,
+        toolCall: { name: 'send_message', args: { Recipient: rootConvId, Message: fullStory } },
+      },
+      storage,
+    );
+    expect(preTool).toEqual({ decision: 'allow' });
+    expect(isDirectorBusy(storage)).toBe(false);
+
+    const storyLog = new StoryLogStore(storage.rootDir);
+    const storyKey = resolveStoryKey('card-stop-test', 'default');
+    const turns = storyLog.readTurns(storyKey);
+    expect(turns).toHaveLength(1);
+    expect(turns[0].userMessage).toBe('I light the brass candle.');
+    expect(turns[0].narrative).toBe(fullStory);
+    expect(turns[0].thought).toBe('Warm candlelight reveals the parchment scroll.');
+
+    // 2) Subsequent PostToolUse(send_message), PreToolUse(manage_subagents kill), and Stop(USER_CANCELED) MUST NOT double-commit
+    handlePostToolUse(
+      {
+        conversationId: childConvId,
+        rootConversationId: rootConvId,
+        transcriptPath: writerTranscript,
+        toolCall: { name: 'send_message', args: { Recipient: rootConvId, Message: fullStory } },
+      },
+      storage,
+    );
+    handlePreToolUse(
+      {
+        conversationId: rootConvId,
+        rootConversationId: rootConvId,
+        toolCall: { name: 'manage_subagents', args: { Action: 'kill', ConversationIds: [childConvId] } },
+      },
+      storage,
+    );
+    await handleStopHook(
+      {
+        conversationId: childConvId,
+        rootConversationId: rootConvId,
+        transcriptPath: writerTranscript,
+        terminationReason: 'USER_CANCELED',
+      },
+      storage,
+    );
+    expect(storyLog.readTurns(storyKey)).toHaveLength(1);
+  });
+
+  it('commits unsaved writer story + native thoughts on parent PreToolUse(kill_subagent / manage_subagents kill) BEFORE termination', async () => {
+    const { dir, storage } = createTempStorage();
+    const rootConvId = 'director-prekill-conv';
+    const childConvId = 'writer-prekill-child';
+    const rootSession = storage.getSession(rootConvId);
+    rootSession.rpModeActive = true;
+    storage.saveSession(rootSession);
+
+    const pre = handlePreInvocation(
+      { conversationId: rootConvId, lastUserInput: 'I unseal the envelope.' },
+      storage,
+    );
+    const dispatch = JSON.parse(
+      (pre.injectSteps?.[0]?.systemMessage?.systemMessage ?? '').match(/Prompt=("[^"]+")/)![1],
+    ) as string;
+
+    // Simulate Antigravity brain sibling transcript layout: .../brain/<convId>/.system_generated/logs/transcript_full.jsonl
+    const brainRoot = path.join(dir, 'brain');
+    const parentLogsDir = path.join(brainRoot, rootConvId, '.system_generated', 'logs');
+    const childLogsDir = path.join(brainRoot, childConvId, '.system_generated', 'logs');
+    fs.mkdirSync(parentLogsDir, { recursive: true });
+    fs.mkdirSync(childLogsDir, { recursive: true });
+    const parentTranscript = path.join(parentLogsDir, 'transcript.jsonl');
+    const childTranscriptFull = path.join(childLogsDir, 'transcript_full.jsonl');
+    fs.writeFileSync(parentTranscript, '', 'utf8');
+
+    // Note: SessionStart did NOT receive child's transcriptPath; parent PreToolUse resolves it via sibling brain dir!
+    handleSessionStart(
+      {
+        conversationId: childConvId,
+        rootConversationId: rootConvId,
+        lastUserInput: dispatch,
+      },
+      storage,
+    );
+
+    const storyProse =
+      'The crimson wax cracked cleanly under your thumb. Inside lay a single sheet of heavy cotton paper covered in Shizi’s slanted cursive ink.';
+    fs.writeFileSync(
+      childTranscriptFull,
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        thinking: 'Build suspense around the handwritten letter.',
+        content: storyProse,
+      }) + '\n',
+      'utf8',
+    );
+    expect(isDirectorBusy(storage)).toBe(true);
+
+    // Parent invokes `kill_subagent` (or `manage_subagents` with Action='kill') BEFORE Stop fires
+    const preKill = handlePreToolUse(
+      {
+        conversationId: rootConvId,
+        rootConversationId: rootConvId,
+        transcriptPath: parentTranscript,
+        toolCall: { name: 'kill_subagent', args: { conversationId: childConvId } },
+      },
+      storage,
+    );
+    expect(preKill).toEqual({ decision: 'allow' });
+    expect(isDirectorBusy(storage)).toBe(false);
+
+    const storyLog = new StoryLogStore(storage.rootDir);
+    const storyKey = resolveStoryKey('card-stop-test', 'default');
+    const turns = storyLog.readTurns(storyKey);
+    expect(turns).toHaveLength(1);
+    expect(turns[0].userMessage).toBe('I unseal the envelope.');
+    expect(turns[0].narrative).toBe(storyProse);
+    expect(turns[0].thought).toBe('Build suspense around the handwritten letter.');
+
+    // Late Stop(USER_CANCELED) after kill_subagent must not duplicate or wipe the committed turn
+    await handleStopHook(
+      {
+        conversationId: childConvId,
+        rootConversationId: rootConvId,
+        transcriptPath: childTranscriptFull,
+        terminationReason: 'USER_CANCELED',
+      },
+      storage,
+    );
+    expect(storyLog.readTurns(storyKey)).toHaveLength(1);
+  });
+
+  it('recovers completed send_message story on Stop(USER_CANCELED) if kill_subagent raced ahead without PreToolUse', async () => {
+    const { dir, storage } = createTempStorage();
+    const rootConvId = 'director-race-conv';
+    const childConvId = 'writer-race-child';
+    const rootSession = storage.getSession(rootConvId);
+    rootSession.rpModeActive = true;
+    storage.saveSession(rootSession);
+
+    const pre = handlePreInvocation(
+      { conversationId: rootConvId, lastUserInput: 'I knock twice on the study door.' },
+      storage,
+    );
+    const dispatch = JSON.parse(
+      (pre.injectSteps?.[0]?.systemMessage?.systemMessage ?? '').match(/Prompt=("[^"]+")/)![1],
+    ) as string;
+    handleSessionStart(
+      { conversationId: childConvId, rootConversationId: rootConvId, lastUserInput: dispatch },
+      storage,
+    );
+
+    const raceProse =
+      'Soft footsteps hurried across the floorboards and the brass latch clicked open a heartbeat later, admitting the scent of roasted tea.';
+    const raceTranscript = path.join(dir, 'race-transcript.jsonl');
+    fs.writeFileSync(
+      raceTranscript,
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        thinking: 'Open the door promptly.',
+        tool_calls: [{ name: 'send_message', args: { Recipient: rootConvId, Message: raceProse } }],
+      }) + '\n',
+      'utf8',
+    );
+
+    await handleStopHook(
+      {
+        conversationId: childConvId,
+        rootConversationId: rootConvId,
+        transcriptPath: raceTranscript,
+        terminationReason: 'USER_CANCELED',
+      },
+      storage,
+    );
+
+    const storyLog = new StoryLogStore(storage.rootDir);
+    const turns = storyLog.readTurns(resolveStoryKey('card-stop-test', 'default'));
+    expect(turns).toHaveLength(1);
+    expect(turns[0].userMessage).toBe('I knock twice on the study door.');
+    expect(turns[0].narrative).toBe(raceProse);
+    expect(turns[0].thought).toBe('Open the door promptly.');
   });
 });

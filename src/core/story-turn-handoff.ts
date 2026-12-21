@@ -29,6 +29,8 @@ export function clearTurnHandoff(session: SessionRuntime): void {
   session.lastTurnImTarget = undefined;
   session.directorTurnState = 'idle';
   session.directorCommittedAt = undefined;
+  session.activeWriterConversationId = undefined;
+  session.activeWriterTranscriptPath = undefined;
 }
 
 export const STATIC_WRITER_DISPATCH_STOP_HOOK = 'Continue the story.';

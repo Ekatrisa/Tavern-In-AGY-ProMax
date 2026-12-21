@@ -472,8 +472,14 @@ export interface SessionRuntime {
   writerTurnBinding?: { turnId: string; rootConversationId: string };
   /** Bound turnId for plain-text Stop hook auto-commit (works with or without rootConversationId). */
   stopHookTurnId?: string;
-  /** Turn ID already auto-committed by the Stop hook so the 2nd-round receipt turn never double-commits or loops. */
+  /** Turn ID already auto-committed by the Stop/PreToolUse/PostToolUse hooks so duplicate hooks never double-commit. */
   stopHookCommittedTurnId?: string;
+  /** Latest transcriptPath observed on this writer subagent session (used by parent kill_subagent safety commit). */
+  writerTranscriptPath?: string;
+  /** Active writer subagent conversationId stored on shared 'default' session so parent PreToolUse(kill_subagent) can commit before termination. */
+  activeWriterConversationId?: string;
+  /** Active writer subagent transcriptPath stored on shared 'default' session for immediate pre-kill commit. */
+  activeWriterTranscriptPath?: string;
   /** Persona that was active when lastUserInputForCommit entered the RP hooks. */
   lastTurnPersona?: {
     storyKey: string;
