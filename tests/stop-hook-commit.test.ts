@@ -331,4 +331,107 @@ describe('plain-text Stop hook auto-commit', () => {
     expect(turnsAfter2[1].narrative).toBe('Quiet moonlight fills the study.');
     expect(turnsAfter2[1].thought).toBeUndefined();
   });
+
+  it('extracts full story prose from parent-messaging tool calls and ignores short delivery receipts like "Turn 81 delivered to parent."', async () => {
+    const { dir, storage } = createTempStorage();
+    const rootConvId = 'director-parent-msg-conv';
+    const rootSession = storage.getSession(rootConvId);
+    rootSession.rpModeActive = true;
+    storage.saveSession(rootSession);
+
+    // Turn 1: writer sends full story via send_message tool call, then outputs short receipt in plain text
+    const pre1 = handlePreInvocation(
+      { conversationId: rootConvId, lastUserInput: 'I open the heavy oak door.' },
+      storage,
+    );
+    const dispatch1 = JSON.parse(
+      (pre1.injectSteps?.[0]?.systemMessage?.systemMessage ?? '').match(/Prompt=("[^"]+")/)![1],
+    ) as string;
+    handleSessionStart(
+      { conversationId: 'writer-parent-msg-1', rootConversationId: rootConvId, lastUserInput: dispatch1 },
+      storage,
+    );
+
+    const fullProse =
+      'Rain hammered against the arched stained-glass windows as the oak door groaned inward, revealing shelves stacked to the rafters with leather-bound grimoires and a single brass lamp burning low beside Shizi.';
+    const transcript1 = path.join(dir, 'transcript-parent-msg.jsonl');
+    fs.writeFileSync(
+      transcript1,
+      [
+        JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Continue the story.' }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          source: 'MODEL',
+          thinking: 'Set atmospheric lighting and reveal Shizi by the brass lamp.',
+          tool_calls: [
+            {
+              name: 'send_message',
+              args: { Recipient: rootConvId, Message: fullProse },
+            },
+          ],
+        }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          source: 'MODEL',
+          content: 'Turn 81 delivered to parent.',
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const stop1 = await handleStopHook(
+      {
+        conversationId: 'writer-parent-msg-1',
+        rootConversationId: rootConvId,
+        transcript_path: transcript1,
+        terminationReason: 'NO_TOOL_CALL',
+      },
+      storage,
+    );
+    expect(stop1).toEqual({});
+
+    const storyLog = new StoryLogStore(storage.rootDir);
+    const turns1 = storyLog.readTurns(resolveStoryKey('card-stop-test', 'default'));
+    expect(turns1).toHaveLength(1);
+    expect(turns1[0].narrative).toBe(fullProse);
+    expect(turns1[0].narrative).not.toContain('Turn 81 delivered to parent');
+    expect(turns1[0].thought).toBe('Set atmospheric lighting and reveal Shizi by the brass lamp.');
+
+    // Turn 2: if transcript ONLY contains a short delivery receipt with no prose anywhere, do NOT commit the receipt
+    const pre2 = handlePreInvocation(
+      { conversationId: rootConvId, lastUserInput: 'I step inside.' },
+      storage,
+    );
+    const dispatch2 = JSON.parse(
+      (pre2.injectSteps?.[0]?.systemMessage?.systemMessage ?? '').match(/Prompt=("[^"]+")/)![1],
+    ) as string;
+    handleSessionStart(
+      { conversationId: 'writer-receipt-only', rootConversationId: rootConvId, lastUserInput: dispatch2 },
+      storage,
+    );
+    const transcript2 = path.join(dir, 'transcript-receipt-only.jsonl');
+    fs.writeFileSync(
+      transcript2,
+      [
+        JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Continue the story.' }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          source: 'MODEL',
+          content: 'Turn 82 delivered to parent.',
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const stop2 = await handleStopHook(
+      {
+        conversationId: 'writer-receipt-only',
+        rootConversationId: rootConvId,
+        transcript_path: transcript2,
+        terminationReason: 'NO_TOOL_CALL',
+      },
+      storage,
+    );
+    expect(stop2).toEqual({});
+    expect(storyLog.readTurns(resolveStoryKey('card-stop-test', 'default'))).toHaveLength(1);
+  });
 });

@@ -1,6 +1,10 @@
 import { isDirectMain } from './is-direct-main.js';
 import { commitStoryTurn } from './commit-turn.js';
-import { extractWaveOptions, readLatestAssistantReplyFromTranscript } from './transcript-reader.js';
+import {
+  extractAssistantReplyFromStopPayload,
+  extractWaveOptions,
+  readLatestAssistantReplyFromTranscript,
+} from './transcript-reader.js';
 import { TavernStorage } from '../core/storage.js';
 
 export interface StopHookInput {
@@ -20,6 +24,14 @@ export interface StopHookInput {
   thought_summary?: string;
   reasoning?: string;
   reasoning_content?: string;
+  /** Optional direct assistant/tool output fields if exposed on Stop stdin payload */
+  lastAssistantMessage?: string;
+  content?: unknown;
+  response?: string;
+  text?: string;
+  parts?: unknown;
+  tool_calls?: unknown;
+  toolCalls?: unknown;
 }
 
 function extractPayloadNativeThought(payload: StopHookInput): string | undefined {
@@ -91,7 +103,14 @@ export async function handleStopHook(
   }
 
   const resolvedTranscriptPath = payload.transcriptPath ?? payload.transcript_path;
-  const reply = readLatestAssistantReplyFromTranscript(resolvedTranscriptPath);
+  const transcriptReply = readLatestAssistantReplyFromTranscript(resolvedTranscriptPath);
+  const payloadReply = extractAssistantReplyFromStopPayload(payload as unknown as Record<string, unknown>);
+  const reply =
+    transcriptReply && payloadReply
+      ? payloadReply.content.length > transcriptReply.content.length
+        ? { content: payloadReply.content, thinking: payloadReply.thinking ?? transcriptReply.thinking }
+        : { content: transcriptReply.content, thinking: transcriptReply.thinking ?? payloadReply.thinking }
+      : (transcriptReply ?? payloadReply);
   if (!reply || !reply.content) {
     return {};
   }

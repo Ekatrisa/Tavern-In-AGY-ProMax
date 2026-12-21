@@ -148,9 +148,12 @@ describe('Built-in story-writer & story-director Custom Agent manifests', () => 
     const md = fs.readFileSync(agentPath, 'utf8');
     expect(md).toContain('name: story-writer');
     expect(md).toContain('tools: []');
+    expect(md).toContain('Write the story response directly as plain assistant text rather than sending it through parent-messaging tools.');
     expect(md).not.toContain('call_mcp_tool');
     expect(md).not.toContain('story_commit_turn');
     expect(md).not.toContain('Stop hook');
+    expect(md).not.toContain('MCP');
+    expect(md).not.toContain('side-pane');
 
     const webAgentPath = path.resolve(process.cwd(), 'plugin', 'agents', 'story-writer-web.md');
     expect(fs.existsSync(webAgentPath)).toBe(true);
