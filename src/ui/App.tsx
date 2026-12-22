@@ -1408,11 +1408,16 @@ export function AppView() {
       setPendingSend(text);
       setStatusMsg(`Generating reply via ${activeConn.name}${activeConn.modelId ? ` (${activeConn.modelId})` : ''}...`);
       try {
-        const res = await callAppTool(app, 'story_app_generate_turn', {
-          userMessage: text,
-          ...(replyingToTrailingUser ? { replyToTrailingUser: true } : {}),
-          profileId: activeConn.id,
-        });
+        const res = await callAppTool(
+          app,
+          'story_app_generate_turn',
+          {
+            userMessage: text,
+            ...(replyingToTrailingUser ? { replyToTrailingUser: true } : {}),
+            profileId: activeConn.id,
+          },
+          { timeout: 920_000 },
+        );
         if (res?.isError) {
           const errText = res.content?.find((c) => c.type === 'text')?.text || 'External generation failed';
           throw new Error(errText);
@@ -5828,12 +5833,29 @@ export function AppView() {
               onTestConnection={async (profile) => {
                 const app = appRef.current;
                 if (!app) throw new Error('Panel not connected');
-                const res = await callAppTool(app, 'story_app_test_connection', { profile });
-                const sc = res?.structuredContent as { ok?: boolean; message?: string; latencyMs?: number } | undefined;
+                const res = await callAppTool(
+                  app,
+                  'story_app_test_connection',
+                  { profile },
+                  { timeout: 120_000 },
+                );
+                const sc = res?.structuredContent as
+                  | {
+                      ok?: boolean;
+                      message?: string;
+                      latencyMs?: number;
+                      model?: string;
+                      serviceTier?: string;
+                      httpStatus?: number;
+                    }
+                  | undefined;
                 return {
                   ok: Boolean(sc?.ok),
                   message: sc?.message || res?.content?.find((c) => c.type === 'text')?.text || 'No response',
                   latencyMs: sc?.latencyMs,
+                  model: sc?.model,
+                  serviceTier: sc?.serviceTier,
+                  httpStatus: sc?.httpStatus,
                 };
               }}
             />

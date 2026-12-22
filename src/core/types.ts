@@ -1340,6 +1340,8 @@ export type ConnectionBackendType =
 
 export type ThinkingLevel = 'off' | 'low' | 'medium' | 'high';
 
+export type GeminiServiceTier = 'standard' | 'flex' | 'priority';
+
 export interface ConnectionProfile {
   id: string;
   name: string;
@@ -1362,6 +1364,12 @@ export interface ConnectionProfile {
   thinkingLevel?: ThinkingLevel;
   /** Whether to send Gemini thoughtSignature fields back on multi-turn calls (default false) */
   sendThoughtSignatures?: boolean;
+  /** Google AI Studio / Vertex AI service tier (`standard` | `flex` | `priority`) */
+  serviceTier?: GeminiServiceTier;
+  /** Optional custom JSON or YAML `key: value` fields deep-merged into outgoing request body */
+  extraBody?: string;
+  /** Comma-separated list of keys to strip from outgoing request body (top-level and nested) */
+  excludeBodyKeys?: string;
 }
 
 export interface QuickReplyButton {

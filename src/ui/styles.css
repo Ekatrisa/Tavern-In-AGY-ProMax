@@ -3134,3 +3134,150 @@ body {
   justify-content: center;
   flex-shrink: 0;
 }
+
+/* --- Connections Unified Model Combobox, Extra Body & Inline Test Banner --- */
+.conn-model-combo {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+
+.conn-model-combo-input {
+  width: 100%;
+  padding-right: 30px;
+}
+
+.conn-model-combo-toggle {
+  position: absolute;
+  right: 2px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 26px;
+  height: 26px;
+  border: none;
+  background: transparent;
+  color: var(--ink-text-muted);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+}
+
+.conn-model-combo-toggle:hover {
+  color: var(--ink-text-bright);
+}
+
+.conn-model-dropdown {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: calc(100% + 2px);
+  z-index: 60;
+  max-height: 220px;
+  overflow-y: auto;
+  background: var(--ink-surface);
+  border: 1px solid var(--ink-border-strong);
+  border-radius: 2px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+  display: flex;
+  flex-direction: column;
+}
+
+.conn-model-option {
+  text-align: left;
+  padding: 6px 9px;
+  border: none;
+  border-bottom: 1px solid var(--ink-border);
+  background: transparent;
+  color: var(--ink-text);
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.conn-model-option:last-child {
+  border-bottom: none;
+}
+
+.conn-model-option:hover,
+.conn-model-option.selected {
+  background: var(--ink-accent-soft);
+  color: var(--ink-text-bright);
+  font-weight: 600;
+}
+
+.conn-model-empty {
+  padding: 8px 10px;
+  font-size: 11.5px;
+  color: var(--ink-text-muted);
+}
+
+.conn-extra-details {
+  border: 1px solid var(--ink-border);
+  border-radius: 2px;
+  background: var(--ink-surface-2);
+  padding: 6px 9px;
+}
+
+.conn-extra-summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-text-bright);
+  user-select: none;
+}
+
+.conn-extra-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--ink-border);
+}
+
+.conn-test-banner {
+  padding: 7px 10px;
+  border-radius: 2px;
+  font-size: 12px;
+  line-height: 1.45;
+  word-break: break-word;
+  border: 1px solid var(--ink-border);
+  background: var(--ink-surface-2);
+  color: var(--ink-text);
+}
+
+.conn-test-banner.testing {
+  border-color: #b58328;
+  background: rgba(181, 131, 40, 0.12);
+  color: var(--ink-text-bright);
+}
+
+.conn-test-banner.ok {
+  border-color: #2e8b57;
+  background: rgba(46, 139, 87, 0.14);
+  color: #206b42;
+  font-weight: 600;
+}
+
+.conn-test-banner.error {
+  border-color: #b91c1c;
+  background: rgba(185, 28, 28, 0.13);
+  color: #a61b1b;
+  font-weight: 600;
+}
+
+/* Keep green/red banners high-contrast on dark themes */
+body[data-theme="dark"] .conn-test-banner.ok,
+.app-shell .conn-test-banner.ok {
+  color: #229a59;
+}
+
+body[data-theme="dark"] .conn-test-banner.error,
+.app-shell .conn-test-banner.error {
+  color: #d94141;
+}

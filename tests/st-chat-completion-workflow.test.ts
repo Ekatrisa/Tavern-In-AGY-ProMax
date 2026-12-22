@@ -28,7 +28,12 @@ import {
 } from '../src/core/lorebook-engine.js';
 import { foldUnknownCustomTags, splitFloorSegments } from '../src/core/regex-engine.js';
 import { proseTextToStMesHtml } from '../src/ui/sandbox-shim.js';
-import { generateWithProfile } from '../src/agy/connection-client.js';
+import {
+  FLEX_MODE_TIMEOUT_MS,
+  generateWithProfile,
+  parseExtraBody,
+  testConnectionProfile,
+} from '../src/agy/connection-client.js';
 import http from 'node:http';
 import { ensureSystemMarkers, parsePresetJson, toSillyTavernPresetJson } from '../src/core/preset-parser.js';
 import { StoryLogStore } from '../src/core/story-log.js';
@@ -1437,6 +1442,194 @@ describe('SillyTavern Chat Completion workflow', () => {
       expect((report.contextCutoffMessageId ?? 0)).toBeGreaterThan(1);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('sanitizes Gemini payloads, supports native Flex mode (serviceTier + header + 15m timeout), deep-merges Extra Body, strips Exclude Keys, and returns detailed Test Connection status', async () => {
+    // 1) Extra Body JSON + YAML parsing
+    expect(parseExtraBody('{"service_tier":"flex","generationConfig":{"seed":7}}')).toEqual({
+      service_tier: 'flex',
+      generationConfig: { seed: 7 },
+    });
+    expect(
+      parseExtraBody('# comment\nservice_tier: flex\ngenerationConfig:\n  seed: 42\n  candidateCount: 1\n'),
+    ).toEqual({
+      service_tier: 'flex',
+      generationConfig: { seed: 42, candidateCount: 1 },
+    });
+
+    // 2) Mock fetch & spy on setTimeout to verify 15-min Flex timeout, headers, sanitized Gemini payload, Extra Body, Exclude Keys
+    const capturedCalls: Array<{
+      url: string;
+      headers: Record<string, string>;
+      body: Record<string, unknown>;
+    }> = [];
+    const timeoutSpies: number[] = [];
+    const origSetTimeout = globalThis.setTimeout;
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: TimerHandler, delay?: number, ...rest: unknown[]) => {
+      if (typeof delay === 'number') timeoutSpies.push(delay);
+      return origSetTimeout(fn, delay, ...(rest as []));
+    }) as typeof setTimeout);
+
+    const fetchMock = vi.fn(async (url: unknown, init?: { headers?: Record<string, string>; body?: string }) => {
+      const parsedBody = init?.body ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+      capturedCalls.push({
+        url: String(url),
+        headers: init?.headers ?? {},
+        body: parsedBody,
+      });
+      if (String(url).includes('fail-model')) {
+        return {
+          ok: false,
+          status: 400,
+          headers: new Headers(),
+          text: async () =>
+            JSON.stringify({
+              error: { code: 400, status: 'INVALID_ARGUMENT', message: 'API key not valid. Please pass a valid API key.' },
+            }),
+          json: async () => ({}),
+        };
+      }
+      if (String(url).includes('/chat/completions')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          text: async () => '',
+          json: async () => ({
+            model: 'local-qwen',
+            service_tier: 'flex',
+            choices: [{ message: { content: 'OpenAI reply' } }],
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'x-gemini-service-tier': 'flex' }),
+        text: async () => '',
+        json: async () => ({
+          serviceTier: 'flex',
+          candidates: [{ content: { parts: [{ text: 'Gemini Flex OK' }] } }],
+        }),
+      };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      // A) Google AI Studio with Flex via Extra Body YAML + unsupported penalty keys + excludeBodyKeys
+      const flexRes = await generateWithProfile(
+        {
+          id: 'g-flex',
+          name: 'Gemini Flex',
+          type: 'google_ai_studio',
+          apiKey: 'AIzaTest',
+          modelId: 'gemini-2.5-pro',
+          serviceTier: 'standard',
+          extraBody: 'service_tier: flex\nfrequencyPenalty: 0.9\npresence_penalty: 0.8\nminP: 0.05\ngenerationConfig:\n  seed: 99\n  topA: 0.2',
+          excludeBodyKeys: 'top_k, temperature',
+        },
+        {
+          systemPrompt: 'sys',
+          userPrompt: 'hello',
+          temperature: 0.8,
+          topK: 40,
+          topP: 0.95,
+          frequencyPenalty: 0.5,
+          presencePenalty: 0.4,
+          repetitionPenalty: 1.1,
+          minP: 0.05,
+          topA: 0.1,
+        },
+      );
+      expect(flexRes.text).toBe('Gemini Flex OK');
+      expect(flexRes.serviceTier).toBe('flex');
+      const call0 = capturedCalls[0];
+      expect(call0.body.serviceTier).toBe('flex');
+      expect(call0.body.service_tier).toBeUndefined();
+      expect(call0.headers['x-gemini-service-tier']).toBe('flex');
+      expect(timeoutSpies).toContain(FLEX_MODE_TIMEOUT_MS);
+      const genCfg0 = call0.body.generationConfig as Record<string, unknown>;
+      expect(genCfg0.seed).toBe(99);
+      expect(genCfg0.topP).toBe(0.95);
+      // Excluded keys stripped from generationConfig
+      expect(genCfg0.topK).toBeUndefined();
+      expect(genCfg0.temperature).toBeUndefined();
+      // Unsupported Gemini penalty/sampler keys NEVER sent anywhere
+      expect(JSON.stringify(call0.body)).not.toMatch(/frequencyPenalty|presencePenalty|repetitionPenalty|minP|topA|frequency_penalty|presence_penalty/);
+
+      // B) Vertex AI with dropdown serviceTier: 'flex'
+      await generateWithProfile(
+        {
+          id: 'vx-flex',
+          name: 'Vertex Flex',
+          type: 'vertex_ai',
+          projectId: 'my-proj',
+          location: 'us-central1',
+          bearerToken: 'ya29.test',
+          modelId: 'gemini-2.5-flash',
+          serviceTier: 'flex',
+        },
+        { systemPrompt: 'sys', userPrompt: 'hi' },
+      );
+      expect(capturedCalls[1].body.serviceTier).toBe('flex');
+      expect(capturedCalls[1].headers['x-gemini-service-tier']).toBe('flex');
+
+      // C) OpenAI-compatible keeps raw snake_case `service_tier` intact and strips excludeBodyKeys
+      await generateWithProfile(
+        {
+          id: 'oa-1',
+          name: 'Local',
+          type: 'openai_compatible',
+          baseUrl: 'http://localhost:1234/v1',
+          modelId: 'local-qwen',
+          extraBody: 'service_tier: flex\nrepeat_penalty: 1.08',
+          excludeBodyKeys: 'frequency_penalty, presence_penalty',
+        },
+        {
+          systemPrompt: 'sys',
+          userPrompt: 'hi',
+          temperature: 0.7,
+          frequencyPenalty: 0.4,
+          presencePenalty: 0.3,
+        },
+      );
+      expect(capturedCalls[2].body.service_tier).toBe('flex');
+      expect(capturedCalls[2].body.repeat_penalty).toBe(1.08);
+      expect(capturedCalls[2].body.frequency_penalty).toBeUndefined();
+      expect(capturedCalls[2].body.presence_penalty).toBeUndefined();
+      expect(capturedCalls[2].body.temperature).toBe(0.7);
+
+      // D) testConnectionProfile returns model, latency, returned serviceTier on 200 and exact HTTP status + error on 400
+      const okTest = await testConnectionProfile({
+        id: 'g-ok',
+        name: 'Gemini OK',
+        type: 'google_ai_studio',
+        apiKey: 'AIzaTest',
+        modelId: 'gemini-2.5-pro',
+        serviceTier: 'flex',
+      });
+      expect(okTest.ok).toBe(true);
+      expect(okTest.model).toBe('gemini-2.5-pro');
+      expect(okTest.serviceTier).toBe('flex');
+      expect(okTest.httpStatus).toBe(200);
+      expect(okTest.message).toContain('gemini-2.5-pro');
+      expect(okTest.message).toContain('tier: flex');
+
+      const errTest = await testConnectionProfile({
+        id: 'g-err',
+        name: 'Gemini Fail',
+        type: 'google_ai_studio',
+        apiKey: 'bad',
+        modelId: 'fail-model',
+      });
+      expect(errTest.ok).toBe(false);
+      expect(errTest.httpStatus).toBe(400);
+      expect(errTest.message).toContain('400');
+      expect(errTest.message).toContain('API key not valid');
+    } finally {
+      setTimeoutSpy.mockRestore();
+      vi.unstubAllGlobals();
     }
   });
 });

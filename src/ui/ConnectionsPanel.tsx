@@ -1,10 +1,20 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ANTIGRAVITY_NATIVE_PROFILE_ID,
   type ConnectionBackendType,
   type ConnectionProfile,
+  type GeminiServiceTier,
   type ThinkingLevel,
 } from '../core/types';
+
+export interface ConnectionTestResponse {
+  ok: boolean;
+  message: string;
+  latencyMs?: number;
+  model?: string;
+  serviceTier?: string;
+  httpStatus?: number;
+}
 
 interface Props {
   profiles: ConnectionProfile[];
@@ -13,7 +23,7 @@ interface Props {
   onSaveProfiles: (profiles: ConnectionProfile[], activeProfileId?: string) => Promise<void>;
   onSelectActive: (profileId: string) => Promise<void>;
   onFetchModels: (profile: ConnectionProfile) => Promise<string[]>;
-  onTestConnection: (profile: ConnectionProfile) => Promise<{ ok: boolean; message: string; latencyMs?: number }>;
+  onTestConnection: (profile: ConnectionProfile) => Promise<ConnectionTestResponse>;
 }
 
 const BACKEND_LABELS: Record<ConnectionBackendType, string> = {
@@ -22,6 +32,21 @@ const BACKEND_LABELS: Record<ConnectionBackendType, string> = {
   vertex_ai: 'Vertex AI',
   openai_compatible: 'OpenAI / LM Studio',
 };
+
+const TIER_LABELS: Record<GeminiServiceTier, string> = {
+  standard: 'Standard',
+  flex: 'Flex (50% Off)',
+  priority: 'Priority',
+};
+
+const DEFAULT_GEMINI_MODELS = [
+  'gemini-2.5-pro',
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+  'gemini-2.0-flash',
+  'gemini-3-pro-preview',
+  'gemini-3-flash-preview',
+];
 
 function makeEmptyProfile(type: ConnectionBackendType): ConnectionProfile {
   const id = `conn-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -34,6 +59,9 @@ function makeEmptyProfile(type: ConnectionBackendType): ConnectionProfile {
       modelId: 'gemini-2.5-flash',
       thinkingLevel: 'off',
       sendThoughtSignatures: false,
+      serviceTier: 'standard',
+      extraBody: '',
+      excludeBodyKeys: '',
     };
   }
   if (type === 'vertex_ai') {
@@ -49,6 +77,9 @@ function makeEmptyProfile(type: ConnectionBackendType): ConnectionProfile {
       modelId: 'gemini-2.5-flash',
       thinkingLevel: 'off',
       sendThoughtSignatures: false,
+      serviceTier: 'standard',
+      extraBody: '',
+      excludeBodyKeys: '',
     };
   }
   return {
@@ -58,7 +89,22 @@ function makeEmptyProfile(type: ConnectionBackendType): ConnectionProfile {
     baseUrl: 'http://localhost:1234/v1',
     apiKey: '',
     modelId: '',
+    extraBody: '',
+    excludeBodyKeys: '',
   };
+}
+
+function formatTestBannerText(res: ConnectionTestResponse, fallbackModel?: string): string {
+  if (res.ok) {
+    const model = res.model || fallbackModel || 'model';
+    const ms = res.latencyMs !== undefined ? `${res.latencyMs}ms` : 'ok';
+    const tier = res.serviceTier || 'standard';
+    return `✅ Connected! (${model}, ${ms}, tier: ${tier})`;
+  }
+  const detail = res.httpStatus && !res.message.startsWith(`${res.httpStatus}:`)
+    ? `${res.httpStatus}: ${res.message}`
+    : res.message;
+  return `❌ Connection failed (${detail})`;
 }
 
 export function ConnectionsPanel({
@@ -75,55 +121,113 @@ export function ConnectionsPanel({
   const [showSecret, setShowSecret] = useState(false);
   const [fetchedModels, setFetchedModels] = useState<string[]>([]);
   const [fetchingModels, setFetchingModels] = useState(false);
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
-  const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [feedback, setFeedback] = useState<{ status: 'testing' | 'ok' | 'error'; text: string } | null>(null);
+  const [editorTestStatus, setEditorTestStatus] = useState<{
+    status: 'testing' | 'ok' | 'error';
+    text: string;
+  } | null>(null);
   const [saving, setSaving] = useState(false);
+  const comboRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!modelMenuOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (comboRef.current && !comboRef.current.contains(e.target as Node)) {
+        setModelMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [modelMenuOpen]);
 
   function startNew(type: ConnectionBackendType) {
     setEditing(makeEmptyProfile(type));
     setIsNew(true);
     setFetchedModels([]);
+    setModelMenuOpen(false);
     setFeedback(null);
+    setEditorTestStatus(null);
     setShowSecret(false);
   }
 
   function startEdit(p: ConnectionProfile) {
-    setEditing({ ...p });
+    setEditing({
+      ...p,
+      sendThoughtSignatures: p.sendThoughtSignatures === true,
+      serviceTier: p.serviceTier ?? 'standard',
+      extraBody: p.extraBody ?? '',
+      excludeBodyKeys: p.excludeBodyKeys ?? '',
+    });
     setIsNew(false);
     setFetchedModels([]);
+    setModelMenuOpen(false);
     setFeedback(null);
+    setEditorTestStatus(null);
     setShowSecret(false);
   }
 
   async function handleFetchModels(target: ConnectionProfile) {
     setFetchingModels(true);
-    setFeedback(null);
+    setEditorTestStatus({ status: 'testing', text: '⏳ Fetching models...' });
     try {
       const models = await onFetchModels(target);
       setFetchedModels(models);
-      setFeedback({
-        ok: true,
-        text: models.length > 0 ? `Loaded ${models.length} model(s).` : 'Connected, but no models were returned.',
-      });
-      if (models.length > 0 && !target.modelId?.trim()) {
-        setEditing((cur) => (cur ? { ...cur, modelId: models[0] } : cur));
+      if (models.length > 0) {
+        setEditorTestStatus({
+          status: 'ok',
+          text: `✅ Loaded ${models.length} model${models.length === 1 ? '' : 's'}. Pick one from the Model ID dropdown or type a custom ID.`,
+        });
+        setModelMenuOpen(true);
+        if (!target.modelId?.trim()) {
+          setEditing((cur) => (cur ? { ...cur, modelId: models[0] } : cur));
+        }
+      } else {
+        setEditorTestStatus({
+          status: 'ok',
+          text: 'Connected, but no models were returned — type a Model ID manually.',
+        });
       }
     } catch (err) {
-      setFeedback({ ok: false, text: err instanceof Error ? err.message : String(err) });
+      setEditorTestStatus({
+        status: 'error',
+        text: `❌ Failed to fetch models (${err instanceof Error ? err.message : String(err)})`,
+      });
     } finally {
       setFetchingModels(false);
     }
   }
 
-  async function handleTest(target: ConnectionProfile) {
+  async function handleTest(target: ConnectionProfile, fromEditor = false) {
     setTestingId(target.id);
-    setFeedback(null);
+    const pendingBanner = { status: 'testing' as const, text: '⏳ Testing connection...' };
+    if (fromEditor) {
+      setEditorTestStatus(pendingBanner);
+    } else {
+      setFeedback(pendingBanner);
+    }
     try {
       const res = await onTestConnection(target);
-      const ms = res.latencyMs !== undefined ? ` (${res.latencyMs}ms)` : '';
-      setFeedback({ ok: res.ok, text: `${res.message}${ms}` });
+      const resultBanner = {
+        status: res.ok ? ('ok' as const) : ('error' as const),
+        text: formatTestBannerText(res, target.modelId),
+      };
+      if (fromEditor) {
+        setEditorTestStatus(resultBanner);
+      } else {
+        setFeedback(resultBanner);
+      }
     } catch (err) {
-      setFeedback({ ok: false, text: err instanceof Error ? err.message : String(err) });
+      const errBanner = {
+        status: 'error' as const,
+        text: `❌ Connection failed (${err instanceof Error ? err.message : String(err)})`,
+      };
+      if (fromEditor) {
+        setEditorTestStatus(errBanner);
+      } else {
+        setFeedback(errBanner);
+      }
     } finally {
       setTestingId(null);
     }
@@ -137,7 +241,12 @@ export function ConnectionsPanel({
       const cleaned: ConnectionProfile = {
         ...editing,
         name: editing.name.trim(),
-        sendThoughtSignatures: Boolean(editing.sendThoughtSignatures),
+        sendThoughtSignatures: editing.sendThoughtSignatures === true,
+        ...(editing.type === 'google_ai_studio' || editing.type === 'vertex_ai'
+          ? { serviceTier: editing.serviceTier ?? 'standard' }
+          : { serviceTier: undefined }),
+        extraBody: editing.extraBody?.trim() ? editing.extraBody : undefined,
+        excludeBodyKeys: editing.excludeBodyKeys?.trim() ? editing.excludeBodyKeys.trim() : undefined,
       };
       const next = isNew
         ? [...profiles, cleaned]
@@ -145,9 +254,14 @@ export function ConnectionsPanel({
       await onSaveProfiles(next);
       setEditing(null);
       setIsNew(false);
-      setFeedback({ ok: true, text: `Saved profile "${cleaned.name}".` });
+      setEditorTestStatus(null);
+      setModelMenuOpen(false);
+      setFeedback({ status: 'ok', text: `Saved profile "${cleaned.name}".` });
     } catch (err) {
-      setFeedback({ ok: false, text: err instanceof Error ? err.message : String(err) });
+      setEditorTestStatus({
+        status: 'error',
+        text: `❌ Save failed (${err instanceof Error ? err.message : String(err)})`,
+      });
     } finally {
       setSaving(false);
     }
@@ -159,8 +273,25 @@ export function ConnectionsPanel({
     const nextActive =
       activeProfileId === profile.id ? ANTIGRAVITY_NATIVE_PROFILE_ID : activeProfileId;
     await onSaveProfiles(next, nextActive);
-    if (editing?.id === profile.id) setEditing(null);
+    if (editing?.id === profile.id) {
+      setEditing(null);
+      setEditorTestStatus(null);
+    }
   }
+
+  // Unified candidate list for the searchable Model ID combobox
+  const allModelCandidates = editing
+    ? fetchedModels.length > 0
+      ? fetchedModels
+      : editing.type === 'google_ai_studio' || editing.type === 'vertex_ai'
+        ? DEFAULT_GEMINI_MODELS
+        : []
+    : [];
+  const modelQuery = (editing?.modelId ?? '').trim().toLowerCase();
+  const filteredModels =
+    !modelQuery || allModelCandidates.some((m) => m.toLowerCase() === modelQuery)
+      ? allModelCandidates
+      : allModelCandidates.filter((m) => m.toLowerCase().includes(modelQuery));
 
   return (
     <div className="card-box">
@@ -184,10 +315,7 @@ export function ConnectionsPanel({
       </div>
 
       {feedback && (
-        <div
-          className={`status-banner${feedback.ok ? '' : ' st-banner-err'}`}
-          role="status"
-        >
+        <div className={`conn-test-banner ${feedback.status}`} role="status">
           {feedback.text}
         </div>
       )}
@@ -213,6 +341,9 @@ export function ConnectionsPanel({
                       {BACKEND_LABELS[p.type]}
                       {p.modelId ? ` · ${p.modelId}` : ''}
                       {p.type === 'openai_compatible' && p.baseUrl ? ` · ${p.baseUrl}` : ''}
+                      {(p.type === 'google_ai_studio' || p.type === 'vertex_ai') && p.serviceTier && p.serviceTier !== 'standard'
+                        ? ` · ${TIER_LABELS[p.serviceTier]}`
+                        : ''}
                       {(p.type === 'google_ai_studio' || p.type === 'vertex_ai') && p.thinkingLevel && p.thinkingLevel !== 'off'
                         ? ` · Think: ${p.thinkingLevel}`
                         : ''}
@@ -235,7 +366,7 @@ export function ConnectionsPanel({
                         type="button"
                         className="btn btn-xs"
                         disabled={testingId === p.id}
-                        onClick={() => void handleTest(p)}
+                        onClick={() => void handleTest(p, false)}
                       >
                         {testingId === p.id ? '…' : 'Test'}
                       </button>
@@ -269,7 +400,15 @@ export function ConnectionsPanel({
             <strong style={{ fontSize: 12.5 }}>
               {isNew ? `New ${BACKEND_LABELS[editing.type]} Profile` : `Edit Profile: ${editing.name}`}
             </strong>
-            <button type="button" className="btn btn-xs" onClick={() => setEditing(null)}>
+            <button
+              type="button"
+              className="btn btn-xs"
+              onClick={() => {
+                setEditing(null);
+                setEditorTestStatus(null);
+                setModelMenuOpen(false);
+              }}
+            >
               Cancel
             </button>
           </div>
@@ -296,6 +435,8 @@ export function ConnectionsPanel({
                     name: editing.name,
                   });
                   setFetchedModels([]);
+                  setEditorTestStatus(null);
+                  setModelMenuOpen(false);
                 }}
               >
                 <option value="google_ai_studio">Google AI Studio (Gemini)</option>
@@ -373,19 +514,38 @@ export function ConnectionsPanel({
                     <option value="high">High</option>
                   </select>
                 </label>
+                <label className="st-setting-field">
+                  <span>Service Tier</span>
+                  <select
+                    className="input"
+                    value={editing.serviceTier ?? 'standard'}
+                    onChange={(e) =>
+                      setEditing({ ...editing, serviceTier: e.target.value as GeminiServiceTier })
+                    }
+                  >
+                    <option value="standard">Standard</option>
+                    <option value="flex">Flex (50% Off)</option>
+                    <option value="priority">Priority</option>
+                  </select>
+                </label>
+                {editing.serviceTier === 'flex' && (
+                  <div className="muted" style={{ gridColumn: '1 / -1', fontSize: 11 }}>
+                    Flex Mode sends <code>serviceTier: &quot;flex&quot;</code> + header <code>x-gemini-service-tier: flex</code> and extends the timeout to 15 minutes for queued Flex turns.
+                  </div>
+                )}
                 <label
                   className="st-setting-check"
-                  style={{ alignSelf: 'end', paddingBottom: 6 }}
+                  style={{ gridColumn: '1 / -1', paddingTop: 2 }}
                   title="Send Gemini thoughtSignature fields back on multi-turn calls (default OFF)"
                 >
                   <input
                     type="checkbox"
-                    checked={Boolean(editing.sendThoughtSignatures)}
+                    checked={editing.sendThoughtSignatures === true}
                     onChange={(e) =>
                       setEditing({ ...editing, sendThoughtSignatures: e.target.checked })
                     }
                   />
-                  <span>Send Thought Signatures</span>
+                  <span>Send Thought Signatures (default OFF)</span>
                 </label>
               </>
             )}
@@ -463,23 +623,44 @@ export function ConnectionsPanel({
                     <option value="high">High</option>
                   </select>
                 </label>
+                <label className="st-setting-field">
+                  <span>Service Tier</span>
+                  <select
+                    className="input"
+                    value={editing.serviceTier ?? 'standard'}
+                    onChange={(e) =>
+                      setEditing({ ...editing, serviceTier: e.target.value as GeminiServiceTier })
+                    }
+                  >
+                    <option value="standard">Standard</option>
+                    <option value="flex">Flex (50% Off)</option>
+                    <option value="priority">Priority</option>
+                  </select>
+                </label>
+                {editing.serviceTier === 'flex' && (
+                  <div className="muted" style={{ gridColumn: '1 / -1', fontSize: 11 }}>
+                    Flex Mode sends <code>serviceTier: &quot;flex&quot;</code> + header <code>x-gemini-service-tier: flex</code> and extends the timeout to 15 minutes for queued Flex turns.
+                  </div>
+                )}
                 <label
                   className="st-setting-check"
-                  style={{ alignSelf: 'end', paddingBottom: 6 }}
+                  style={{ gridColumn: '1 / -1', paddingTop: 2 }}
+                  title="Send Gemini thoughtSignature fields back on multi-turn calls (default OFF)"
                 >
                   <input
                     type="checkbox"
-                    checked={Boolean(editing.sendThoughtSignatures)}
+                    checked={editing.sendThoughtSignatures === true}
                     onChange={(e) =>
                       setEditing({ ...editing, sendThoughtSignatures: e.target.checked })
                     }
                   />
-                  <span>Send Thought Signatures</span>
+                  <span>Send Thought Signatures (default OFF)</span>
                 </label>
               </>
             )}
 
-            <label className="st-setting-field" style={{ gridColumn: '1 / -1' }}>
+            {/* Unified searchable Model ID combobox */}
+            <div className="st-setting-field" style={{ gridColumn: '1 / -1' }} ref={comboRef}>
               <span className="row">
                 <span>Model ID</span>
                 <button
@@ -491,40 +672,127 @@ export function ConnectionsPanel({
                   {fetchingModels ? 'Fetching…' : '↻ Fetch Models'}
                 </button>
               </span>
-              <div style={{ display: 'flex', gap: 6 }}>
+              <div className="conn-model-combo">
                 <input
-                  className="input"
-                  placeholder={editing.type === 'openai_compatible' ? 'e.g. qwen3-14b-instruct' : 'e.g. gemini-2.5-pro'}
+                  className="input conn-model-combo-input"
+                  role="combobox"
+                  aria-expanded={modelMenuOpen}
+                  aria-autocomplete="list"
+                  placeholder={
+                    editing.type === 'openai_compatible'
+                      ? 'Type or pick a model ID (e.g. qwen3-14b-instruct)'
+                      : 'Type or pick a model ID (e.g. gemini-2.5-pro)'
+                  }
                   value={editing.modelId ?? ''}
-                  onChange={(e) => setEditing({ ...editing, modelId: e.target.value })}
+                  onFocus={() => {
+                    if (allModelCandidates.length > 0) setModelMenuOpen(true);
+                  }}
+                  onChange={(e) => {
+                    setEditing({ ...editing, modelId: e.target.value });
+                    if (allModelCandidates.length > 0) setModelMenuOpen(true);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') setModelMenuOpen(false);
+                    if (e.key === 'ArrowDown' && allModelCandidates.length > 0) {
+                      setModelMenuOpen(true);
+                    }
+                  }}
                 />
-                {fetchedModels.length > 0 && (
-                  <select
-                    className="input"
-                    style={{ maxWidth: '50%' }}
-                    value={fetchedModels.includes(editing.modelId ?? '') ? editing.modelId : ''}
-                    onChange={(e) => {
-                      if (e.target.value) setEditing({ ...editing, modelId: e.target.value });
-                    }}
+                {allModelCandidates.length > 0 && (
+                  <button
+                    type="button"
+                    className="conn-model-combo-toggle"
+                    title="Browse models"
+                    aria-label="Toggle model list"
+                    onClick={() => setModelMenuOpen((v) => !v)}
                   >
-                    <option value="">Pick fetched model…</option>
-                    {fetchedModels.map((m) => (
-                      <option key={m} value={m}>{m}</option>
-                    ))}
-                  </select>
+                    {modelMenuOpen ? '▴' : '▾'}
+                  </button>
+                )}
+                {modelMenuOpen && allModelCandidates.length > 0 && (
+                  <div className="conn-model-dropdown" role="listbox">
+                    {filteredModels.length === 0 ? (
+                      <div className="conn-model-empty">
+                        No fetched models match &quot;{editing.modelId}&quot; — press Save to use this custom Model ID directly.
+                      </div>
+                    ) : (
+                      filteredModels.map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          role="option"
+                          aria-selected={editing.modelId === m}
+                          className={`conn-model-option${editing.modelId === m ? ' selected' : ''}`}
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            setEditing({ ...editing, modelId: m });
+                            setModelMenuOpen(false);
+                          }}
+                        >
+                          {m}
+                        </button>
+                      ))
+                    )}
+                  </div>
                 )}
               </div>
-            </label>
+            </div>
+
+            {/* SillyTavern-style Additional Parameters (Extra Body & Exclude Keys) */}
+            <details
+              className="conn-extra-details"
+              style={{ gridColumn: '1 / -1' }}
+              open={Boolean(editing.extraBody?.trim() || editing.excludeBodyKeys?.trim())}
+            >
+              <summary className="conn-extra-summary">
+                Additional Parameters (Extra Body &amp; Exclude Keys)
+              </summary>
+              <div className="conn-extra-body">
+                <label className="st-setting-field">
+                  <span>Extra Body (JSON or YAML <code>key: value</code>)</span>
+                  <textarea
+                    className="textarea"
+                    rows={4}
+                    style={{ fontFamily: 'Consolas, monospace', fontSize: 11.5 }}
+                    placeholder={
+                      editing.type === 'openai_compatible'
+                        ? 'top_k: 40\nrepetition_penalty: 1.05\n# or JSON: { "reasoning_effort": "medium" }'
+                        : 'service_tier: flex\n# or JSON: { "generationConfig": { "seed": 42 } }'
+                    }
+                    value={editing.extraBody ?? ''}
+                    onChange={(e) => setEditing({ ...editing, extraBody: e.target.value })}
+                  />
+                  <span className="muted" style={{ fontSize: 10.5 }}>
+                    Deep-merged into the outgoing JSON body before sending.{' '}
+                    {editing.type !== 'openai_compatible'
+                      ? 'Automatically normalizes snake_case service_tier to serviceTier for native Gemini REST.'
+                      : 'Keys are passed verbatim to OpenAI-compatible endpoints.'}
+                  </span>
+                </label>
+                <label className="st-setting-field">
+                  <span>Exclude Body Parameters (comma-separated keys)</span>
+                  <input
+                    className="input"
+                    placeholder="frequency_penalty, presence_penalty, top_k, temperature"
+                    value={editing.excludeBodyKeys ?? ''}
+                    onChange={(e) => setEditing({ ...editing, excludeBodyKeys: e.target.value })}
+                  />
+                  <span className="muted" style={{ fontSize: 10.5 }}>
+                    Stripped from both top-level and nested <code>generationConfig</code> before sending.
+                  </span>
+                </label>
+              </div>
+            </details>
           </div>
 
-          <div className="row" style={{ justifyContent: 'flex-end', gap: 6 }}>
+          <div className="row" style={{ justifyContent: 'flex-end', gap: 6, marginTop: 8 }}>
             <button
               type="button"
               className="btn btn-xs"
               disabled={testingId === editing.id}
-              onClick={() => void handleTest(editing)}
+              onClick={() => void handleTest(editing, true)}
             >
-              {testingId === editing.id ? 'Testing…' : 'Test Connection'}
+              {testingId === editing.id ? '⏳ Testing…' : 'Test Connection'}
             </button>
             <button
               type="button"
@@ -535,6 +803,12 @@ export function ConnectionsPanel({
               {saving ? 'Saving…' : 'Save Profile'}
             </button>
           </div>
+
+          {editorTestStatus && (
+            <div className={`conn-test-banner ${editorTestStatus.status}`} role="status" style={{ marginTop: 6 }}>
+              {editorTestStatus.text}
+            </div>
+          )}
         </div>
       )}
     </div>

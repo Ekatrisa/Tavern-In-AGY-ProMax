@@ -3673,6 +3673,9 @@ const connectionProfileInputSchema = z.object({
   modelId: z.string().max(300).optional(),
   thinkingLevel: z.enum(['off', 'low', 'medium', 'high']).optional(),
   sendThoughtSignatures: z.boolean().optional(),
+  serviceTier: z.enum(['standard', 'flex', 'priority']).optional(),
+  extraBody: z.string().max(40_000).optional(),
+  excludeBodyKeys: z.string().max(4_000).optional(),
 });
 
 function resolveTargetProfile(profileId?: string, inlineProfile?: ConnectionProfile): ConnectionProfile {
@@ -4561,6 +4564,9 @@ registerAppAction(
             modelId: z.string().max(300).optional(),
             thinkingLevel: z.enum(['off', 'low', 'medium', 'high']).optional(),
             sendThoughtSignatures: z.boolean().optional(),
+            serviceTier: z.enum(['standard', 'flex', 'priority']).optional(),
+            extraBody: z.string().max(40_000).optional(),
+            excludeBodyKeys: z.string().max(4_000).optional(),
           }),
         )
         .max(100)
