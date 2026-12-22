@@ -18,6 +18,9 @@ export const NAMES_BEHAVIOR = {
 
 export type NamesBehavior = (typeof NAMES_BEHAVIOR)[keyof typeof NAMES_BEHAVIOR];
 
+/** SillyTavern-style Prompt Post-Processing for OpenAI-compatible / open-source Jinja chat templates. */
+export type PromptPostProcessingMode = 'semi' | 'strict' | 'none';
+
 export interface ChatCompletionSettings {
   /** Total prompt budget in tokens (SillyTavern "Context Size (tokens)") */
   contextSize: number;
@@ -31,6 +34,8 @@ export interface ChatCompletionSettings {
   namesBehavior: NamesBehavior;
   /** Per-preset Web Search grounding toggle (default false) */
   enableWebSearch: boolean;
+  /** Prompt post-processing mode for OpenAI-compatible endpoints ('semi' | 'strict' | 'none') */
+  promptPostProcessing?: PromptPostProcessingMode;
   temperature?: number;
   topK?: number;
   topP?: number;
@@ -62,6 +67,7 @@ export const ST_SETTING_KEYS: Record<keyof ChatCompletionSettings, string[]> = {
   squashSystemMessages: ['squash_system_messages'],
   namesBehavior: ['names_behavior'],
   enableWebSearch: ['enable_web_search'],
+  promptPostProcessing: ['prompt_post_processing'],
   temperature: ['temperature', 'temp_openai'],
   topK: ['top_k', 'top_k_openai'],
   topP: ['top_p', 'top_p_openai'],
@@ -121,6 +127,10 @@ export function readChatCompletionMeta(meta: Record<string, unknown> | undefined
   if (names !== undefined) out.namesBehavior = names;
   const webSearch = pick(meta, ST_SETTING_KEYS.enableWebSearch);
   if (typeof webSearch === 'boolean') out.enableWebSearch = webSearch;
+  const postProc = pick(meta, ST_SETTING_KEYS.promptPostProcessing);
+  if (postProc === 'semi' || postProc === 'strict' || postProc === 'none') {
+    out.promptPostProcessing = postProc;
+  }
   for (const key of ['temperature', 'topK', 'topP', 'frequencyPenalty', 'presencePenalty', 'repetitionPenalty', 'minP'] as const) {
     const v = num(pick(meta, ST_SETTING_KEYS[key]));
     if (v !== undefined) out[key] = v;

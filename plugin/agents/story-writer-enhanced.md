@@ -1,6 +1,6 @@
 ---
 name: story-writer-enhanced
-description: "Enhanced blank-slate interactive fiction & roleplay writer (zero tools, zero default harness components)."
+description: "Enhanced interactive fiction narrator and game master."
 mainAgent: false
 subagent: true
 excludeDefaultComponents: true

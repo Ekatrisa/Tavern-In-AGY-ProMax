@@ -1,6 +1,6 @@
 ---
 name: story-writer-web
-description: "Isolated interactive fiction & roleplay writer with web search enabled (search_web only)."
+description: "Interactive fiction narrator and game master with web lookup."
 mainAgent: false
 subagent: true
 excludeDefaultComponents: true

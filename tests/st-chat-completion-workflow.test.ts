@@ -34,12 +34,14 @@ import { normalizePayloadText } from '../src/core/text-normalize.js';
 import { proseTextToStMesHtml } from '../src/ui/sandbox-shim.js';
 import {
   buildGeminiStructuredContents,
+  buildGeminiThinkingConfig,
   buildOpenAiStructuredMessages,
   FLEX_MODE_TIMEOUT_MS,
   generateWithProfile,
   parseExtraBody,
   testConnectionProfile,
 } from '../src/agy/connection-client.js';
+import { handleSessionStart } from '../src/agy/hook-session-start.js';
 import http from 'node:http';
 import { ensureSystemMarkers, parsePresetJson, toSillyTavernPresetJson } from '../src/core/preset-parser.js';
 import { StoryLogStore } from '../src/core/story-log.js';
@@ -1768,17 +1770,24 @@ describe('SillyTavern Chat Completion workflow', () => {
       const geminiBuilt = buildGeminiStructuredContents(structured);
       expect(geminiBuilt.systemInstructionText).toContain('STATIC_MAIN_PROMPT');
       expect(geminiBuilt.contents.length).toBeGreaterThanOrEqual(4);
-      // Opening #0 (model) -> User #1 (user) -> AI #2 (model) -> Depth 1 + Notebook + Latest User #3 + Depth 0 (user)
+      // Opening #0 (model) -> User #1 (user) -> AI #2 (model) -> separate user entries: Notebook, Depth 1, Latest User #3, Depth 0
       expect(geminiBuilt.contents[0].role).toBe('model');
       expect(geminiBuilt.contents[0].parts[0].text).toContain('Rain taps on the shop window.');
       expect(geminiBuilt.contents[1].role).toBe('user');
       expect(geminiBuilt.contents[1].parts[0].text).toContain('I step into the lantern-lit bookshop.');
       expect(geminiBuilt.contents[2].role).toBe('model');
       expect(geminiBuilt.contents[2].parts[0].text).toContain('The brass bell chimes overhead');
-      const tailUserText = geminiBuilt.contents[geminiBuilt.contents.length - 1].parts[0].text;
-      expect(tailUserText.indexOf('NOTEBOOK_ARC_FACT')).toBeLessThan(tailUserText.indexOf('I ask Mara about the missing folio.'));
-      expect(tailUserText.indexOf('OUTLET_AT_DEPTH_1')).toBeLessThan(tailUserText.indexOf('I ask Mara about the missing folio.'));
-      expect(tailUserText.indexOf('I ask Mara about the missing folio.')).toBeLessThan(tailUserText.indexOf('DEPTH_0_REMINDER'));
+      const gemTexts = geminiBuilt.contents.map((c) => c.parts[0].text);
+      const gemNotebookIdx = gemTexts.findIndex((t) => t.includes('NOTEBOOK_ARC_FACT'));
+      const gemOutletIdx = gemTexts.findIndex((t) => t.includes('OUTLET_AT_DEPTH_1'));
+      const gemLatestUserIdx = gemTexts.findIndex((t) => t.includes('I ask Mara about the missing folio.'));
+      const gemDepth0Idx = gemTexts.findIndex((t) => t.includes('DEPTH_0_REMINDER'));
+      expect(gemNotebookIdx).toBeGreaterThan(2);
+      expect(gemOutletIdx).toBeGreaterThan(2);
+      expect(gemLatestUserIdx).toBeGreaterThan(gemNotebookIdx);
+      expect(gemLatestUserIdx).toBeGreaterThan(gemOutletIdx);
+      expect(gemDepth0Idx).toBeGreaterThan(gemLatestUserIdx);
+      expect(gemLatestUserIdx).not.toBe(gemDepth0Idx);
 
       // 3) OpenAI structured messages[] preserves leading system + real assistant/user turns + Depth 0 tail
       const oaMessages = buildOpenAiStructuredMessages(structured);
@@ -2136,6 +2145,271 @@ describe('SillyTavern Chat Completion workflow', () => {
       } finally {
         vi.unstubAllGlobals();
       }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps Gemini consecutive user entries separate, detects Gemini 4+ thinkingLevel, fixes OpenAI semi/strict roles, moves AI Lore Notebook rules into static pre-history, and hardens story-writer & WI scanning', () => {
+    // 1) Task 1: Gemini contents[] keeps consecutive user entries distinct (Depth-1 lore, player turn, Depth-0 directives NOT collapsed)
+    const gemBuilt = buildGeminiStructuredContents({
+      systemInstruction: 'SYS_MAIN',
+      systemInstructionParts: ['SYS_MAIN'],
+      preHistoryMessages: [{ role: 'system', content: 'SYS_MAIN' }],
+      messages: [
+        { role: 'assistant', content: 'Opening scene.' },
+        { role: 'assistant', content: 'Adjacent assistant continuation.' },
+        { role: 'system', content: 'DEPTH_1_LORE' },
+        { role: 'user', content: 'PLAYER_TURN_INPUT', isCurrentUserInput: true },
+        { role: 'system', content: '<internal_gmnotebook>DEPTH_0_DIRECTIVE</internal_gmnotebook>' },
+        { role: 'system', content: '<narrative_seed>TRAILING_DIRECTIVE</narrative_seed>' },
+      ],
+      squashSystemMessages: false,
+    });
+    // Adjacent assistant messages merge into one model turn; consecutive user/system entries stay distinct!
+    expect(gemBuilt.contents.length).toBe(5);
+    expect(gemBuilt.contents[0]).toEqual({
+      role: 'model',
+      parts: [{ text: 'Opening scene.\n\nAdjacent assistant continuation.' }],
+    });
+    expect(gemBuilt.contents[1]).toEqual({ role: 'user', parts: [{ text: 'DEPTH_1_LORE' }] });
+    expect(gemBuilt.contents[2]).toEqual({ role: 'user', parts: [{ text: 'PLAYER_TURN_INPUT' }] });
+    expect(gemBuilt.contents[3]).toEqual({
+      role: 'user',
+      parts: [{ text: '<internal_gmnotebook>DEPTH_0_DIRECTIVE</internal_gmnotebook>' }],
+    });
+    expect(gemBuilt.contents[4]).toEqual({
+      role: 'user',
+      parts: [{ text: '<narrative_seed>TRAILING_DIRECTIVE</narrative_seed>' }],
+    });
+
+    // 2) Task 2: Gemini 3 / 4+ use thinkingLevel (never thinkingBudget), while 2.5 keeps thinkingBudget
+    expect(buildGeminiThinkingConfig('gemini-4-carbon', 'medium', true)).toEqual({
+      thinkingLevel: 'MEDIUM',
+      includeThoughts: true,
+    });
+    expect(buildGeminiThinkingConfig('gemini-4-argon', 'high', true)).toEqual({
+      thinkingLevel: 'HIGH',
+      includeThoughts: true,
+    });
+    expect(buildGeminiThinkingConfig('gemini-4-carbon', undefined, true)).toEqual({
+      includeThoughts: true,
+    });
+    expect(buildGeminiThinkingConfig('gemini-10-ultra', 'low', false)).toEqual({
+      thinkingLevel: 'LOW',
+      includeThoughts: false,
+    });
+    expect(buildGeminiThinkingConfig('gemini-2.5-pro', 'medium', true)).toEqual({
+      thinkingBudget: 8192,
+      includeThoughts: true,
+    });
+
+    // 3) Task 3: OpenAI-compatible Prompt Post-Processing (`semi` | `strict` | `none`)
+    const oaFixture = {
+      systemInstruction: 'SYS_A\n\nSYS_B',
+      systemInstructionParts: ['SYS_A', 'SYS_B'],
+      preHistoryMessages: [
+        { role: 'system' as const, content: 'SYS_A' },
+        { role: 'system' as const, content: 'SYS_B' },
+      ],
+      messages: [
+        { role: 'assistant' as const, content: 'Greeting #0.' },
+        { role: 'system' as const, content: 'DEPTH_1_LORE' },
+        { role: 'user' as const, content: 'Hello Mara!', isCurrentUserInput: true },
+        { role: 'system' as const, content: '<narrative_seed>DEPTH_0_RULE</narrative_seed>' },
+      ],
+      squashSystemMessages: false,
+    };
+
+    // `semi` (default) with squash OFF: preserves separate leading system messages, converts mid-chat & trailing system -> user, keeps consecutive user separate
+    const semiUnsquashed = buildOpenAiStructuredMessages(oaFixture, undefined, 'semi');
+    expect(semiUnsquashed.map((m) => m.role)).toEqual(['system', 'system', 'assistant', 'user', 'user', 'user']);
+    expect(semiUnsquashed[semiUnsquashed.length - 1].role).toBe('user');
+    expect(semiUnsquashed.slice(2).every((m) => m.role !== 'system')).toBe(true);
+
+    // `semi` with squash ON: squashes leading system messages into index 0
+    const semiSquashed = buildOpenAiStructuredMessages({ ...oaFixture, squashSystemMessages: true }, undefined, 'semi');
+    expect(semiSquashed.map((m) => m.role)).toEqual(['system', 'assistant', 'user', 'user', 'user']);
+    expect(semiSquashed[0].content).toBe('SYS_A\n\nSYS_B');
+
+    // `strict`: single leading system, prepends [Start Roleplay] before opening assistant, merges consecutive user turns with <current_user_input> fence
+    const strictMsgs = buildOpenAiStructuredMessages(oaFixture, undefined, 'strict');
+    expect(strictMsgs.map((m) => m.role)).toEqual(['system', 'user', 'assistant', 'user']);
+    expect(strictMsgs[0].content).toBe('SYS_A\n\nSYS_B');
+    expect(strictMsgs[1].content).toBe('[Start Roleplay]');
+    expect(strictMsgs[2].content).toBe('Greeting #0.');
+    expect(strictMsgs[3].content).toContain('DEPTH_1_LORE');
+    expect(strictMsgs[3].content).toContain('<current_user_input>\nHello Mara!\n</current_user_input>');
+    expect(strictMsgs[3].content).toContain('<narrative_seed>DEPTH_0_RULE</narrative_seed>');
+    // Wire messages must never leak internal flags
+    expect('isCurrentUserInput' in strictMsgs[3]).toBe(false);
+
+    // 4) Task 4: AI Lore Notebook rules live in static pre-history systemInstruction (never after <narrative_seed>), zero engineering jargon, no web-search phrasing when web search OFF
+    const presetWithSeed = parsePresetJson({
+      prompts: [
+        { identifier: 'main', name: 'Main', role: 'system', content: 'MAIN_SYS', enabled: true },
+        { identifier: 'chatHistory', name: 'Chat History', role: 'system', marker: true, enabled: true },
+        {
+          identifier: 'seed-d0',
+          name: 'Narrative Seed',
+          role: 'system',
+          injection_position: 1,
+          injection_depth: 0,
+          injection_order: 100,
+          content: '<narrative_seed>END_OF_PROMPT_ANCHOR</narrative_seed>',
+          enabled: true,
+        },
+      ],
+    });
+    const nbNoWeb = assembleSessionStart({
+      config: {
+        ...makeBaseConfig(),
+        chatCompletion: { enable_web_search: false },
+        aiLoreNotebook: { enabled: true, allowAiSelfUpdates: true, targetTokenBudget: 2000 },
+      },
+      card: makeBaseCard(),
+      preset: presetWithSeed,
+      lorebooks: [],
+      session: makeSession(),
+      resumedStoryBlock: 'PRIOR_HISTORY',
+      currentUserInput: 'Tell me about the ancient relic.',
+      omitDeliveryBlock: true,
+    });
+    expect(nbNoWeb.chatCompletion.systemInstruction).toContain('<scratchpad_update>');
+    expect(nbNoWeb.chatCompletion.systemInstruction).toContain('deep-canon');
+    expect(nbNoWeb.chatCompletion.systemInstruction).toContain('<internal_states>');
+    expect(nbNoWeb.chatCompletion.systemInstruction).not.toMatch(/KV-CACHE|Target Budget|automatically saved and stripped|search findings|web-search/i);
+    // Must NOT appear after <narrative_seed> in either flat systemMessage or chatCompletion.messages
+    const flatSeedIdx = nbNoWeb.systemMessage.indexOf('END_OF_PROMPT_ANCHOR');
+    const flatRuleIdx = nbNoWeb.systemMessage.indexOf('<scratchpad_update>');
+    expect(flatRuleIdx).toBeGreaterThan(-1);
+    expect(flatRuleIdx).toBeLessThan(flatSeedIdx);
+    expect(nbNoWeb.chatCompletion.messages.some((m) => m.content.includes('<scratchpad_update>'))).toBe(false);
+
+    // 5) Task 5 & 6: story-writer SessionStart sets isWriterSubagent=true before assembleSessionStart,
+    //    injects zero MCP/Story Panel Delivery text in plain_text_stop_hook mode, fences <current_user_input>,
+    //    splices Depth >= 1 into flattened history, and applies Prompt-Only regexes to WI scanning!
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-writer-hygiene-'));
+    try {
+      const storage = new TavernStorage(tmpDir);
+      const storyLog = new StoryLogStore(tmpDir);
+      const card = {
+        ...makeBaseCard(),
+        id: 'card-writer-clean',
+        name: 'Mara',
+        firstMessage: 'Opening greeting.',
+      };
+      const lorebook = parseLorebookJson({
+        name: 'GhostCheckBook',
+        entries: [
+          {
+            id: 1,
+            keys: ['GHOST_NPC_NAME'],
+            comment: 'Ghost NPC Entry',
+            content: 'SHOULD_NOT_GHOST_TRIGGER',
+            enabled: true,
+            constant: false,
+            position: 'before_char',
+            insertion_order: 10,
+          },
+          {
+            id: 2,
+            keys: ['REAL_PROSE_KEY'],
+            comment: 'Real Prose Entry',
+            content: 'REAL_PROSE_LORE_TRIGGERED',
+            enabled: true,
+            constant: false,
+            position: 'before_char',
+            insertion_order: 20,
+          },
+        ],
+      });
+      const preset = parsePresetJson({
+        prompts: [
+          { identifier: 'main', name: 'Main', role: 'system', content: 'STATIC_SYS', enabled: true },
+          { identifier: 'worldInfoBefore', name: 'Lorebook Before', role: 'system', marker: true, enabled: true },
+          { identifier: 'chatHistory', name: 'Chat History', role: 'system', marker: true, enabled: true },
+          {
+            identifier: 'depth2-anchor',
+            name: 'Depth 2 Anchor',
+            role: 'system',
+            injection_position: 1,
+            injection_depth: 2,
+            injection_order: 100,
+            content: 'SPLICED_AT_DEPTH_2',
+            enabled: true,
+          },
+        ],
+        extensions: {
+          regex_scripts: [
+            {
+              id: 'strip-old-states',
+              scriptName: 'Strip Old Internal States',
+              findRegex: '/<internal_states>[\\s\\S]*?<\\/internal_states>/gi',
+              replaceString: '',
+              disabled: false,
+              placement: [2],
+              markdownOnly: false,
+              promptOnly: true,
+              minDepth: 1,
+            },
+          ],
+        },
+      });
+
+      storage.saveCard(card);
+      storage.savePreset(preset);
+      storage.saveLorebook(lorebook);
+      storage.saveConfig({
+        enabled: true,
+        directorMode: true,
+        writerCommitMode: 'plain_text_stop_hook',
+        activeCardId: card.id,
+        activePresetId: preset.id,
+        activeLorebookIds: [lorebook.id],
+      });
+
+      const storyKey = card.id;
+      storyLog.appendTurn(storyKey, {
+        userMessage: 'Earlier user turn mentioning REAL_PROSE_KEY.',
+        narrative: 'Earlier AI prose.\n<internal_states>GHOST_NPC_NAME was here</internal_states>',
+      });
+
+      const shared = storage.getSession('default');
+      shared.pendingDirectorInput = 'My latest action.';
+      shared.pendingDirectorInputAt = Date.now();
+      storage.saveSession(shared);
+
+      const hookOut = handleSessionStart(
+        { conversationId: 'conv-writer-clean', rootConversationId: 'conv-root', lastUserInput: 'Continue.' },
+        storage,
+      );
+      const childSession = storage.getSession('conv-writer-clean');
+      expect(childSession.isWriterSubagent).toBe(true);
+
+      const injected = (hookOut.injectSteps ?? []).map((s) => s.systemMessage.systemMessage).join('\n');
+      // Zero MCP / tool-call delivery leakage in plain_text_stop_hook mode
+      expect(injected).not.toContain('[Story Panel Delivery]');
+      expect(injected).not.toContain('call_mcp_tool');
+      expect(injected).not.toContain('story_commit_turn');
+      // Fenced <current_user_input>
+      expect(injected).toContain('<current_user_input>\n[Current Turn User Input]\nMy latest action.\n</current_user_input>');
+      // Depth 2 spliced BEFORE the last historical AI message (and AFTER the earlier user turn)!
+      const earlierUserIdx = injected.indexOf('Earlier user turn mentioning REAL_PROSE_KEY.');
+      const depth2Idx = injected.indexOf('SPLICED_AT_DEPTH_2');
+      const earlierAiIdx = injected.indexOf('Earlier AI prose.');
+      expect(earlierUserIdx).toBeGreaterThan(-1);
+      expect(depth2Idx).toBeGreaterThan(earlierUserIdx);
+      expect(earlierAiIdx).toBeGreaterThan(depth2Idx);
+      // Prompt-Only regex stripped <internal_states> BEFORE WI scan -> no ghost trigger, while real prose triggers!
+      expect(injected).not.toContain('SHOULD_NOT_GHOST_TRIGGER');
+      expect(injected).toContain('REAL_PROSE_LORE_TRIGGERED');
+
+      // Task 6.2: hooks.json PreToolUse matcher covers mcp_tavern-in-agy_.*
+      const hooksJson = JSON.parse(
+        fs.readFileSync(path.join(process.cwd(), 'plugin', 'hooks.json'), 'utf8'),
+      ) as { 'tavern-rp-context': { PreToolUse: Array<{ matcher: string }> } };
+      expect(hooksJson['tavern-rp-context'].PreToolUse[0].matcher).toContain('mcp_tavern-in-agy_.*');
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

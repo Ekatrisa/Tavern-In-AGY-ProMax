@@ -15,8 +15,9 @@ import {
 import { evaluateMacros } from '../core/macro-engine.js';
 import { resolveStackedLorebooks } from '../core/lorebook-engine.js';
 import { stripThinkingBlocks } from '../core/thinking-utils.js';
+import { stripScratchpadUpdateTags } from '../core/scratchpad-utils.js';
 import { hasEjsInAssets, initEjsSandbox } from '../core/ejs-engine.js';
-import { resolveRegexScripts } from '../core/regex-engine.js';
+import { applyRegexScripts, resolveRegexScripts } from '../core/regex-engine.js';
 import { StoryLogStore, resolveStoryKey, visibleTurnsForContext } from '../core/story-log.js';
 import {
   mergeChatAnalysisLorebooks,
@@ -240,6 +241,8 @@ export function handleSessionStart(
     }
     storage.saveSession(shared);
     session.isWriterSubagent = true;
+    // Persist isWriterSubagent immediately before assembleSessionStart() so hooks see it atomically
+    storage.saveSession(session);
   } else {
     const hasFreshStagedPrompts =
       Array.isArray(shared.stagedScriptPrompts) &&
@@ -325,24 +328,6 @@ export function handleSessionStart(
   } else {
     historyTurns = storyLog.readTurns(storyKeyForAnalysis);
   }
-  // Hidden messages (/hide) are excluded from World Info scanning as well as from AI context
-  const includeNames = config.worldInfoSettings?.includeNames !== false;
-  const wiScanWindow = Math.max(
-    12,
-    config.worldInfoSettings?.scanDepth ?? 5,
-    config.worldInfoSettings?.maxDepth ?? 0,
-  );
-  const visHist = visibleTurnsForContext(historyTurns);
-  for (const t of visHist.slice(-wiScanWindow)) {
-    if (t.userMessage) {
-      const speaker = t.userName || config.userName || 'User';
-      recentTurnTexts.push(includeNames ? `${speaker}: ${t.userMessage}` : t.userMessage);
-    }
-    if (!t.userOnly && t.narrative) {
-      const cleaned = stripThinkingBlocks(t.narrative);
-      recentTurnTexts.push(includeNames ? `${card.name}: ${cleaned}` : cleaned);
-    }
-  }
   // If replying directly to an existing trailing user-only turn (e.g. after `/del 1` or deleting an AI reply),
   // exclude that trailing user-only turn from historyBuilder so it is injected once cleanly via currentUserInput
   // (preserving exact Depth >= 1 / Depth 0 positioning and avoiding duplicate user messages).
@@ -353,6 +338,87 @@ export function handleSessionStart(
       (historyTurns[historyTurns.length - 1].userMessage ?? '').trim() === pendingDirectorInput.trim(),
   );
   const historyForBuilder = trailingUserTurnMatchesPending ? historyTurns.slice(0, -1) : historyTurns;
+
+  // Hidden messages (/hide) are excluded from World Info scanning as well as from AI context.
+  // Apply Prompt-Only regex scripts (respecting exact message depth) so stripped blocks like old
+  // `<internal_states>` do not ghost-trigger World Info entries.
+  const includeNames = config.worldInfoSettings?.includeNames !== false;
+  const wiScanWindow = Math.max(
+    12,
+    config.worldInfoSettings?.scanDepth ?? 5,
+    config.worldInfoSettings?.maxDepth ?? 0,
+  );
+  const visHist = visibleTurnsForContext(historyForBuilder);
+  const scanSlice = visHist.slice(-wiScanWindow);
+  let scanDepth = pendingDirectorInput ? 1 : 0;
+  const scannedRecentReversed: string[] = [];
+  for (let i = scanSlice.length - 1; i >= 0; i--) {
+    const t = scanSlice[i];
+    const macroCtx = {
+      char: card.name,
+      user: t.userName || config.userName || 'User',
+      persona: config.userPersona,
+      scenario: card.scenario,
+      vars: { ...(session.variables ?? {}) },
+      statData: session.statData,
+    };
+    if (!t.userOnly && t.narrative) {
+      const aiDepth = scanDepth++;
+      const baseAi = stripScratchpadUpdateTags(stripThinkingBlocks(t.narrative));
+      const cleaned =
+        activeRegexScripts.length > 0
+          ? applyRegexScripts(baseAi, activeRegexScripts, {
+              placement: 2,
+              target: 'prompt',
+              depth: aiDepth,
+              macroCtx,
+            })
+          : baseAi;
+      if (cleaned.trim()) {
+        scannedRecentReversed.push(includeNames ? `${card.name}: ${cleaned}` : cleaned);
+      }
+    }
+    if (t.userMessage) {
+      const userDepth = scanDepth++;
+      const speaker = t.userName || config.userName || 'User';
+      const cleanedUser =
+        activeRegexScripts.length > 0
+          ? applyRegexScripts(t.userMessage, activeRegexScripts, {
+              placement: 1,
+              target: 'prompt',
+              depth: userDepth,
+              macroCtx,
+            })
+          : t.userMessage;
+      if (cleanedUser.trim()) {
+        scannedRecentReversed.push(includeNames ? `${speaker}: ${cleanedUser}` : cleanedUser);
+      }
+    }
+  }
+  scannedRecentReversed.reverse();
+  recentTurnTexts.push(...scannedRecentReversed);
+  if (pendingDirectorInput) {
+    const speaker = config.userName || 'User';
+    const cleanedPending =
+      activeRegexScripts.length > 0
+        ? applyRegexScripts(pendingDirectorInput, activeRegexScripts, {
+            placement: 1,
+            target: 'prompt',
+            depth: 0,
+            macroCtx: {
+              char: card.name,
+              user: speaker,
+              persona: config.userPersona,
+              scenario: card.scenario,
+              vars: { ...(session.variables ?? {}) },
+              statData: session.statData,
+            },
+          })
+        : pendingDirectorInput;
+    if (cleanedPending.trim()) {
+      recentTurnTexts.push(includeNames ? `${speaker}: ${cleanedPending}` : cleanedPending);
+    }
+  }
 
   const initialHistoryDepth = pendingDirectorInput ? 1 : 0;
   const historyBuilder: HistoryBuilder | undefined =
@@ -372,9 +438,6 @@ export function handleSessionStart(
             activeRegexScripts,
           )
       : undefined;
-  if (pendingDirectorInput && !trailingUserTurnMatchesPending) {
-    recentTurnTexts.push(pendingDirectorInput);
-  }
 
   const chatAnalysisLorebook = analyzerEnabled
     ? storage.getChatAnalysisLorebook(storyKeyForAnalysis)

@@ -1,4 +1,5 @@
 import type { ConnectionProfile, GeminiServiceTier, ThinkingLevel } from '../core/types.js';
+import type { PromptPostProcessingMode } from '../core/chat-completion.js';
 import type {
   ChatCompletionMessage,
   StructuredChatCompletionPayload,
@@ -39,6 +40,8 @@ export interface ProfileGenerationRequest {
   onDelta?: (delta: ProfileStreamDelta) => void;
   /** Optional external AbortSignal (e.g. user clicked Stop during streaming) */
   abortSignal?: AbortSignal;
+  /** Prompt post-processing mode for OpenAI-compatible providers ('semi' | 'strict' | 'none'; default 'semi') */
+  promptPostProcessing?: PromptPostProcessingMode;
   timeoutMs?: number;
 }
 
@@ -322,10 +325,13 @@ export function buildGeminiStructuredContents(
   for (const msg of rawTurns) {
     const text = normalizePayloadText(msg.content).trim();
     if (!text) continue;
-    // Gemini `contents[]` strictly uses 'user' and 'model' roles (in-chat system blocks map to 'user')
+    // Gemini `contents[]` strictly uses 'user' and 'model' roles (in-chat system blocks map to 'user').
+    // Gemini natively supports consecutive `{ role: 'user' }` entries (matching SillyTavern's wire format),
+    // so keep each 'user' entry distinct (Depth-1 lore, player turn, Depth-0 directives stay cleanly separated)
+    // and only merge consecutive 'model' entries if adjacent.
     const geminiRole: 'user' | 'model' = msg.role === 'assistant' ? 'model' : 'user';
     const prev = contents[contents.length - 1];
-    if (prev && prev.role === geminiRole) {
+    if (geminiRole === 'model' && prev && prev.role === 'model') {
       prev.parts[0].text = `${prev.parts[0].text}\n\n${text}`;
     } else {
       contents.push({ role: geminiRole, parts: [{ text }] });
@@ -339,32 +345,127 @@ export function buildGeminiStructuredContents(
 
 /**
  * Converts a `StructuredChatCompletionPayload` into OpenAI-Compatible `messages[]`
- * (separate `role: "system"` messages when `squashSystemMessages` is OFF, or squashed
- * with clean `\n\n` when ON, followed by real `user`, `assistant`, and in-chat `@ Depth` messages).
+ * with SillyTavern-style Prompt Post-Processing (`semi` | `strict` | `none`, default `semi`):
+ * - Leading pre-history `system` prompts honor `squashSystemMessages` (or always squash in `strict`).
+ * - In `semi` and `strict` modes, mid-chat (`@ Depth >= 1`) and trailing (`@ Depth 0` / post-history)
+ *   `system` messages occurring after chat history starts are converted to `role: "user"`, so
+ *   open-source Jinja chat templates never hoist mid-chat system prompts or end on `role: "system"`.
+ * - In `semi` mode (default), consecutive `role: "user"` messages remain separate entries.
+ * - In `strict` mode, prepends `{ role: "user", content: "[Start Roleplay]" }` if history starts with
+ *   `assistant`, merges consecutive same-role entries for strict alternation, and fences the actual
+ *   latest player input with `<current_user_input>...</current_user_input>` when merging `user` turns.
  */
 export function buildOpenAiStructuredMessages(
   structured: StructuredChatCompletionPayload,
   appendUserPrompt?: string,
+  mode: PromptPostProcessingMode = 'semi',
 ): ChatCompletionMessage[] {
-  const combined: ChatCompletionMessage[] = [
-    ...structured.preHistoryMessages,
-    ...structured.messages,
+  // 1. Split leading pre-history `system` messages from everything after chat history begins
+  const leadingSystemTexts: string[] = [];
+  const remainingPre: ChatCompletionMessage[] = [];
+  let seenNonSystemPre = false;
+  for (const msg of structured.preHistoryMessages) {
+    const text = normalizePayloadText(msg.content).trim();
+    if (!text) continue;
+    if (!seenNonSystemPre && msg.role === 'system') {
+      leadingSystemTexts.push(text);
+    } else {
+      seenNonSystemPre = true;
+      remainingPre.push({ ...msg, content: text });
+    }
+  }
+
+  const out: ChatCompletionMessage[] = [];
+  if (leadingSystemTexts.length > 0) {
+    if (mode === 'strict' || structured.squashSystemMessages) {
+      out.push({ role: 'system', content: leadingSystemTexts.join('\n\n') });
+    } else {
+      for (const text of leadingSystemTexts) {
+        out.push({ role: 'system', content: text });
+      }
+    }
+  }
+
+  // 2. Collect post-prefix messages (any non-system pre-history + chat history / @ Depth / post-history tail)
+  const postPrefix: ChatCompletionMessage[] = [
+    ...remainingPre,
+    ...structured.messages
+      .map((m) => ({ ...m, content: normalizePayloadText(m.content).trim() }))
+      .filter((m) => m.content.length > 0),
     ...(appendUserPrompt?.trim()
       ? [{ role: 'user' as const, content: normalizePayloadText(appendUserPrompt).trim() }]
       : []),
   ];
 
-  const out: ChatCompletionMessage[] = [];
-  for (const msg of combined) {
-    const text = normalizePayloadText(msg.content).trim();
-    if (!text) continue;
-    const prev = out[out.length - 1];
-    if (structured.squashSystemMessages && msg.role === 'system' && prev && prev.role === 'system') {
-      prev.content = `${prev.content}\n\n${text}`;
+  if (mode === 'none') {
+    for (const msg of postPrefix) {
+      const prev = out[out.length - 1];
+      if (structured.squashSystemMessages && msg.role === 'system' && prev && prev.role === 'system') {
+        prev.content = `${prev.content}\n\n${msg.content}`;
+      } else {
+        out.push({ role: msg.role, content: msg.content });
+      }
+    }
+    if (out.length === 0) {
+      out.push({ role: 'user', content: 'Continue.' });
+    }
+    return out;
+  }
+
+  // In `semi` and `strict`, convert all mid-chat and trailing `system` prompts into `role: 'user'`
+  const converted: Array<{ role: 'user' | 'assistant'; content: string; isCurrentUserInput?: boolean }> =
+    postPrefix.map((msg) => ({
+      role: msg.role === 'assistant' ? 'assistant' : 'user',
+      content: msg.content,
+      ...(msg.isCurrentUserInput ? { isCurrentUserInput: true } : {}),
+    }));
+
+  if (mode === 'semi') {
+    for (const msg of converted) {
+      out.push({ role: msg.role, content: msg.content });
+    }
+    if (out.length === 0) {
+      out.push({ role: 'user', content: 'Continue.' });
+    }
+    return out;
+  }
+
+  // `strict` mode: enforce strict user/assistant alternation after leading system
+  if (converted.length > 0 && converted[0].role === 'assistant') {
+    converted.unshift({ role: 'user', content: '[Start Roleplay]' });
+  }
+
+  const wrapCurrentUser = (text: string): string =>
+    /<current_user_input\b/i.test(text) ? text : `<current_user_input>\n${text}\n</current_user_input>`;
+
+  // Group consecutive same-role entries so we know whether a `user` run is actually being merged
+  const runs: Array<{
+    role: 'user' | 'assistant';
+    items: Array<{ content: string; isCurrentUserInput?: boolean }>;
+  }> = [];
+  for (const msg of converted) {
+    const prevRun = runs[runs.length - 1];
+    if (prevRun && prevRun.role === msg.role) {
+      prevRun.items.push({ content: msg.content, isCurrentUserInput: msg.isCurrentUserInput });
     } else {
-      out.push({ role: msg.role, content: text });
+      runs.push({
+        role: msg.role,
+        items: [{ content: msg.content, isCurrentUserInput: msg.isCurrentUserInput }],
+      });
     }
   }
+
+  for (const run of runs) {
+    if (run.items.length === 1) {
+      out.push({ role: run.role, content: run.items[0].content });
+    } else {
+      const merged = run.items
+        .map((it) => (run.role === 'user' && it.isCurrentUserInput ? wrapCurrentUser(it.content) : it.content))
+        .join('\n\n');
+      out.push({ role: run.role, content: merged });
+    }
+  }
+
   if (out.length === 0) {
     out.push({ role: 'user', content: 'Continue.' });
   }
@@ -414,7 +515,7 @@ function normalizeOpenAiBaseUrl(raw?: string): string {
   return trimmed;
 }
 
-function buildGeminiThinkingConfig(
+export function buildGeminiThinkingConfig(
   modelId: string,
   level?: ThinkingLevel,
   includeThoughts = true,
@@ -426,12 +527,12 @@ function buildGeminiThinkingConfig(
     return undefined;
   }
   if (!level) {
-    if (includeThoughts && /gemini-(?:2\.5|3)/i.test(modelId)) {
+    if (includeThoughts && /gemini-(?:2\.5|[3-9]|\d{2,})/i.test(modelId)) {
       return { includeThoughts: true };
     }
     return undefined;
   }
-  if (/gemini-3/i.test(modelId)) {
+  if (/gemini-(?:[3-9]|\d{2,})/i.test(modelId)) {
     const mapped = level === 'low' ? 'LOW' : level === 'medium' ? 'MEDIUM' : 'HIGH';
     return { thinkingLevel: mapped, includeThoughts };
   }
@@ -1126,8 +1227,10 @@ export async function generateWithProfile(
     headers.Authorization = `Bearer ${profile.apiKey.trim()}`;
   }
 
+  const postProcessingMode: PromptPostProcessingMode =
+    req.promptPostProcessing ?? profile.promptPostProcessing ?? 'semi';
   const messages: ChatCompletionMessage[] = req.structuredPayload
-    ? buildOpenAiStructuredMessages(req.structuredPayload, req.appendUserPrompt)
+    ? buildOpenAiStructuredMessages(req.structuredPayload, req.appendUserPrompt, postProcessingMode)
     : [
         ...(req.systemPrompt.trim() ? [{ role: 'system' as const, content: req.systemPrompt }] : []),
         { role: 'user' as const, content: req.userPrompt },

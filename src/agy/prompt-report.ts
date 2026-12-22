@@ -9,10 +9,11 @@ import { hasEjsInAssets, initEjsSandbox, renderEjsTemplate } from '../core/ejs-e
 import { evaluateMacros, type MacroContext } from '../core/macro-engine.js';
 import { groupOutletEntries, resolveStackedLorebooks, scanLorebooks } from '../core/lorebook-engine.js';
 import { SYSTEM_MARKER_MAP } from '../core/preset-parser.js';
-import { resolveRegexScripts } from '../core/regex-engine.js';
+import { applyRegexScripts, resolveRegexScripts } from '../core/regex-engine.js';
 import { buildMessageIdMap } from '../core/message-ids.js';
 import { StoryLogStore, resolveStoryKey, visibleTurnsForContext } from '../core/story-log.js';
 import { stripThinkingBlocks } from '../core/thinking-utils.js';
+import { stripScratchpadUpdateTags } from '../core/scratchpad-utils.js';
 import { estimateTokens } from '../core/tokenizer.js';
 import { mergeChatAnalysisLorebooks, resolveActiveOpeningGreeting } from '../core/analyzer-engine.js';
 import { loadActiveTableDbLorebook } from './table-db-runner.js';
@@ -122,22 +123,78 @@ export async function assembleDirectGenerationBundle(
     wiSettings?.maxDepth ?? 0,
     ...(effectiveLorebooks.map((b) => b.scanDepth || 4)),
   );
+  const pendingInput = opts.pendingInput?.trim();
   const recentTurnTexts: string[] = [];
   const visTurns = visibleTurnsForContext(turns);
   const scanSlice = maxRecentWindow >= visTurns.length ? visTurns : visTurns.slice(-maxRecentWindow);
-  for (const t of scanSlice) {
-    if (t.userMessage) {
-      const speaker = t.userName || config.userName || 'User';
-      recentTurnTexts.push(includeNames ? `${speaker}: ${t.userMessage}` : t.userMessage);
-    }
+  let scanDepth = pendingInput ? 1 : 0;
+  const scannedRecentReversed: string[] = [];
+  for (let i = scanSlice.length - 1; i >= 0; i--) {
+    const t = scanSlice[i];
+    const macroCtx = {
+      char: card.name,
+      user: t.userName || config.userName || 'User',
+      persona: config.userPersona,
+      scenario: card.scenario,
+      vars: { ...session.variables },
+      statData: session.statData,
+    };
     if (!t.userOnly && t.narrative) {
-      const cleaned = stripThinkingBlocks(t.narrative);
-      recentTurnTexts.push(includeNames ? `${card.name}: ${cleaned}` : cleaned);
+      const aiDepth = scanDepth++;
+      const baseAi = stripScratchpadUpdateTags(stripThinkingBlocks(t.narrative));
+      const cleaned =
+        activeRegexScripts.length > 0
+          ? applyRegexScripts(baseAi, activeRegexScripts, {
+              placement: 2,
+              target: 'prompt',
+              depth: aiDepth,
+              macroCtx,
+            })
+          : baseAi;
+      if (cleaned.trim()) {
+        scannedRecentReversed.push(includeNames ? `${card.name}: ${cleaned}` : cleaned);
+      }
+    }
+    if (t.userMessage) {
+      const userDepth = scanDepth++;
+      const speaker = t.userName || config.userName || 'User';
+      const cleanedUser =
+        activeRegexScripts.length > 0
+          ? applyRegexScripts(t.userMessage, activeRegexScripts, {
+              placement: 1,
+              target: 'prompt',
+              depth: userDepth,
+              macroCtx,
+            })
+          : t.userMessage;
+      if (cleanedUser.trim()) {
+        scannedRecentReversed.push(includeNames ? `${speaker}: ${cleanedUser}` : cleanedUser);
+      }
     }
   }
-  const pendingInput = opts.pendingInput?.trim();
+  scannedRecentReversed.reverse();
+  recentTurnTexts.push(...scannedRecentReversed);
   if (pendingInput) {
-    recentTurnTexts.push(includeNames ? `${config.userName || 'User'}: ${pendingInput}` : pendingInput);
+    const speaker = config.userName || 'User';
+    const cleanedPending =
+      activeRegexScripts.length > 0
+        ? applyRegexScripts(pendingInput, activeRegexScripts, {
+            placement: 1,
+            target: 'prompt',
+            depth: 0,
+            macroCtx: {
+              char: card.name,
+              user: speaker,
+              persona: config.userPersona,
+              scenario: card.scenario,
+              vars: { ...session.variables },
+              statData: session.statData,
+            },
+          })
+        : pendingInput;
+    if (cleanedPending.trim()) {
+      recentTurnTexts.push(includeNames ? `${speaker}: ${cleanedPending}` : cleanedPending);
+    }
   }
 
   const userName = config.userName || 'User';

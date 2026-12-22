@@ -1,6 +1,6 @@
 ---
 name: story-writer-enhanced-web
-description: "Enhanced isolated interactive fiction & roleplay writer with web search enabled (search_web only)."
+description: "Enhanced interactive fiction narrator and game master with web lookup."
 mainAgent: false
 subagent: true
 excludeDefaultComponents: true

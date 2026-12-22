@@ -1366,6 +1366,8 @@ export interface ConnectionProfile {
   sendThoughtSignatures?: boolean;
   /** Google AI Studio / Vertex AI service tier (`standard` | `flex` | `priority`) */
   serviceTier?: GeminiServiceTier;
+  /** Prompt post-processing mode for OpenAI-compatible endpoints (`semi` | `strict` | `none`; default `semi`) */
+  promptPostProcessing?: 'semi' | 'strict' | 'none';
   /** Optional custom JSON or YAML `key: value` fields deep-merged into outgoing request body */
   extraBody?: string;
   /** Comma-separated list of keys to strip from outgoing request body (top-level and nested) */

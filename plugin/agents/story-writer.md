@@ -1,6 +1,6 @@
 ---
 name: story-writer
-description: "Pure blank-slate interactive fiction & roleplay writer (zero tools, zero default harness components)."
+description: "Interactive fiction narrator and game master."
 mainAgent: false
 subagent: true
 excludeDefaultComponents: true

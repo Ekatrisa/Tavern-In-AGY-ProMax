@@ -143,6 +143,8 @@ export function formatCompactState(state: LiveCharacterState, charName: string):
 export interface ChatCompletionMessage {
   role: 'system' | 'user' | 'assistant';
   content: string;
+  /** Internal marker flagging the actual latest player message (used in OpenAI `strict` post-processing to fence merged user turns) */
+  isCurrentUserInput?: boolean;
 }
 
 export interface StructuredChatCompletionPayload {
@@ -738,6 +740,36 @@ export function assembleSessionStart(params: {
     .filter((b) => b.depth <= 0)
     .sort(compareInChatDepthBlocks);
 
+  // Optional AI Lore Notebook deep-canon reference cache rules:
+  // Placed inside static pre-history system instructions (never at the post-<narrative_seed> recency tail).
+  const notebookSelfUpdateInstruction =
+    notebookCfg.enabled && notebookCfg.allowAiSelfUpdates
+      ? [
+          '[AI Lore Notebook — Deep-Canon Reference Cache]',
+          cc.enableWebSearch
+            ? 'You maintain an optional deep-canon reference cache using `<scratchpad_update>...</scratchpad_update>` at the very end of your reply. Use it strictly for deep-canon franchise lore not already covered in World Info—late-volume canon revelations, character backstories and core motivations, world cosmology, power mechanics, or web-search findings—so you do not need to re-research them on later turns. When an upcoming volume, arc, ability, or canon timeline needs verification, search the relevant volume or arc broadly once and record a concise reference sheet.'
+            : 'You maintain an optional deep-canon reference cache using `<scratchpad_update>...</scratchpad_update>` at the very end of your reply. Use it strictly for deep-canon franchise lore not already covered in World Info—late-volume canon revelations, character backstories and core motivations, world cosmology, and power mechanics—so you do not need to re-excavate them on later turns.',
+          'Do NOT store turn-by-turn scene recaps, active plot threads, character locations, or ongoing GM state tracking here; keep all scene and state tracking strictly inside `<internal_states>` / `GM\'S NOTEBOOK`.',
+          cc.enableWebSearch
+            ? `Keep the notebook concise (around ${notebookCfg.targetTokenBudget} tokens max) and prune obsolete canon entries once the story moves past them. Omit \`<scratchpad_update>\` on routine turns unless caching genuinely new deep-canon or web-search reference facts or pruning outdated canon notes.`
+            : `Keep the notebook concise (around ${notebookCfg.targetTokenBudget} tokens max) and prune obsolete canon entries once the story moves past them. Omit \`<scratchpad_update>\` on routine turns unless caching genuinely new deep-canon reference facts or pruning outdated canon notes.`,
+        ].join('\n')
+      : '';
+  if (notebookSelfUpdateInstruction) {
+    parts.push(notebookSelfUpdateInstruction);
+    preHistorySegments.push({
+      role: 'system',
+      label: 'AI Lore Notebook Reference Rules',
+      category: 'system_preset',
+      subCategory: 'systemContract',
+      tokens: estimateTokens(notebookSelfUpdateInstruction),
+      content: notebookSelfUpdateInstruction,
+    });
+  }
+
+  // Snapshot pre-history static parts count so flat history splicing can cleanly weave Depth >= 1 blocks
+  const preParts = [...parts];
+
   // 1. Opening Scene (#0) + Prior Story History (turns up to second-to-last message)
   let renderedGreetingText = '';
   if (selectedGreeting && !greetingHidden) {
@@ -786,19 +818,26 @@ export function assembleSessionStart(params: {
     parts.push(`[Director Plot Guidance]\n${plotPlanText.trim()}`);
   }
 
-  // 3. [Current Turn User Input] — strictly BEFORE Depth=0 injections and Post-History Instructions
-  if (processedCurrentUserInput) {
-    parts.push(`[Current Turn User Input]\n${processedCurrentUserInput}`);
+  // 3. Fenced [Current Turn User Input] — strictly BEFORE Depth=0 injections and Post-History Instructions
+  const fencedCurrentUserInput = processedCurrentUserInput
+    ? `<current_user_input>\n[Current Turn User Input]\n${processedCurrentUserInput}\n</current_user_input>`
+    : '';
+  if (fencedCurrentUserInput) {
+    parts.push(fencedCurrentUserInput);
   }
 
   // 4. Depth = 0 In-Chat injections (World Info @D0 + Preset @D0), sorted by Role (user -> assistant -> system) + order asc
+  const postParts: string[] = [];
   if (postUserDepthBlocks.length > 0) {
-    parts.push(postUserDepthBlocks.map((b) => b.text).join('\n'));
+    const joinedD0 = postUserDepthBlocks.map((b) => b.text).join('\n');
+    parts.push(joinedD0);
+    postParts.push(joinedD0);
   }
 
   // 5. Relative blocks below `chatHistory` (Post-History Instructions / JB / Assistant Prefill) — true tail anchor
   if (deferredTrailingPostHistory) {
     parts.push(deferredTrailingPostHistory);
+    postParts.push(deferredTrailingPostHistory);
   }
 
   // Optional Memory Plugin contract: instruct the model to append a concise ~200-char <memory_summary>
@@ -808,22 +847,7 @@ export function assembleSessionStart(params: {
   session.memoryContractInjected = Boolean(memoryContract);
   if (memoryContract) {
     parts.push(memoryContract);
-  }
-
-  // Optional KV-cache-disciplined AI Lore Notebook self-curation instructions (placed AFTER Chat History)
-  const notebookSelfUpdateInstruction =
-    notebookCfg.enabled && notebookCfg.allowAiSelfUpdates
-      ? [
-          `[AI Lore Notebook Self-Curation · Target Budget ~${notebookCfg.targetTokenBudget} tokens]`,
-          cc.enableWebSearch
-            ? '1. Broad-Once Search Caching: Web Search is ON. If an active or upcoming volume, arc, character ability, or canon timeline feels uncertain in your pretraining memory, search the WHOLE volume/arc broadly ONCE (avoiding repeated micro-searches) and write a dense cheat-sheet of your own knowledge gaps into `<scratchpad_update>...complete updated notebook...</scratchpad_update>` at the very end of your reply.'
-            : '1. Canon & Continuity Scratchpad: Use `<scratchpad_update>...complete updated notebook...</scratchpad_update>` at the very end of your reply only when recording essential arc facts, foreshadowing, or offscreen continuity notes that are not already covered by World Info.',
-          '2. Active Pruning: Prune or compress notebook entries once those events have entered recent Chat History or the story has moved on to the next volume/arc, staying within the target token budget.',
-          '3. STRICT KV-CACHE DISCIPLINE: Leave the notebook completely untouched on 90%+ of routine turns—ONLY emit `<scratchpad_update>` when caching new broad search findings or performing milestone arc cleanup. The tag is automatically saved and stripped from your visible chat reply.',
-        ].join('\n')
-      : '';
-  if (notebookSelfUpdateInstruction) {
-    parts.push(notebookSelfUpdateInstruction);
+    postParts.push(memoryContract);
   }
 
   const usePlainTextStopDelivery =
@@ -874,12 +898,94 @@ export function assembleSessionStart(params: {
     .filter((p) => p.trim().length > 0)
     .join('\n\n');
   const historyBudget = Math.max(0, effectiveContextSize - estimateTokens(nonHistoryText));
+  const resolvedHistoryItems: HistoryItemSnapshot[] = historyItemsBuilder
+    ? historyItemsBuilder(historyBudget, { namesBehavior: cc.namesBehavior })
+    : [];
   const historyText = (
-    historyBuilder
+    !historyItemsBuilder && historyBuilder
       ? historyBuilder(historyBudget, { namesBehavior: cc.namesBehavior })
-      : (resumedStoryBlock ?? '')
+      : !historyItemsBuilder
+        ? (resumedStoryBlock ?? '')
+        : ''
   ).trim();
-  const finalParts = parts.map((p) => (p === HISTORY_PLACEHOLDER ? historyText : p));
+
+  // When structured `historyItemsBuilder` is available (story-writer & direct API paths),
+  // splice Depth >= 1 injections at their exact relative depths inside the flattened history
+  // (matching `chatCompletion`) instead of dumping all Depth >= 1 blocks in one clump at the end.
+  let finalParts: string[];
+  if (historyItemsBuilder) {
+    const flatChatBlocks: string[] = [];
+    const hasGreetingInItems = resolvedHistoryItems.some((it) => it.messageId === 0);
+    if (renderedGreetingText.trim() && !hasGreetingInItems) {
+      flatChatBlocks.push(
+        `[Turn #0 · Opening Scene (${card.name}) — Already Shown to ${ctx.user}; Continue Directly From Here]\n${renderedGreetingText}`,
+      );
+    }
+    for (const item of resolvedHistoryItems) {
+      const cleaned = normalizePayloadText(item.content).trim();
+      if (!cleaned) continue;
+      if (item.messageId === 0) {
+        flatChatBlocks.push(
+          `[Turn #0 · Opening Scene (${card.name}) — Already Shown to ${ctx.user}; Continue Directly From Here]\n${cleaned}`,
+        );
+      } else {
+        const speaker = item.role === 'user' ? userName : card.name;
+        if (cc.namesBehavior === -1) {
+          flatChatBlocks.push(`### Message #${item.messageId} [${item.role}]\n${cleaned}`);
+        } else if (cc.namesBehavior === 2) {
+          flatChatBlocks.push(`### Message #${item.messageId} [${item.role}]\n${speaker}: ${cleaned}`);
+        } else {
+          flatChatBlocks.push(`### Message #${item.messageId} (${speaker})\n${cleaned}`);
+        }
+      }
+    }
+    if (fencedCurrentUserInput) {
+      flatChatBlocks.push(fencedCurrentUserInput);
+    }
+
+    const flatDepthMap = new Map<number, string[]>();
+    const pushFlatDepth = (depth: number, text: string) => {
+      const trimmed = text.trim();
+      if (!trimmed) return;
+      const d = Math.max(0, Math.floor(depth));
+      const list = flatDepthMap.get(d) ?? [];
+      list.push(trimmed);
+      flatDepthMap.set(d, list);
+    };
+    const flatPreUserDepth = fencedCurrentUserInput ? 1 : 0;
+    if (fallbackNotebookBlock) pushFlatDepth(flatPreUserDepth, fallbackNotebookBlock);
+    for (const blk of preUserDepthBlocks) pushFlatDepth(blk.depth, blk.text);
+    if (compactState) pushFlatDepth(flatPreUserDepth, compactState);
+    if (authorsNoteBlock) pushFlatDepth(flatPreUserDepth, `[Author's Note]\n${authorsNoteBlock}`);
+    if (plotPlanText && plotPlanText.trim()) {
+      pushFlatDepth(flatPreUserDepth, `[Director Plot Guidance]\n${plotPlanText.trim()}`);
+    }
+
+    const wovenHistory: string[] = [];
+    const totalFlatLen = flatChatBlocks.length;
+    const highFlatDepths = Array.from(flatDepthMap.keys())
+      .filter((d) => d > totalFlatLen)
+      .sort((a, b) => b - a);
+    for (let idx = 0; idx <= totalFlatLen; idx++) {
+      if (idx === 0) {
+        for (const hd of highFlatDepths) {
+          for (const t of flatDepthMap.get(hd) ?? []) wovenHistory.push(t);
+        }
+      }
+      const targetDepth = totalFlatLen - idx;
+      if (targetDepth > 0) {
+        for (const t of flatDepthMap.get(targetDepth) ?? []) wovenHistory.push(t);
+      }
+      if (idx < totalFlatLen) {
+        wovenHistory.push(flatChatBlocks[idx]);
+      }
+    }
+    for (const t of flatDepthMap.get(0) ?? []) wovenHistory.push(t);
+
+    finalParts = [...preParts, ...wovenHistory, ...postParts];
+  } else {
+    finalParts = parts.map((p) => (p === HISTORY_PLACEHOLDER ? historyText : p));
+  }
 
   const assembledContent = finalParts.filter((p) => p.trim().length > 0).join('\n\n');
   const filteredContent = filterSensitiveWordsToBopomofo(
@@ -894,7 +1000,9 @@ export function assembleSessionStart(params: {
       .join('\n\n'),
   );
 
-  const historyTokens = (historyText ? estimateTokens(historyText) : 0) + (renderedGreetingText ? estimateTokens(renderedGreetingText) : 0);
+  const historyTokens = historyItemsBuilder
+    ? resolvedHistoryItems.reduce((sum, x) => sum + x.tokens, 0)
+    : (historyText ? estimateTokens(historyText) : 0) + (renderedGreetingText ? estimateTokens(renderedGreetingText) : 0);
   const outletTokens: Record<string, number> = {};
   for (const [name, text] of Object.entries(ctx.outlets ?? {})) outletTokens[name] = estimateTokens(text);
   const embeddedBookId = card.embeddedLorebook?.id;
@@ -953,10 +1061,6 @@ export function assembleSessionStart(params: {
     });
   }
   snapshotSegments.push(...preHistorySegments);
-
-  const resolvedHistoryItems: HistoryItemSnapshot[] = historyItemsBuilder
-    ? historyItemsBuilder(historyBudget, { namesBehavior: cc.namesBehavior })
-    : [];
 
   if (historyItemsBuilder) {
     for (const item of resolvedHistoryItems) {
@@ -1081,17 +1185,6 @@ export function assembleSessionStart(params: {
   }
   snapshotSegments.push(...trailingPostSegments);
 
-  if (notebookSelfUpdateInstruction) {
-    snapshotSegments.push({
-      role: 'system',
-      label: 'AI Lore Notebook Curation Rules',
-      category: 'system_preset',
-      subCategory: 'systemContract',
-      tokens: estimateTokens(notebookSelfUpdateInstruction),
-      content: notebookSelfUpdateInstruction,
-    });
-  }
-
   if (memoryContract) {
     snapshotSegments.push({
       role: 'system',
@@ -1185,6 +1278,7 @@ export function assembleSessionStart(params: {
       chatBaseMessages.push({
         role: 'user',
         content: cc.namesBehavior === 2 ? `${userName}: ${userContent}` : userContent,
+        isCurrentUserInput: true,
       });
     }
   }
@@ -1261,9 +1355,6 @@ export function assembleSessionStart(params: {
   }
   if (memoryContract) {
     structuredMessages.push({ role: 'system', content: normalizePayloadText(memoryContract) });
-  }
-  if (notebookSelfUpdateInstruction) {
-    structuredMessages.push({ role: 'system', content: normalizePayloadText(notebookSelfUpdateInstruction) });
   }
   if (bopomofoHint) {
     structuredMessages.push({ role: 'system', content: normalizePayloadText(bopomofoHint) });
