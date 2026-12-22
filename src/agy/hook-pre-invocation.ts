@@ -623,11 +623,17 @@ export function handlePreInvocation(
     } else {
       historyTurns = loadedTurns ?? storyLog.readTurns(storyKey);
     }
+    const lastPreTurn = historyTurns.length > 0 ? historyTurns[historyTurns.length - 1] : undefined;
+    const historyForPreBuilder =
+      lastPreTurn?.userOnly &&
+      (lastPreTurn.userMessage ?? '').trim() === lastUserInput.trim()
+        ? historyTurns.slice(0, -1)
+        : historyTurns;
     const historyBuilder: HistoryBuilder | undefined =
-      historyTurns.length > 0
+      historyForPreBuilder.length > 0
         ? (budgetTokens, opts) =>
             storyLog.formatForForkResume(
-              historyTurns,
+              historyForPreBuilder,
               card.name,
               config.legacyUserName || config.userName || 'User',
               {

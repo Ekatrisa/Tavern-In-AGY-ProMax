@@ -3024,6 +3024,7 @@ const chatCompletionPatchSchema = {
   minP: z.number().min(0).max(1).optional(),
   reasoningEffort: z.string().max(40).optional(),
   enableWebSearch: z.boolean().optional(),
+  promptPostProcessing: z.enum(['semi', 'strict', 'none']).optional(),
 };
 
 registerAppAction(
@@ -3672,8 +3673,10 @@ const connectionProfileInputSchema = z.object({
   baseUrl: z.string().max(1000).optional(),
   modelId: z.string().max(300).optional(),
   thinkingLevel: z.enum(['off', 'low', 'medium', 'high']).optional(),
+  reasoningEffort: z.enum(['minimal', 'low', 'medium', 'high', 'xhigh']).optional(),
   sendThoughtSignatures: z.boolean().optional(),
   serviceTier: z.enum(['standard', 'flex', 'priority']).optional(),
+  promptPostProcessing: z.enum(['semi', 'strict', 'none']).optional(),
   extraBody: z.string().max(40_000).optional(),
   excludeBodyKeys: z.string().max(4_000).optional(),
 });
@@ -3761,9 +3764,20 @@ registerAppAction(
     if (target.type === 'antigravity_native') {
       throw new Error('Antigravity Native uses the host chat window; select an external or local profile for direct generation.');
     }
+    const priorTurnsForPrompt = isTrailingReply ? allTurnsNow.slice(0, -1) : allTurnsNow;
+    // Persist the submitted user message immediately (`userOnly: true`) BEFORE calling the external API
+    // so timeouts, 429/503 errors, or cancellations never lose the user's message.
+    if (!isTrailingReply) {
+      storyLog.appendTurn(storyKeyNow, {
+        userMessage: trimmed,
+        userName: configNow.userName || 'User',
+        narrative: '',
+        userOnly: true,
+      });
+    }
     const assembled = await assembleDirectGenerationBundle(storage, storyLog, {
       pendingInput: trimmed,
-      ...(isTrailingReply ? { overrideTurns: allTurnsNow.slice(0, -1) } : {}),
+      overrideTurns: priorTurnsForPrompt,
       omitDeliveryBlock: true,
     });
     if (!assembled) {
@@ -3775,6 +3789,7 @@ registerAppAction(
       systemPrompt: assembled.bundle.systemMessage,
       userPrompt: trimmed,
       structuredPayload: assembled.bundle.chatCompletion,
+      promptPostProcessing: target.promptPostProcessing ?? cc.promptPostProcessing ?? 'semi',
       maxTokens: cc.maxResponseTokens,
       temperature: cc.temperature,
       topP: cc.topP,
@@ -3888,9 +3903,20 @@ registerAppAction(
     if (target.type === 'antigravity_native') {
       throw new Error('Antigravity Native uses the host chat window; select an external or local profile for streaming.');
     }
+    const priorTurnsForPrompt = isTrailingReply ? allTurnsNow.slice(0, -1) : allTurnsNow;
+    // SillyTavern-style immediate user turn persistence: write the user's message to storage
+    // (`userOnly: true`) BEFORE starting external SSE generation so Cancel/Abort/429/503/timeout never loses it.
+    if (!isTrailingReply) {
+      storyLog.appendTurn(storyKeyNow, {
+        userMessage: trimmed,
+        userName: configNow.userName || 'User',
+        narrative: '',
+        userOnly: true,
+      });
+    }
     const assembled = await assembleDirectGenerationBundle(storage, storyLog, {
       pendingInput: trimmed,
-      ...(isTrailingReply ? { overrideTurns: allTurnsNow.slice(0, -1) } : {}),
+      overrideTurns: priorTurnsForPrompt,
       omitDeliveryBlock: true,
     });
     if (!assembled) {
@@ -3920,6 +3946,7 @@ registerAppAction(
           systemPrompt: assembled.bundle.systemMessage,
           userPrompt: trimmed,
           structuredPayload: assembled.bundle.chatCompletion,
+          promptPostProcessing: target.promptPostProcessing ?? cc.promptPostProcessing ?? 'semi',
           maxTokens: cc.maxResponseTokens,
           temperature: cc.temperature,
           topP: cc.topP,
@@ -4003,6 +4030,8 @@ registerAppAction(
         profileName: target.name,
         modelId: target.modelId || '',
         streaming: cc.streaming !== false,
+        userPersisted: true,
+        bootstrap: buildBootstrapPayload(),
       },
     };
   },
@@ -4814,8 +4843,10 @@ registerAppAction(
             baseUrl: z.string().max(1000).optional(),
             modelId: z.string().max(300).optional(),
             thinkingLevel: z.enum(['off', 'low', 'medium', 'high']).optional(),
+            reasoningEffort: z.enum(['minimal', 'low', 'medium', 'high', 'xhigh']).optional(),
             sendThoughtSignatures: z.boolean().optional(),
             serviceTier: z.enum(['standard', 'flex', 'priority']).optional(),
+            promptPostProcessing: z.enum(['semi', 'strict', 'none']).optional(),
             extraBody: z.string().max(40_000).optional(),
             excludeBodyKeys: z.string().max(4_000).optional(),
           }),
@@ -5401,6 +5432,7 @@ registerAppAction(
       userPrompt: impersonatePrompt,
       structuredPayload: assembled.bundle.chatCompletion,
       appendUserPrompt: impersonatePrompt,
+      promptPostProcessing: target.promptPostProcessing ?? cc.promptPostProcessing ?? 'semi',
       maxTokens: Math.min(cc.maxResponseTokens || 1200, 1500),
       temperature: cc.temperature,
       topP: cc.topP,
@@ -5457,6 +5489,7 @@ registerAppAction(
         systemPrompt: assembled.bundle.systemMessage,
         userPrompt: trailingPrompt,
         structuredPayload: assembled.bundle.chatCompletion,
+        promptPostProcessing: target.promptPostProcessing ?? cc.promptPostProcessing ?? 'semi',
         maxTokens: cc.maxResponseTokens,
         temperature: cc.temperature,
         topP: cc.topP,
@@ -5512,6 +5545,7 @@ registerAppAction(
       userPrompt: continuePrompt,
       structuredPayload: assembled.bundle.chatCompletion,
       appendUserPrompt: continuePrompt,
+      promptPostProcessing: target.promptPostProcessing ?? cc.promptPostProcessing ?? 'semi',
       maxTokens: cc.maxResponseTokens,
       temperature: cc.temperature,
       topP: cc.topP,
@@ -6484,6 +6518,7 @@ registerAppAction(
       text: z.string().optional(),
       submissionId: z.string().uuid().optional(),
       promptsOnly: z.boolean().optional(),
+      persistUserTurn: z.boolean().optional(),
       source: z.enum(['ui', 'im']).optional(),
       imTarget: z.object({
         provider: z.enum(['telegram', 'feishu', 'discord', 'matrix']),
@@ -6502,10 +6537,11 @@ registerAppAction(
     },
     _meta: APP_ONLY_META,
   },
-  async ({ text, submissionId, promptsOnly, source, imTarget, injectedPrompts }) => {
+  async ({ text, submissionId, promptsOnly, persistUserTurn, source, imTarget, injectedPrompts }) => {
     const trimmed = (text ?? '').trim();
     const now = Date.now();
     const session = storage.getSession(DEFAULT_SESSION_ID);
+    let userPersisted = false;
     // Stage ONLY into stagedSidePaneInput (never pendingDirectorInput directly) so unbound / failed sends
     // can never hijack unrelated sessions or subagents; PreInvocation promotes it only after verifying rpModeActive.
     if (!promptsOnly) {
@@ -6514,6 +6550,24 @@ registerAppAction(
       session.stagedSubmissionId = trimmed ? submissionId : undefined;
       session.lastTurnSource = source ?? 'ui';
       session.lastTurnImTarget = source === 'im' ? imTarget : undefined;
+      if (persistUserTurn && trimmed) {
+        const cfgNow = storage.getConfig();
+        const storyKeyNow = getActiveStoryKey(cfgNow);
+        const existingTurns = storyLog.readTurns(storyKeyNow);
+        const lastExisting = existingTurns.length > 0 ? existingTurns[existingTurns.length - 1] : undefined;
+        const alreadyTrailing = Boolean(
+          lastExisting?.userOnly && (lastExisting.userMessage ?? '').trim() === trimmed,
+        );
+        if (!alreadyTrailing) {
+          storyLog.appendTurn(storyKeyNow, {
+            userMessage: trimmed,
+            userName: cfgNow.userName || 'User',
+            narrative: '',
+            userOnly: true,
+          });
+        }
+        userPersisted = true;
+      }
     }
     const cleanedPrompts = (injectedPrompts ?? []).filter((p) => p && typeof p.content === 'string' && p.content.trim().length > 0);
     session.stagedScriptPrompts = cleanedPrompts.length > 0 ? cleanedPrompts : undefined;
@@ -6521,7 +6575,12 @@ registerAppAction(
     storage.saveSession(session);
     return {
       content: [{ type: 'text', text: 'staged' }],
-      structuredContent: { ok: true, promptCount: cleanedPrompts.length },
+      structuredContent: {
+        ok: true,
+        promptCount: cleanedPrompts.length,
+        userPersisted,
+        ...(userPersisted ? { bootstrap: buildBootstrapPayload() } : {}),
+      },
     };
   },
 );

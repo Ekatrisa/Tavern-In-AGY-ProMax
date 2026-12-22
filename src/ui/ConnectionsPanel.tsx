@@ -4,8 +4,10 @@ import {
   type ConnectionBackendType,
   type ConnectionProfile,
   type GeminiServiceTier,
+  type OpenAiReasoningEffort,
   type ThinkingLevel,
 } from '../core/types';
+import type { PromptPostProcessingMode } from '../core/chat-completion';
 
 export interface ConnectionTestResponse {
   ok: boolean;
@@ -157,6 +159,8 @@ export function ConnectionsPanel({
       ...p,
       sendThoughtSignatures: p.sendThoughtSignatures === true,
       serviceTier: p.serviceTier ?? 'standard',
+      reasoningEffort: p.reasoningEffort,
+      promptPostProcessing: p.promptPostProcessing,
       extraBody: p.extraBody ?? '',
       excludeBodyKeys: p.excludeBodyKeys ?? '',
     });
@@ -243,8 +247,12 @@ export function ConnectionsPanel({
         name: editing.name.trim(),
         sendThoughtSignatures: editing.sendThoughtSignatures === true,
         ...(editing.type === 'google_ai_studio' || editing.type === 'vertex_ai'
-          ? { serviceTier: editing.serviceTier ?? 'standard' }
-          : { serviceTier: undefined }),
+          ? { serviceTier: editing.serviceTier ?? 'standard', reasoningEffort: undefined, promptPostProcessing: undefined }
+          : {
+              serviceTier: undefined,
+              reasoningEffort: editing.reasoningEffort || undefined,
+              promptPostProcessing: editing.promptPostProcessing || undefined,
+            }),
         extraBody: editing.extraBody?.trim() ? editing.extraBody : undefined,
         excludeBodyKeys: editing.excludeBodyKeys?.trim() ? editing.excludeBodyKeys.trim() : undefined,
       };
@@ -346,6 +354,12 @@ export function ConnectionsPanel({
                         : ''}
                       {(p.type === 'google_ai_studio' || p.type === 'vertex_ai') && p.thinkingLevel && p.thinkingLevel !== 'off'
                         ? ` · Think: ${p.thinkingLevel}`
+                        : ''}
+                      {p.type === 'openai_compatible' && p.reasoningEffort
+                        ? ` · Effort: ${p.reasoningEffort}`
+                        : ''}
+                      {p.type === 'openai_compatible' && p.promptPostProcessing
+                        ? ` · Post: ${p.promptPostProcessing}`
                         : ''}
                     </span>
                   </div>
@@ -474,6 +488,50 @@ export function ConnectionsPanel({
                     value={editing.apiKey ?? ''}
                     onChange={(e) => setEditing({ ...editing, apiKey: e.target.value })}
                   />
+                </label>
+                <label
+                  className="st-setting-field"
+                  title="Sends reasoning_effort only when explicitly set; Default/Auto omits the field so non-reasoning servers never reject unknown parameters."
+                >
+                  <span>Reasoning / Thinking Effort</span>
+                  <select
+                    className="input"
+                    value={editing.reasoningEffort ?? ''}
+                    onChange={(e) =>
+                      setEditing({
+                        ...editing,
+                        reasoningEffort: (e.target.value || undefined) as OpenAiReasoningEffort | undefined,
+                      })
+                    }
+                  >
+                    <option value="">Default / Auto (Omit)</option>
+                    <option value="minimal">Minimal</option>
+                    <option value="low">Low</option>
+                    <option value="medium">Medium</option>
+                    <option value="high">High</option>
+                    <option value="xhigh">XHigh</option>
+                  </select>
+                </label>
+                <label
+                  className="st-setting-field"
+                  title="Override Preset Prompt Post-Processing for this OpenAI-compatible connection (semi avoids mid-chat/trailing system; strict enforces alternating user/assistant)."
+                >
+                  <span>Prompt Post-Processing</span>
+                  <select
+                    className="input"
+                    value={editing.promptPostProcessing ?? ''}
+                    onChange={(e) =>
+                      setEditing({
+                        ...editing,
+                        promptPostProcessing: (e.target.value || undefined) as PromptPostProcessingMode | undefined,
+                      })
+                    }
+                  >
+                    <option value="">Inherit Preset</option>
+                    <option value="semi">Semi-strict (no mid-chat/trailing system)</option>
+                    <option value="strict">Strict (alternating roles + fenced user input)</option>
+                    <option value="none">None (raw roles)</option>
+                  </select>
                 </label>
               </>
             )}

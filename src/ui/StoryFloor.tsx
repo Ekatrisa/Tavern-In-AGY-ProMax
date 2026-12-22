@@ -9,10 +9,10 @@ type StoryFloorProps = ComponentProps<typeof FloorRenderer> & {
 
 const emptySnapshot: Snapshot = {};
 
-export function StoryFloor({ turnId, loadSnapshot, ...floor }: StoryFloorProps) {
+export const StoryFloor = React.memo(function StoryFloor({ turnId, loadSnapshot, ...floor }: StoryFloorProps) {
   if (floor.depth === 0) return <FloorRenderer {...floor} />;
   return <HistoricalFloor key={turnId} {...floor} turnId={turnId} loadSnapshot={loadSnapshot} />;
-}
+});
 
 function HistoricalFloor({ turnId, loadSnapshot, ...floor }: StoryFloorProps) {
   const [expanded, setExpanded] = useState(false);

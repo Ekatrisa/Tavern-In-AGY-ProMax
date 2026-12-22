@@ -85,7 +85,19 @@ export async function assembleDirectGenerationBundle(
     }
   }
 
-  const turns = opts.overrideTurns ?? storyLog.readTurns(storyKey);
+  const rawTurns = opts.overrideTurns ?? storyLog.readTurns(storyKey);
+  const pendingInputTrimmed = opts.pendingInput?.trim() ?? '';
+  const lastRawTurn = rawTurns.length > 0 ? rawTurns[rawTurns.length - 1] : undefined;
+  // Deduplicate active trailing `userOnly` turn: pass strictly prior turns in historyTurns
+  // whenever `pendingInput` matches the trailing `userOnly` turn (never duplicating it).
+  const turns =
+    !opts.overrideTurns &&
+    pendingInputTrimmed &&
+    lastRawTurn?.userOnly &&
+    ((lastRawTurn.userMessage ?? '').trim() === pendingInputTrimmed ||
+      (!(lastRawTurn.userMessage ?? '').trim() && pendingInputTrimmed === 'Continue.'))
+      ? rawTurns.slice(0, -1)
+      : rawTurns;
   const shared = storage.getSession('default');
   const session = {
     ...shared,

@@ -5,7 +5,9 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   assembleChatCompletionMessages,
   assembleSessionStart,
+  splitIntoInjectChunks,
 } from '../src/core/prompt-assembler.js';
+import { assembleDirectGenerationBundle } from '../src/agy/prompt-report.js';
 import { resolveChatCompletionSettings } from '../src/core/chat-completion.js';
 import { handlePreToolUse } from '../src/agy/hook-pre-tool-use.js';
 import { commitStoryTurn } from '../src/agy/commit-turn.js';
@@ -2410,6 +2412,174 @@ describe('SillyTavern Chat Completion workflow', () => {
         fs.readFileSync(path.join(process.cwd(), 'plugin', 'hooks.json'), 'utf8'),
       ) as { 'tavern-rp-context': { PreToolUse: Array<{ matcher: string }> } };
       expect(hooksJson['tavern-rp-context'].PreToolUse[0].matcher).toContain('mcp_tavern-in-agy_.*');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('persists userOnly turns across cancel/error without losing swipes, deduplicates trailing userOnly turns, formats unnumbered flat turns & clean chunk boundaries, and serializes OpenAI reasoning_effort + promptPostProcessing', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-ux-stream-fixes-'));
+    try {
+      const storage = new TavernStorage(tmpDir);
+      const storyLog = new StoryLogStore(tmpDir);
+      const card = {
+        ...makeBaseCard(),
+        id: 'card-ux-fixes',
+        name: 'Mara',
+        firstMessage: 'UNIQUE_OPENING_GREETING_SHOULD_HIDE',
+      };
+      const preset = parsePresetJson({
+        prompts: [
+          { identifier: 'main', name: 'Main', role: 'system', content: 'STATIC_SYS', enabled: true },
+          { identifier: 'chatHistory', name: 'Chat History', role: 'system', marker: true, enabled: true },
+        ],
+      });
+      storage.saveCard(card);
+      storage.savePreset(preset);
+      storage.saveConfig({
+        enabled: true,
+        directorMode: true,
+        writerCommitMode: 'plain_text_stop_hook',
+        activeCardId: card.id,
+        activePresetId: preset.id,
+        hiddenGreetings: { [card.id]: true },
+      });
+
+      // 1) Task 1: Immediate userOnly persistence survives pruneEmptyAssistantStubs & attaches reply without duplicating turn
+      storyLog.appendTurn(card.id, { userMessage: 'First turn.', narrative: 'First reply.' });
+      storyLog.appendTurn(card.id, { userMessage: 'UNIQUE_RETRY_USER_INPUT', narrative: '', userOnly: true });
+      storyLog.pruneEmptyAssistantStubs(card.id);
+      expect(storyLog.readTurns(card.id).length).toBe(2);
+      expect(storyLog.readTurns(card.id)[1].userOnly).toBe(true);
+
+      // 2) Task 2 & Task 3: assembleDirectGenerationBundle & handleSessionStart deduplicate trailing userOnly turn,
+      //    omit hidden Turn #0, and emit clean unnumbered <user_turn> / <assistant_turn> blocks!
+      const directBundle = await assembleDirectGenerationBundle(storage, storyLog, {
+        pendingInput: 'UNIQUE_RETRY_USER_INPUT',
+        omitDeliveryBlock: true,
+      });
+      expect(directBundle).not.toBeNull();
+      const flatDirect = directBundle!.bundle.systemMessage;
+      // Appears ONCE in <current_user_input>, NEVER duplicated in prior history!
+      expect(flatDirect.split('UNIQUE_RETRY_USER_INPUT').length - 1).toBe(1);
+      expect(directBundle!.bundle.chatCompletion.messages.filter((m) => m.content.includes('UNIQUE_RETRY_USER_INPUT')).length).toBe(1);
+      // Hidden greeting omitted and zero raw ### Turn / [Turn #0 headers
+      expect(flatDirect).not.toContain('UNIQUE_OPENING_GREETING_SHOULD_HIDE');
+      expect(flatDirect).not.toMatch(/###\s*(?:Turn|Message)\b|\[Turn #0/i);
+      expect(flatDirect).toContain('<user_turn>\nFirst turn.\n</user_turn>');
+      expect(flatDirect).toContain('<assistant_turn>\nFirst reply.\n</assistant_turn>');
+      expect(flatDirect).toContain('<current_user_input>\n[Current Turn User Input]\nUNIQUE_RETRY_USER_INPUT\n</current_user_input>');
+
+      const shared = storage.getSession('default');
+      shared.pendingDirectorInput = 'UNIQUE_RETRY_USER_INPUT';
+      shared.pendingDirectorInputAt = Date.now();
+      storage.saveSession(shared);
+      const hookOut = handleSessionStart(
+        { conversationId: 'conv-writer-dedup', rootConversationId: 'conv-root', lastUserInput: 'Continue.' },
+        storage,
+      );
+      const hookInjected = (hookOut.injectSteps ?? []).map((s) => s.systemMessage.systemMessage).join('\n\n');
+      expect(hookInjected.split('UNIQUE_RETRY_USER_INPUT').length - 1).toBe(1);
+      expect(hookInjected).not.toContain('UNIQUE_OPENING_GREETING_SHOULD_HIDE');
+      expect(hookInjected).toContain('<user_turn>\nFirst turn.\n</user_turn>');
+      expect(hookInjected).toContain('<assistant_turn>\nFirst reply.\n</assistant_turn>');
+
+      // Completing the trailing userOnly turn attaches narrative onto Turn #2 without duplicating it
+      const commitRes = await commitStoryTurn(
+        { userMessage: 'UNIQUE_RETRY_USER_INPUT', narrative: 'Second reply v1.' },
+        storage,
+        storyLog,
+      );
+      expect(commitRes.ok).toBe(true);
+      const afterCommit = storyLog.readTurns(card.id);
+      expect(afterCommit.length).toBe(2);
+      expect(afterCommit[1].userOnly).toBeUndefined();
+      expect(afterCommit[1].narrative).toBe('Second reply v1.');
+
+      // Swipe regeneration with immediate userOnly persistence preserves stashed swipes!
+      storyLog.rollbackToTurn(card.id, afterCommit[1].turnId, false, { keepAsSwipe: true });
+      storyLog.appendTurn(card.id, { userMessage: 'UNIQUE_RETRY_USER_INPUT', narrative: '', userOnly: true });
+      expect(storyLog.hasPendingSwipe(card.id)).toBe(true);
+      const swipedTurn = storyLog.appendTurn(card.id, {
+        userMessage: 'UNIQUE_RETRY_USER_INPUT',
+        narrative: 'Second reply v2.',
+      });
+      expect(swipedTurn.swipes?.map((s) => s.narrative)).toEqual(['Second reply v1.', 'Second reply v2.']);
+      expect(swipedTurn.swipeId).toBe(1);
+
+      // Cancel during swipe regeneration restores stashed swipes cleanly over the trailing userOnly turn
+      storyLog.rollbackToTurn(card.id, swipedTurn.turnId, false, { keepAsSwipe: true });
+      storyLog.appendTurn(card.id, { userMessage: 'UNIQUE_RETRY_USER_INPUT', narrative: '', userOnly: true });
+      const restored = storyLog.restorePendingSwipe(card.id);
+      expect(restored.length).toBe(2);
+      expect(restored[1].swipes?.length).toBe(2);
+      expect(restored[1].narrative).toBe('Second reply v2.');
+
+      // 3) Task 3.3: splitIntoInjectChunks splits cleanly on </assistant_turn> / </user_turn> boundaries
+      const turnA = `<user_turn>\n${'A'.repeat(180)}\n</user_turn>`;
+      const turnB = `<assistant_turn>\n${'B'.repeat(180)}\n</assistant_turn>`;
+      const turnC = `<user_turn>\n${'C'.repeat(180)}\n</user_turn>`;
+      const chunks = splitIntoInjectChunks([turnA, turnB, turnC].join('\n\n'), 260);
+      expect(chunks).toEqual([turnA, turnB, turnC]);
+
+      // 4) Tasks 6 & 7: OpenAI-compatible `reasoning_effort` (included when set, omitted when Default/Auto) + `promptPostProcessing`
+      const sentBodies: Array<Record<string, unknown>> = [];
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (_url: unknown, init?: { body?: string }) => {
+          sentBodies.push(init?.body ? (JSON.parse(init.body) as Record<string, unknown>) : {});
+          return new Response(
+            JSON.stringify({
+              model: 'deepseek-r1-local',
+              choices: [{ message: { reasoning_content: 'Deep thought.', content: 'Final answer.' } }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }),
+      );
+      try {
+        // Explicit reasoningEffort + strict post-processing
+        const resWithEffort = await generateWithProfile(
+          {
+            id: 'oa-effort',
+            name: 'Local Reasoning',
+            type: 'openai_compatible',
+            baseUrl: 'http://localhost:1234/v1',
+            modelId: 'deepseek-r1-local',
+            reasoningEffort: 'high',
+            promptPostProcessing: 'strict',
+          },
+          {
+            systemPrompt: '',
+            userPrompt: 'UNIQUE_RETRY_USER_INPUT',
+            structuredPayload: directBundle!.bundle.chatCompletion,
+            includeThoughts: true,
+          },
+        );
+        expect(sentBodies[0].reasoning_effort).toBe('high');
+        expect(resWithEffort.thought).toBe('Deep thought.');
+        expect(resWithEffort.text).toBe('Final answer.');
+
+        // Default/Auto (undefined reasoningEffort): MUST omit reasoning_effort completely!
+        await generateWithProfile(
+          {
+            id: 'oa-default',
+            name: 'Local Default',
+            type: 'openai_compatible',
+            baseUrl: 'http://localhost:1234/v1',
+            modelId: 'llama-3-8b',
+          },
+          {
+            systemPrompt: '',
+            userPrompt: 'UNIQUE_RETRY_USER_INPUT',
+            structuredPayload: directBundle!.bundle.chatCompletion,
+            includeThoughts: false,
+          },
+        );
+        expect('reasoning_effort' in sentBodies[1]).toBe(false);
+      } finally {
+        vi.unstubAllGlobals();
+      }
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

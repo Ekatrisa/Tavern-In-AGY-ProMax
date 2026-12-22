@@ -328,14 +328,15 @@ export function handleSessionStart(
   } else {
     historyTurns = storyLog.readTurns(storyKeyForAnalysis);
   }
-  // If replying directly to an existing trailing user-only turn (e.g. after `/del 1` or deleting an AI reply),
-  // exclude that trailing user-only turn from historyBuilder so it is injected once cleanly via currentUserInput
-  // (preserving exact Depth >= 1 / Depth 0 positioning and avoiding duplicate user messages).
+  // If replying directly to an existing trailing user-only turn (e.g. immediate user persistence,
+  // `/del 1`, or swipe regeneration), exclude that trailing user-only turn from historyForBuilder
+  // so it is injected once cleanly via currentUserInput without duplicating the player's dialogue.
+  const lastHistTurn = historyTurns.length > 0 ? historyTurns[historyTurns.length - 1] : undefined;
   const trailingUserTurnMatchesPending = Boolean(
     pendingDirectorInput &&
-      historyTurns.length > 0 &&
-      historyTurns[historyTurns.length - 1].userOnly &&
-      (historyTurns[historyTurns.length - 1].userMessage ?? '').trim() === pendingDirectorInput.trim(),
+      lastHistTurn?.userOnly &&
+      ((lastHistTurn.userMessage ?? '').trim() === pendingDirectorInput.trim() ||
+        (!(lastHistTurn.userMessage ?? '').trim() && pendingDirectorInput.trim() === 'Continue.')),
   );
   const historyForBuilder = trailingUserTurnMatchesPending ? historyTurns.slice(0, -1) : historyTurns;
 

@@ -6,6 +6,7 @@ import {
   NAMES_BEHAVIOR,
   type ChatCompletionSettings,
   type NamesBehavior,
+  type PromptPostProcessingMode,
 } from '../core/chat-completion';
 import { formatTokenCount } from '../core/tokenizer';
 import type { ActiveWorldInfoItem } from '../core/types';
@@ -318,6 +319,25 @@ export function PresetSettingsPanel({
             <option value={NAMES_BEHAVIOR.DEFAULT}>Default</option>
             <option value={NAMES_BEHAVIOR.COMPLETION}>Completion Object</option>
             <option value={NAMES_BEHAVIOR.CONTENT}>Message Content (Name: ...)</option>
+          </select>
+        </label>
+        <label
+          className="st-setting-inline"
+          title="SillyTavern Prompt Post-Processing for OpenAI-compatible & open-source Jinja chat templates (DeepSeek, Qwen, Llama, GLM, Mistral, LM Studio, OpenRouter)"
+        >
+          <span>Prompt Post-Processing</span>
+          <select
+            className="input"
+            style={{ width: 'auto', padding: '3px 6px', fontSize: 11.5 }}
+            disabled={busy}
+            value={settings.promptPostProcessing ?? 'semi'}
+            onChange={(e) =>
+              onUpdate({ promptPostProcessing: e.target.value as PromptPostProcessingMode })
+            }
+          >
+            <option value="semi">Semi-strict (default — no mid-chat/trailing system)</option>
+            <option value="strict">Strict (alternating roles + fenced user input)</option>
+            <option value="none">None (raw roles)</option>
           </select>
         </label>
       </div>

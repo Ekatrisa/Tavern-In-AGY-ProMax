@@ -335,8 +335,9 @@ export class StoryLogStore {
       index: existing.length + 1,
       createdAt: new Date().toISOString(),
     };
-    // SillyTavern swipes: a reply regenerated for the same message joins the stashed alternatives
-    const stash = this.takeSwipeStash(storyKey);
+    // SillyTavern swipes: a reply regenerated for the same message joins the stashed alternatives.
+    // Never consume the swipe stash when persisting a `userOnly: true` turn (before the AI reply arrives).
+    const stash = !turn.userOnly ? this.takeSwipeStash(storyKey) : null;
     if (
       stash &&
       !turn.userOnly &&
@@ -671,7 +672,14 @@ export class StoryLogStore {
   restorePendingSwipe(storyKey: string): StoryTurn[] {
     const stash = this.takeSwipeStash(storyKey);
     const turns = this.readTurns(storyKey);
-    if (!stash || stash.index !== turns.length + 1 || stash.swipes.length === 0) return turns;
+    if (!stash || stash.swipes.length === 0) return turns;
+    const lastTurn = turns.length > 0 ? turns[turns.length - 1] : undefined;
+    const replacesTrailingUserOnly = Boolean(
+      lastTurn?.userOnly &&
+        stash.index === lastTurn.index &&
+        (stash.userMessage ?? '').trim() === (lastTurn.userMessage ?? '').trim(),
+    );
+    if (!replacesTrailingUserOnly && stash.index !== turns.length + 1) return turns;
     const last = stash.swipes.length - 1;
     const base: StoryTurn = {
       turnId: `turn-${Date.now()}-${stash.index}`,
@@ -684,8 +692,8 @@ export class StoryLogStore {
     if (stash.userMessage) base.userMessage = stash.userMessage;
     if (stash.hidden) base.hidden = true;
     if (stash.userHidden) base.userHidden = true;
-    const restored = applySwipe(base, last);
-    const next = [...turns, restored];
+    const restored = applySwipeList(base, stash.swipes, last);
+    const next = replacesTrailingUserOnly ? [...turns.slice(0, -1), restored] : [...turns, restored];
     this.rewrite(storyKey, next);
     return next;
   }
@@ -1263,6 +1271,7 @@ export class StoryLogStore {
     let usedTokens = 0;
     let usedBytes = 0;
     let msgDepth = Math.max(0, Math.floor(opts.initialDepth ?? 0));
+    let trimmedByBudget = false;
 
     for (let i = visibleAnnotated.length - 1; i >= 0; i--) {
       const { turn: t, userId, aiId } = visibleAnnotated[i];
@@ -1327,6 +1336,7 @@ export class StoryLogStore {
         selectedTurnItems.length > 0 &&
         (usedTokens + blockTokens > maxContextTokens || usedBytes + blockBytes > maxContextBytes)
       ) {
+        trimmedByBudget = true;
         break;
       }
       selectedTurnItems.push(turnItems);
@@ -1336,7 +1346,7 @@ export class StoryLogStore {
 
     selectedTurnItems.reverse();
     const out: Array<{ name: string; role: 'user' | 'assistant'; messageId: number; tokens: number; content: string }> = [];
-    if (opts.hasOpening && !opts.greetingHidden && opts.openingText?.trim()) {
+    if (!trimmedByBudget && opts.hasOpening && !opts.greetingHidden && opts.openingText?.trim()) {
       const cleanOpening = normalizePayloadText(opts.openingText);
       const openingPromptText =
         regexScripts.length > 0
@@ -1349,13 +1359,20 @@ export class StoryLogStore {
               }),
             )
           : cleanOpening;
-      out.push({
-        name: 'chatHistory-0',
-        role: 'assistant',
-        messageId: 0,
-        tokens: estimateContextTokens(openingPromptText),
-        content: openingPromptText,
-      });
+      const openingTokens = estimateContextTokens(openingPromptText);
+      const openingBytes = Buffer.byteLength(openingPromptText, 'utf8');
+      if (
+        selectedTurnItems.length === 0 ||
+        (usedTokens + openingTokens <= maxContextTokens && usedBytes + openingBytes <= maxContextBytes)
+      ) {
+        out.push({
+          name: 'chatHistory-0',
+          role: 'assistant',
+          messageId: 0,
+          tokens: openingTokens,
+          content: openingPromptText,
+        });
+      }
     }
     let seq = out.length;
     for (const group of selectedTurnItems) {

@@ -93,6 +93,7 @@ body {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overflow-anchor: none;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -1491,6 +1492,30 @@ body {
 .user-bubble-body {
   white-space: pre-wrap;
   word-break: break-word;
+  color: var(--prose-text-color);
+  line-height: 1.55;
+}
+
+.user-bubble-body p {
+  margin: 0 0 0.45em;
+}
+
+.user-bubble-body p:last-child {
+  margin-bottom: 0;
+}
+
+.user-bubble-body q {
+  quotes: none;
+  color: var(--prose-dialogue-color);
+}
+
+.user-bubble-body em {
+  color: var(--prose-thought-color);
+  font-style: var(--prose-thought-style);
+}
+
+.user-bubble-body .st-single-quote {
+  color: var(--prose-single-quote-color);
 }
 
 /* World Info Strategy Dots (Constant Blue / Keyword Green / Disabled Grey) */

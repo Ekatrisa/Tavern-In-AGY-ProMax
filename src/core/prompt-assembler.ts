@@ -69,8 +69,6 @@ export function splitIntoInjectChunks(text: string, maxBytes = 20480): string[] 
   }
 
   const chunks: string[] = [];
-  // First split by major section separators or paragraphs
-  const paragraphs = trimmed.split(/(\n\n---\n\n|\n\n)/);
   let current = '';
 
   const pushCurrent = () => {
@@ -79,7 +77,20 @@ export function splitIntoInjectChunks(text: string, maxBytes = 20480): string[] 
     current = '';
   };
 
-  const appendOversizedPiece = (piece: string) => {
+  const appendOversizedLine = (line: string) => {
+    let buf = '';
+    for (const ch of line) {
+      if (Buffer.byteLength(buf + ch, 'utf8') > maxBytes) {
+        if (buf.trim()) chunks.push(buf.trim());
+        buf = ch;
+      } else {
+        buf += ch;
+      }
+    }
+    current = buf;
+  };
+
+  const appendOversizedParagraph = (piece: string) => {
     const lines = piece.split('\n');
     for (const line of lines) {
       const candidate = current ? `${current}\n${line}` : line;
@@ -90,33 +101,62 @@ export function splitIntoInjectChunks(text: string, maxBytes = 20480): string[] 
       if (current) pushCurrent();
       if (Buffer.byteLength(line, 'utf8') <= maxBytes) {
         current = line;
-        continue;
+      } else {
+        appendOversizedLine(line);
       }
-      // Hard fallback: split very long single line safely along UTF-16 code points
-      let buf = '';
-      for (const ch of line) {
-        if (Buffer.byteLength(buf + ch, 'utf8') > maxBytes) {
-          if (buf.trim()) chunks.push(buf.trim());
-          buf = ch;
-        } else {
-          buf += ch;
-        }
-      }
-      current = buf;
     }
   };
 
-  for (const part of paragraphs) {
-    if (!part) continue;
-    const candidate = current + part;
+  const appendBlock = (block: string) => {
+    const cleanBlock = block.trim();
+    if (!cleanBlock) return;
+    const candidate = current ? `${current}\n\n${cleanBlock}` : cleanBlock;
     if (Buffer.byteLength(candidate, 'utf8') <= maxBytes) {
       current = candidate;
+      return;
+    }
+    if (current.trim()) pushCurrent();
+    if (Buffer.byteLength(cleanBlock, 'utf8') <= maxBytes) {
+      current = cleanBlock;
+      return;
+    }
+    // Single block exceeds maxBytes: split along paragraph boundaries (\n\n) before falling back to lines
+    const paragraphs = cleanBlock.split(/\n\n---\n\n|\n\n/);
+    if (paragraphs.length > 1) {
+      for (const para of paragraphs) {
+        const p = para.trim();
+        if (!p) continue;
+        const nextCand = current ? `${current}\n\n${p}` : p;
+        if (Buffer.byteLength(nextCand, 'utf8') <= maxBytes) {
+          current = nextCand;
+        } else {
+          if (current.trim()) pushCurrent();
+          if (Buffer.byteLength(p, 'utf8') <= maxBytes) {
+            current = p;
+          } else {
+            appendOversizedParagraph(p);
+          }
+        }
+      }
+      return;
+    }
+    appendOversizedParagraph(cleanBlock);
+  };
+
+  // Prefer splitting strictly on atomic turn boundaries (`<user_turn>...</user_turn>`,
+  // `<assistant_turn>...</assistant_turn>`, `<current_user_input>...</current_user_input>`)
+  // so chunks never slice mid-turn or mid-tag unless a single turn alone exceeds `maxBytes`.
+  const turnTokens = trimmed.split(
+    /(<(?:user_turn|assistant_turn|current_user_input)>[\s\S]*?<\/(?:user_turn|assistant_turn|current_user_input)>)/g,
+  );
+  for (const token of turnTokens) {
+    if (!token || !token.trim()) continue;
+    if (/^<(?:user_turn|assistant_turn|current_user_input)>/.test(token)) {
+      appendBlock(token);
     } else {
-      if (current.trim()) pushCurrent();
-      if (Buffer.byteLength(part, 'utf8') <= maxBytes) {
-        current = part.trimStart();
-      } else {
-        appendOversizedPiece(part.trim());
+      const subBlocks = token.split(/\n\n---\n\n|\n\n/);
+      for (const sub of subBlocks) {
+        appendBlock(sub);
       }
     }
   }
@@ -771,12 +811,16 @@ export function assembleSessionStart(params: {
   const preParts = [...parts];
 
   // 1. Opening Scene (#0) + Prior Story History (turns up to second-to-last message)
+  // Gate `card.first_mes` using the exact same visibility/hidden check as `chatCompletion.messages`
+  // and wrap in unnumbered `<assistant_turn>` without raw `[Turn #0 ...]` headers.
   let renderedGreetingText = '';
   if (selectedGreeting && !greetingHidden) {
     renderedGreetingText = renderText(selectedGreeting);
-    parts.push(
-      `[Turn #0 · Opening Scene (${card.name}) — Already Shown to ${ctx.user}; Continue Directly From Here]\n${renderedGreetingText}`,
-    );
+    if (!historyItemsBuilder) {
+      const greetingBody =
+        cc.namesBehavior === 2 ? `${card.name}: ${renderedGreetingText}` : renderedGreetingText;
+      parts.push(`<assistant_turn>\n${greetingBody}\n</assistant_turn>`);
+    }
   }
 
   // Chat history placeholder — filled after every other block is known so it fits the token budget
@@ -911,33 +955,22 @@ export function assembleSessionStart(params: {
 
   // When structured `historyItemsBuilder` is available (story-writer & direct API paths),
   // splice Depth >= 1 injections at their exact relative depths inside the flattened history
-  // (matching `chatCompletion`) instead of dumping all Depth >= 1 blocks in one clump at the end.
+  // (matching `chatCompletion`) using clean unnumbered `<user_turn>` / `<assistant_turn>` blocks.
+  // Opening greeting `#0` is gated strictly by `resolvedHistoryItems` (hidden or budget-trimmed
+  // openings are never injected).
   let finalParts: string[];
   if (historyItemsBuilder) {
     const flatChatBlocks: string[] = [];
-    const hasGreetingInItems = resolvedHistoryItems.some((it) => it.messageId === 0);
-    if (renderedGreetingText.trim() && !hasGreetingInItems) {
-      flatChatBlocks.push(
-        `[Turn #0 · Opening Scene (${card.name}) — Already Shown to ${ctx.user}; Continue Directly From Here]\n${renderedGreetingText}`,
-      );
-    }
     for (const item of resolvedHistoryItems) {
       const cleaned = normalizePayloadText(item.content).trim();
       if (!cleaned) continue;
-      if (item.messageId === 0) {
-        flatChatBlocks.push(
-          `[Turn #0 · Opening Scene (${card.name}) — Already Shown to ${ctx.user}; Continue Directly From Here]\n${cleaned}`,
-        );
-      } else {
-        const speaker = item.role === 'user' ? userName : card.name;
-        if (cc.namesBehavior === -1) {
-          flatChatBlocks.push(`### Message #${item.messageId} [${item.role}]\n${cleaned}`);
-        } else if (cc.namesBehavior === 2) {
-          flatChatBlocks.push(`### Message #${item.messageId} [${item.role}]\n${speaker}: ${cleaned}`);
-        } else {
-          flatChatBlocks.push(`### Message #${item.messageId} (${speaker})\n${cleaned}`);
-        }
-      }
+      const speaker = item.role === 'user' ? userName : card.name;
+      const body = cc.namesBehavior === 2 ? `${speaker}: ${cleaned}` : cleaned;
+      flatChatBlocks.push(
+        item.role === 'user'
+          ? `<user_turn>\n${body}\n</user_turn>`
+          : `<assistant_turn>\n${body}\n</assistant_turn>`,
+      );
     }
     if (fencedCurrentUserInput) {
       flatChatBlocks.push(fencedCurrentUserInput);

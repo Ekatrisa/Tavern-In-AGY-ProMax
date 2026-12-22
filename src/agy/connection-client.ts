@@ -1246,6 +1246,12 @@ export async function generateWithProfile(
   if (typeof req.topP === 'number') body.top_p = req.topP;
   if (typeof req.frequencyPenalty === 'number') body.frequency_penalty = req.frequencyPenalty;
   if (typeof req.presencePenalty === 'number') body.presence_penalty = req.presencePenalty;
+  const effectiveReasoningEffort =
+    profile.reasoningEffort ||
+    (profile.thinkingLevel && profile.thinkingLevel !== 'off' ? profile.thinkingLevel : undefined);
+  if (effectiveReasoningEffort) {
+    body.reasoning_effort = effectiveReasoningEffort;
+  }
 
   const parsedExtra = parseExtraBody(profile.extraBody);
   if (Object.keys(parsedExtra).length > 0) {

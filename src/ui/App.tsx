@@ -83,6 +83,7 @@ import { buildChatRows, type ChatRowTarget } from './chat-rows';
 import {
   ensureHostJQuery,
   isProseBeautifierScript,
+  proseTextToStMesHtml,
   type SandboxMessageMutator,
   type SandboxMessageOp,
   type SandboxMessageResult,
@@ -405,6 +406,11 @@ const MAX_SCOPED_VARS_JSON_CHARS = 256_000;
 /** Warn once per bucket so a per-tick writer cannot flood the console. */
 const scopedOversizeWarned = new Set<string>();
 
+const UserBubbleProse = React.memo(function UserBubbleProse({ text }: { text: string }) {
+  const html = useMemo(() => proseTextToStMesHtml(text, true), [text]);
+  return <div className="user-bubble-body" dangerouslySetInnerHTML={{ __html: html }} />;
+});
+
 export function AppView() {
   const appRef = useRef<App | null>(null);
   const floorStatCacheRef = useRef<Map<string, Map<string, Record<string, unknown>>>>(new Map());
@@ -478,6 +484,8 @@ export function AppView() {
   const [hasUnreadLatest, setHasUnreadLatest] = useState(false);
   const chatStreamRef = useRef<HTMLDivElement | null>(null);
   const isNearBottomRef = useRef<boolean>(true);
+  const pinBottomAfterCommitRef = useRef<boolean>(false);
+  const pendingUserPersistedRef = useRef<boolean>(false);
   const prevLastTurnIdRef = useRef<string | null>(null);
   const [personaRefresh, setPersonaRefresh] = useState(0);
   const requestPersonas = useCallback(async (change?: UserPersonaChange, revision?: string) => {
@@ -525,7 +533,7 @@ export function AppView() {
   const [loadingEarlier, setLoadingEarlier] = useState(false);
   const historyRequest = useRef<symbol | null>(null);
   const [showSavedOpening, setShowSavedOpening] = useState(false);
-  const [composerText, setComposerText] = useState<string>('');
+  const [hasComposerText, setHasComposerText] = useState<boolean>(false);
   const [pendingSend, setPendingSend] = useState<string | null>(null);
   const [activeStream, setActiveStream] = useState<{
     streamId: string;
@@ -534,6 +542,7 @@ export function AppView() {
     prose: string;
     thought: string;
     originalText: string;
+    userPersisted?: boolean;
     startedAt: number;
   } | null>(null);
   const sendingRef = useRef<boolean>(false);
@@ -829,10 +838,30 @@ export function AppView() {
     setShowSavedOpening(false);
   }, [data?.config.activeCardId, data?.activeChatSlot]);
 
-  // Keep composerTextRef synced and bridge native `input` events dispatched by preset option widgets
-  useEffect(() => {
-    composerTextRef.current = composerText;
-  }, [composerText]);
+  // Auto-resize slim 1-line composer textarea smoothly up to 140px
+  const autoResizeComposer = useCallback((el?: HTMLTextAreaElement | null) => {
+    const target = el ?? composerRef.current;
+    if (!target) return;
+    target.style.height = '34px';
+    const next = Math.min(140, Math.max(34, target.scrollHeight));
+    target.style.height = `${next}px`;
+  }, []);
+
+  // Isolated imperative composer setter: updates DOM & ref directly and ONLY triggers an App
+  // state update when empty <-> non-empty flips (0 re-renders per keystroke in long chats).
+  const setComposerValue = useCallback(
+    (next: string) => {
+      composerTextRef.current = next;
+      const el = composerRef.current;
+      if (el && el.value !== next) {
+        el.value = next;
+      }
+      autoResizeComposer(el);
+      const nonEmpty = next.trim().length > 0;
+      setHasComposerText((prev) => (prev === nonEmpty ? prev : nonEmpty));
+    },
+    [autoResizeComposer],
+  );
 
   useEffect(() => {
     ensureHostJQuery();
@@ -841,9 +870,15 @@ export function AppView() {
   useEffect(() => {
     const el = composerRef.current;
     if (!el) return;
+    if (el.value !== composerTextRef.current) {
+      el.value = composerTextRef.current;
+      autoResizeComposer(el);
+    }
     const onNativeInput = () => {
       composerTextRef.current = el.value;
-      setComposerText(el.value);
+      const nonEmpty = el.value.trim().length > 0;
+      setHasComposerText((prev) => (prev === nonEmpty ? prev : nonEmpty));
+      autoResizeComposer(el);
     };
     el.addEventListener('input', onNativeInput);
     el.addEventListener('change', onNativeInput);
@@ -851,7 +886,7 @@ export function AppView() {
       el.removeEventListener('input', onNativeInput);
       el.removeEventListener('change', onNativeInput);
     };
-  }, [tab, Boolean(data)]);
+  }, [tab, Boolean(data), autoResizeComposer]);
 
   // Reset pagination when switching active card or chat slot
   useEffect(() => {
@@ -867,21 +902,50 @@ export function AppView() {
     return () => { historyRequest.current = null; };
   }, [data?.storyTurns, data?.config.activeCardId, data?.activeChatSlot, data?.config.visibleFloorLimit]);
 
-  // Auto-scroll to bottom when new turns arrive or user sends a message
-  // Smart Scroll Lock: never yank scroll downward when user scrolled up to read; show floating "↓ Latest" pill instead
+  // Auto-scroll to bottom when new turns arrive, stream completes, or user sends a message.
+  // Uses useLayoutEffect + RAF snap (with `overflow-anchor: none` on `.chat-stream`) so swapping
+  // a tall streaming bubble for a committed turn with collapsed `<details>` NEVER jumps 3–4 messages up.
   const latestTurnIdNow = data?.storyTurns?.[data.storyTurns.length - 1]?.turnId ?? null;
-  useEffect(() => {
+  const activeStreamIdForScroll = activeStream?.streamId ?? null;
+  useLayoutEffect(() => {
     const turnChanged = latestTurnIdNow !== prevLastTurnIdRef.current;
     prevLastTurnIdRef.current = latestTurnIdNow;
     if (tab !== 'chat') return;
-    if (isNearBottomRef.current) {
-      chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    const shouldPin = pinBottomAfterCommitRef.current || isNearBottomRef.current;
+    if (shouldPin) {
+      const el = chatStreamRef.current;
+      if (el) {
+        el.scrollTop = el.scrollHeight;
+      } else {
+        chatEndRef.current?.scrollIntoView({ behavior: 'auto' });
+      }
       setHasUnreadLatest(false);
+      setShowLatestPill(false);
+      if (pinBottomAfterCommitRef.current) {
+        let raf2 = 0;
+        const raf1 = window.requestAnimationFrame(() => {
+          if (!pinBottomAfterCommitRef.current) return;
+          const node = chatStreamRef.current;
+          if (node) node.scrollTop = node.scrollHeight;
+          isNearBottomRef.current = true;
+          raf2 = window.requestAnimationFrame(() => {
+            if (!pinBottomAfterCommitRef.current) return;
+            const node2 = chatStreamRef.current;
+            if (node2) node2.scrollTop = node2.scrollHeight;
+            isNearBottomRef.current = true;
+            pinBottomAfterCommitRef.current = false;
+          });
+        });
+        return () => {
+          window.cancelAnimationFrame(raf1);
+          if (raf2) window.cancelAnimationFrame(raf2);
+        };
+      }
     } else if (turnChanged && latestTurnIdNow) {
       setShowLatestPill(true);
       setHasUnreadLatest(true);
     }
-  }, [latestTurnIdNow, pendingSend, tab]);
+  }, [latestTurnIdNow, pendingSend, activeStreamIdForScroll, tab]);
 
   // Close slide-over overlay drawer on Escape
   useEffect(() => {
@@ -893,37 +957,26 @@ export function AppView() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [tab]);
 
-  // Auto-resize slim 1-line composer textarea smoothly up to 140px
-  const autoResizeComposer = useCallback((el?: HTMLTextAreaElement | null) => {
-    const target = el ?? composerRef.current;
-    if (!target) return;
-    target.style.height = '34px';
-    const next = Math.min(140, Math.max(34, target.scrollHeight));
-    target.style.height = `${next}px`;
-  }, []);
-
-  useEffect(() => {
-    autoResizeComposer();
-  }, [composerText, autoResizeComposer]);
-
-  const insertFormatPair = useCallback((openChar: string, closeChar: string) => {
-    const el = composerRef.current;
-    const current = el?.value ?? composerTextRef.current;
-    const start = el?.selectionStart ?? current.length;
-    const end = el?.selectionEnd ?? current.length;
-    const selected = current.slice(start, end);
-    const next = `${current.slice(0, start)}${openChar}${selected}${closeChar}${current.slice(end)}`;
-    composerTextRef.current = next;
-    setComposerText(next);
-    window.requestAnimationFrame(() => {
-      const target = composerRef.current;
-      if (!target) return;
-      target.focus();
-      const cursor = selected ? start + openChar.length + selected.length + closeChar.length : start + openChar.length;
-      target.setSelectionRange(cursor, cursor);
-      autoResizeComposer(target);
-    });
-  }, [autoResizeComposer]);
+  const insertFormatPair = useCallback(
+    (openChar: string, closeChar: string) => {
+      const el = composerRef.current;
+      const current = el?.value ?? composerTextRef.current;
+      const start = el?.selectionStart ?? current.length;
+      const end = el?.selectionEnd ?? current.length;
+      const selected = current.slice(start, end);
+      const next = `${current.slice(0, start)}${openChar}${selected}${closeChar}${current.slice(end)}`;
+      setComposerValue(next);
+      window.requestAnimationFrame(() => {
+        const target = composerRef.current;
+        if (!target) return;
+        target.focus();
+        const cursor = selected ? start + openChar.length + selected.length + closeChar.length : start + openChar.length;
+        target.setSelectionRange(cursor, cursor);
+        autoResizeComposer(target);
+      });
+    },
+    [setComposerValue, autoResizeComposer],
+  );
 
   const handleToggleBookmark = useCallback(async (key: string) => {
     const ok = await callTool('story_app_toggle_bookmark', { key });
@@ -1036,19 +1089,28 @@ export function AppView() {
             return { ...prev, prose: nextProse, thought: nextThought };
           });
           if (isNearBottomRef.current) {
-            chatEndRef.current?.scrollIntoView({ behavior: 'auto' });
+            const el = chatStreamRef.current;
+            if (el) el.scrollTop = el.scrollHeight;
+            else chatEndRef.current?.scrollIntoView({ behavior: 'auto' });
           }
           timer = window.setTimeout(pollStream, 150);
           return;
         }
         if (sc.status === 'done') {
+          // Capture follow-bottom state BEFORE atomic swap so collapsing `<details>` never jumps 3-4 messages up
+          pinBottomAfterCommitRef.current = isNearBottomRef.current;
           if (sc.bootstrap?.config) {
+            // Atomic React 18 batch: committed turn mounts in the exact same frame the streaming bubble unmounts
             setData(sc.bootstrap);
+            setActiveStream(null);
+            setPendingSend(null);
           } else {
-            void callTool('story_app_bootstrap', {});
+            // Wait for committed bootstrap BEFORE unmounting the streaming bubble (zero collapse frame)
+            await callTool('story_app_bootstrap', {});
+            if (cancelled) return;
+            setActiveStream(null);
+            setPendingSend(null);
           }
-          setActiveStream(null);
-          setPendingSend(null);
           setQuickReplyUndoText(null);
           sendingRef.current = false;
           const tierLabel = sc.serviceTier && sc.serviceTier !== 'standard' ? ` · ${sc.serviceTier}` : '';
@@ -1056,19 +1118,22 @@ export function AppView() {
           void refreshTokenReport();
           return;
         }
-        // error or aborted
+        // error or aborted — user turn stays persisted in chat storage; only restore draft if not yet persisted
         const wasAborted = sc.status === 'aborted';
         setActiveStream((prev) => {
-          if (!wasAborted && prev?.originalText && !composerTextRef.current.trim()) {
-            composerTextRef.current = prev.originalText;
-            setComposerText(prev.originalText);
-            if (composerRef.current) composerRef.current.value = prev.originalText;
+          if (!wasAborted && prev?.userPersisted === false && prev?.originalText && !composerTextRef.current.trim()) {
+            setComposerValue(prev.originalText);
           }
           return null;
         });
         setPendingSend(null);
         sendingRef.current = false;
-        setStatusMsg(wasAborted ? 'Streaming stopped.' : `Generation failed: ${sc.error || 'Unknown error'}`);
+        void callTool('story_app_bootstrap', {});
+        setStatusMsg(
+          wasAborted
+            ? 'Streaming stopped (your message is kept in chat — press Enter to retry).'
+            : `Generation failed: ${sc.error || 'Unknown error'} (your message is kept in chat — press Enter to retry)`,
+        );
       } catch {
         if (!cancelled) {
           timer = window.setTimeout(pollStream, 350);
@@ -1096,7 +1161,8 @@ export function AppView() {
     setActiveStream(null);
     setPendingSend(null);
     sendingRef.current = false;
-    setStatusMsg('Streaming stopped.');
+    void callTool('story_app_bootstrap', {});
+    setStatusMsg('Streaming stopped (your message is kept in chat — press Enter to retry).');
   }
 
   // Adaptive auto-poll while waiting for a reply (2.5s for first 3 min, then 5s up to 20 min)
@@ -1128,6 +1194,7 @@ export function AppView() {
             const latestTurn = turns[turns.length - 1];
             const latestId = latestTurn?.turnId ?? null;
             if (latestId && latestId !== pendingBaseLastTurnIdRef.current) {
+              pinBottomAfterCommitRef.current = isNearBottomRef.current;
               setData(sc);
               setPendingSend(null);
               setStatusMsg(`Auto-synced Message #${latestTurn.index}`);
@@ -1427,9 +1494,7 @@ export function AppView() {
       try {
         const addCmd = parseAddMessageCommand(text);
         if (addCmd) {
-          composerTextRef.current = '';
-          setComposerText('');
-          if (composerRef.current) composerRef.current.value = '';
+          setComposerValue('');
           const ok = await callTool('story_app_insert_message', {
             role: addCmd.role,
             text: addCmd.text,
@@ -1450,9 +1515,7 @@ export function AppView() {
       try {
         const delCmd = parseDeleteCommand(text);
         if (delCmd) {
-          composerTextRef.current = '';
-          setComposerText('');
-          if (composerRef.current) composerRef.current.value = '';
+          setComposerValue('');
           const app = appRef.current;
           if (!app) return;
           const res = await callAppTool(app, 'story_app_del_last_messages', { count: delCmd.count });
@@ -1479,9 +1542,7 @@ export function AppView() {
       try {
         const cmd = parseHideCommand(text);
         if (cmd) {
-          composerTextRef.current = '';
-          setComposerText('');
-          if (composerRef.current) composerRef.current.value = '';
+          setComposerValue('');
           const ok = await callTool('story_app_set_message_hidden', {
             hidden: cmd.action === 'hide',
             ...(cmd.range ? { start: cmd.range[0], end: cmd.range[1] } : {}),
@@ -1515,10 +1576,9 @@ export function AppView() {
 
     if (useDirectExternal && activeConn) {
       sendingRef.current = true;
-      composerTextRef.current = '';
-      setComposerText('');
-      if (composerRef.current) composerRef.current.value = '';
+      setComposerValue('');
       pendingIsTrailingReplyRef.current = replyingToTrailingUser;
+      pendingUserPersistedRef.current = replyingToTrailingUser;
       setPendingSend(text);
       const wantLiveStreaming = (data?.chatCompletion?.streaming ?? true) !== false;
       if (wantLiveStreaming) {
@@ -1534,9 +1594,14 @@ export function AppView() {
             throw new Error(errText);
           }
           const sc = startRes?.structuredContent as
-            | { streamId?: string; profileName?: string; modelId?: string }
+            | { streamId?: string; profileName?: string; modelId?: string; userPersisted?: boolean; bootstrap?: BootstrapData }
             | undefined;
           if (!sc?.streamId) throw new Error('Backend did not return a streamId');
+          if (sc.bootstrap?.config) {
+            pendingIsTrailingReplyRef.current = true;
+            pendingUserPersistedRef.current = true;
+            setData(sc.bootstrap);
+          }
           setActiveStream({
             streamId: sc.streamId,
             profileName: sc.profileName || activeConn.name,
@@ -1544,15 +1609,34 @@ export function AppView() {
             prose: '',
             thought: '',
             originalText: text,
+            userPersisted: Boolean(sc.userPersisted || sc.bootstrap?.config),
             startedAt: Date.now(),
           });
         } catch (err) {
           setActiveStream(null);
           setPendingSend(null);
-          composerTextRef.current = text;
-          setComposerText(text);
-          if (composerRef.current) composerRef.current.value = text;
-          setStatusMsg(`Generation failed: ${err instanceof Error ? err.message : String(err)}`);
+          let persisted = false;
+          try {
+            const bootRes = await callAppTool(app, 'story_app_bootstrap', {});
+            const bootSc = bootRes?.structuredContent as BootstrapData | undefined;
+            if (bootSc?.config) {
+              setData(bootSc);
+              const lastT = bootSc.storyTurns?.[bootSc.storyTurns.length - 1];
+              if (lastT?.userOnly && (lastT.userMessage ?? '').trim() === text) {
+                persisted = true;
+              }
+            }
+          } catch {
+            // ignore
+          }
+          if (!persisted) {
+            setComposerValue(text);
+          }
+          setStatusMsg(
+            persisted
+              ? `Generation failed: ${err instanceof Error ? err.message : String(err)} (your message is kept in chat — press Enter to retry)`
+              : `Generation failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
           sendingRef.current = false;
         }
         return;
@@ -1575,6 +1659,7 @@ export function AppView() {
           throw new Error(errText);
         }
         const sc = res?.structuredContent as (BootstrapData & { generatedModel?: string }) | undefined;
+        pinBottomAfterCommitRef.current = isNearBottomRef.current;
         if (sc?.config) {
           setData(sc);
         }
@@ -1584,10 +1669,28 @@ export function AppView() {
         void refreshTokenReport();
       } catch (err) {
         setPendingSend(null);
-        composerTextRef.current = text;
-        setComposerText(text);
-        if (composerRef.current) composerRef.current.value = text;
-        setStatusMsg(`Generation failed: ${err instanceof Error ? err.message : String(err)}`);
+        let persisted = false;
+        try {
+          const bootRes = await callAppTool(app, 'story_app_bootstrap', {});
+          const bootSc = bootRes?.structuredContent as BootstrapData | undefined;
+          if (bootSc?.config) {
+            setData(bootSc);
+            const lastT = bootSc.storyTurns?.[bootSc.storyTurns.length - 1];
+            if (lastT?.userOnly && (lastT.userMessage ?? '').trim() === text) {
+              persisted = true;
+            }
+          }
+        } catch {
+          // ignore
+        }
+        if (!persisted) {
+          setComposerValue(text);
+        }
+        setStatusMsg(
+          persisted
+            ? `Generation failed: ${err instanceof Error ? err.message : String(err)} (your message is kept in chat — press Enter to retry)`
+            : `Generation failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
       } finally {
         sendingRef.current = false;
       }
@@ -1596,14 +1699,11 @@ export function AppView() {
     sendingRef.current = true;
     const useDirector = Boolean(data?.config.directorMode);
     const useStateless = !useDirector && Boolean(data?.config.statelessPerTurn);
-    composerTextRef.current = '';
-    setComposerText('');
-    if (composerRef.current) {
-      composerRef.current.value = '';
-    }
+    setComposerValue('');
     const currentTurns = data?.storyTurns ?? [];
     pendingBaseLastTurnIdRef.current = currentTurns[currentTurns.length - 1]?.turnId ?? null;
     pendingIsTrailingReplyRef.current = replyingToTrailingUser;
+    pendingUserPersistedRef.current = replyingToTrailingUser;
     pendingUserTextRef.current = text;
     let submissionId: string | null = null;
     setPendingSend(text);
@@ -1640,11 +1740,20 @@ export function AppView() {
         const stageRes = await callAppTool(app, 'story_app_stage_director_input', {
           text,
           submissionId,
+          persistUserTurn: true,
           source: origin?.source ?? 'ui',
           ...(origin?.imTarget ? { imTarget: origin.imTarget } : {}),
           injectedPrompts,
         });
         if (stageRes?.isError || !stageRes?.structuredContent) throw new Error('Failed to stage input for this turn');
+        const stageSc = stageRes.structuredContent as { userPersisted?: boolean; bootstrap?: BootstrapData };
+        if (stageSc.bootstrap?.config) {
+          pendingIsTrailingReplyRef.current = true;
+          pendingUserPersistedRef.current = Boolean(stageSc.userPersisted);
+          pendingBaseLastTurnIdRef.current =
+            stageSc.bootstrap.storyTurns?.[stageSc.bootstrap.storyTurns.length - 1]?.turnId ?? pendingBaseLastTurnIdRef.current;
+          setData(stageSc.bootstrap);
+        }
         outboundText = `Message #${currentTurns.length + 1} • Generating... [${submissionId}]`;
       } else if (injectedPrompts.length > 0 || origin?.source === 'im') {
         try {
@@ -1668,14 +1777,19 @@ export function AppView() {
             content: [{ type: 'text' as const, text: outboundText }],
           };
       const delivery = await app.sendMessage(payload);
-      if (delivery.isError) throw new Error('Host rejected message; your draft has been restored');
+      if (delivery.isError) throw new Error('Host rejected message');
     } catch (err) {
       if (submissionId) await callAppTool(app, 'story_app_cancel_submission', { submissionId }).catch(() => {});
       if (submissionIdRef.current === submissionId) submissionIdRef.current = null;
       setPendingSend(null);
-      composerTextRef.current = text;
-      setComposerText(text);
-      setStatusMsg(`Send failed: ${String(err)}`);
+      if (!pendingUserPersistedRef.current) {
+        setComposerValue(text);
+      }
+      setStatusMsg(
+        pendingUserPersistedRef.current
+          ? `Send failed: ${String(err)} (your message is kept in chat — press Enter to retry)`
+          : `Send failed: ${String(err)}`,
+      );
       emitHostEvent(ST_EVENT_TYPES.GENERATION_STOPPED, []);
     } finally {
       pendingUserTextRef.current = null;
@@ -1702,11 +1816,17 @@ export function AppView() {
       if (submissionIdRef.current !== submissionId) return;
       submissionIdRef.current = null;
       setPendingSend(null);
-      if (result.structuredContent.canceled && !composerTextRef.current.trim()) {
-        composerTextRef.current = pendingSend;
-        setComposerText(pendingSend);
+      if (result.structuredContent.canceled && !pendingUserPersistedRef.current && !composerTextRef.current.trim()) {
+        setComposerValue(pendingSend);
       }
-      setStatusMsg(result.structuredContent.canceled ? 'Canceled pending turn; you can edit and resend.' : 'This turn has already finished or expired.');
+      void callTool('story_app_bootstrap', {});
+      setStatusMsg(
+        result.structuredContent.canceled
+          ? pendingUserPersistedRef.current
+            ? 'Canceled generation (your message is kept in chat — press Enter to retry).'
+            : 'Canceled pending turn; you can edit and resend.'
+          : 'This turn has already finished or expired.',
+      );
       emitHostEvent(ST_EVENT_TYPES.GENERATION_STOPPED, []);
     } catch {
       setStatusMsg('Could not cancel this turn right now. Please try again.');
@@ -1726,8 +1846,7 @@ export function AppView() {
       const ok = await callTool('story_app_rollback_turn', { turnId: turn.turnId, inclusive: false });
       if (!ok) return;
       const prompt = turn.userMessage ?? '';
-      composerTextRef.current = prompt;
-      setComposerText(prompt);
+      setComposerValue(prompt);
       composerRef.current?.focus();
       setStatusMsg(prompt.trim()
         ? `Rolled back Message #${turn.index} and restored your prompt — press Enter to resend`
@@ -1936,9 +2055,7 @@ export function AppView() {
       const sc = res?.structuredContent as { text?: string; profileName?: string; model?: string } | undefined;
       if (!sc?.text) throw new Error('Quick Reply returned empty text');
       setQuickReplyUndoText(currentInput);
-      composerTextRef.current = sc.text;
-      setComposerText(sc.text);
-      if (composerRef.current) composerRef.current.value = sc.text;
+      setComposerValue(sc.text);
       setStatusMsg(`Replaced input via "${button.label}" (${sc.profileName ?? button.profileId})`);
     } catch (err) {
       setStatusMsg(`Quick Reply failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -2537,9 +2654,7 @@ export function AppView() {
       }
       const sc = res?.structuredContent as { text?: string; profileName?: string } | undefined;
       if (sc?.text) {
-        composerTextRef.current = sc.text;
-        setComposerText(sc.text);
-        if (composerRef.current) composerRef.current.value = sc.text;
+        setComposerValue(sc.text);
         composerRef.current?.focus();
         setStatusMsg(`Impersonated via ${sc.profileName || 'model'} (edit or press Send)`);
       }
@@ -3419,8 +3534,7 @@ export function AppView() {
           const text = op.message ?? '';
           if (op.role === 'user') {
             // Matches SillyTavern: the text only lands in the input box, no generation is started.
-            composerTextRef.current = text;
-            setComposerText(text);
+            setComposerValue(text);
             return { ok: true };
           }
           if (op.role === 'assistant') {
@@ -4116,6 +4230,9 @@ export function AppView() {
             const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
             const near = distFromBottom <= 100;
             isNearBottomRef.current = near;
+            if (!near && distFromBottom > 140) {
+              pinBottomAfterCommitRef.current = false;
+            }
             if (near) {
               setShowLatestPill(false);
               setHasUnreadLatest(false);
@@ -4315,8 +4432,7 @@ export function AppView() {
                       charWorldbookName={activeCard.charWorldbookName || frontend?.charWorldbookName}
                       onSendMessage={sendTextToChat}
                       onSetInput={(txt) => {
-                        composerTextRef.current = txt;
-                        setComposerText(txt);
+                        setComposerValue(txt);
                         setStatusMsg('Inserted choice into composer');
                       }}
                       onUpdateStatData={handleSilentStatUpdate}
@@ -4591,7 +4707,7 @@ export function AppView() {
                             </div>
                           </div>
                         ) : (
-                          <div className="user-bubble-body">{t.userMessage}</div>
+                          <UserBubbleProse text={t.userMessage ?? ''} />
                         )}
                         {renderForkBadges(getForkBranchesFor('user', t.turnId, userMsgId))}
                       </div>
@@ -4803,8 +4919,7 @@ export function AppView() {
                         charWorldbookName={activeCard?.charWorldbookName || frontend?.charWorldbookName}
                         onSendMessage={sendTextToChat}
                         onSetInput={(txt) => {
-                          composerTextRef.current = txt;
-                          setComposerText(txt);
+                          setComposerValue(txt);
                           setStatusMsg('Inserted choice into composer');
                         }}
                         onUpdateStatData={handleSilentStatUpdate}
@@ -4881,7 +4996,7 @@ export function AppView() {
                 {!pendingIsTrailingReplyRef.current && (
                   <div className="user-bubble">
                     <span className="muted">{data.config.userName || 'User'}: </span>
-                    {pendingSend}
+                    <UserBubbleProse text={pendingSend} />
                   </div>
                 )}
                 {activeStream ? (
@@ -4945,7 +5060,7 @@ export function AppView() {
                 ) && (
                   <div className="user-bubble">
                     <span className="muted">{data.config.userName || 'User'}: </span>
-                    {data.inFlightUserMessage}
+                    <UserBubbleProse text={data.inFlightUserMessage} />
                   </div>
                 )}
                 <div className="story-paper">
@@ -5015,7 +5130,7 @@ export function AppView() {
                 buttons={quickReplies}
                 profiles={connectionProfiles}
                 runningId={quickReplyRunningId}
-                hasInputText={Boolean(composerText.trim())}
+                hasInputText={hasComposerText}
                 canUndo={quickReplyUndoText !== null}
                 disabled={Boolean(pendingSend)}
                 onRun={(btn) => void handleRunQuickReply(btn)}
@@ -5023,12 +5138,7 @@ export function AppView() {
                   if (quickReplyUndoText === null) return;
                   const prev = quickReplyUndoText;
                   setQuickReplyUndoText(null);
-                  composerTextRef.current = prev;
-                  setComposerText(prev);
-                  if (composerRef.current) {
-                    composerRef.current.value = prev;
-                    autoResizeComposer(composerRef.current);
-                  }
+                  setComposerValue(prev);
                   setStatusMsg('Restored previous input text');
                 }}
                 onSaveButtons={async (next) => {
@@ -5275,11 +5385,13 @@ export function AppView() {
                             ? 'Read-only preview — reopen panel to edit'
                             : 'Open from a bound chat or pick an external API in Connections'
                       }
-                      value={composerText}
+                      defaultValue=""
                       disabled={!canSendChat}
                       onChange={(e) => {
-                        composerTextRef.current = e.target.value;
-                        setComposerText(e.target.value);
+                        const v = e.target.value;
+                        composerTextRef.current = v;
+                        const nonEmpty = v.trim().length > 0;
+                        setHasComposerText((prev) => (prev === nonEmpty ? prev : nonEmpty));
                         autoResizeComposer(e.currentTarget);
                       }}
                       onKeyDown={(e) => {
@@ -5307,9 +5419,9 @@ export function AppView() {
                       type="button"
                       className="btn btn-primary composer-send-icon"
                       disabled={!canSendChat || Boolean(pendingSend) || Boolean(quickReplyRunningId)}
-                      style={{ opacity: composerText.trim() || hasTrailingUserMessage ? 1 : 0.65 }}
+                      style={{ opacity: hasComposerText || hasTrailingUserMessage ? 1 : 0.65 }}
                       title={
-                        !composerText.trim() && hasTrailingUserMessage
+                        !hasComposerText && hasTrailingUserMessage
                           ? 'Generate AI reply to the trailing user message'
                           : 'Send message'
                       }

@@ -1340,6 +1340,8 @@ export type ConnectionBackendType =
 
 export type ThinkingLevel = 'off' | 'low' | 'medium' | 'high';
 
+export type OpenAiReasoningEffort = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
+
 export type GeminiServiceTier = 'standard' | 'flex' | 'priority';
 
 export interface ConnectionProfile {
@@ -1362,6 +1364,8 @@ export interface ConnectionProfile {
   modelId?: string;
   /** Gemini / Vertex thinking level */
   thinkingLevel?: ThinkingLevel;
+  /** OpenAI-Compatible reasoning effort (undefined = Default/Auto, omits `reasoning_effort` from payload) */
+  reasoningEffort?: OpenAiReasoningEffort;
   /** Whether to send Gemini thoughtSignature fields back on multi-turn calls (default false) */
   sendThoughtSignatures?: boolean;
   /** Google AI Studio / Vertex AI service tier (`standard` | `flex` | `priority`) */
