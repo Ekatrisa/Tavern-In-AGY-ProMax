@@ -43,8 +43,7 @@ export function clearTurnHandoff(session: SessionRuntime): void {
 
 export const STATIC_WRITER_ROLE = 'Narrator';
 
-export const STATIC_WRITER_DISPATCH_STOP_HOOK =
-  'Enter internal reasoning directly inside the live scene following the active system and cognitive-flow prompts (<system_identity>, <defeating_dementia>), inhabiting the immediate world state and characters before writing the next narrative turn directly in prose.';
+export const STATIC_WRITER_DISPATCH_STOP_HOOK = 'Write the next turn directly in prose.';
 
 export const STATIC_WRITER_DISPATCH_MCP =
   'Begin the turn and submit the complete output via story_commit_turn.';

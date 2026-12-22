@@ -2808,23 +2808,37 @@ describe('SillyTavern Chat Completion workflow', () => {
     }
   });
 
-  it('uses purely affirmative GM cognitive-entry framing with zero pink-elephant or negative rules', () => {
+  it('uses a completely neutral, tag-agnostic writer dispatch and minimal agent framing', () => {
     const dispatch = formatStaticWriterDispatch('plain_text_stop_hook');
+    expect(dispatch).toBe('Write the next turn directly in prose.');
     expect(dispatch).toBe(STATIC_WRITER_DISPATCH_STOP_HOOK);
-    expect(dispatch).toContain('<system_identity>');
-    expect(dispatch).toContain('<defeating_dementia>');
 
+    const xmlTag = /<[a-z_][a-z0-9_-]*>/i;
     const pinkElephant = /\b(subagent|parent|caller|delegated|relay|meta|job)\b/i;
     const negativeRule = /\b(don't|do not|never)\b/i;
+    expect(dispatch).not.toMatch(xmlTag);
     expect(dispatch).not.toMatch(pinkElephant);
     expect(dispatch).not.toMatch(negativeRule);
 
     const pureAgentFiles = ['plugin/agents/story-writer.md', 'plugin/agents/story-writer-web.md'];
     const enhancedAgentFiles = ['plugin/agents/story-writer-enhanced.md', 'plugin/agents/story-writer-enhanced-web.md'];
+    for (const relPath of [...pureAgentFiles, ...enhancedAgentFiles]) {
+      const raw = fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf8');
+      const fmMatch = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+      expect(fmMatch).toBeTruthy();
+      const fm = fmMatch![1];
+      expect(fm).toContain('excludeDefaultComponents: true');
+      // Model must either be omitted (default inherit) or explicitly `model: inherit`
+      const modelLine = fm.match(/^model:\s*(.+)$/m);
+      if (modelLine) {
+        expect(modelLine[1].trim()).toBe('inherit');
+      }
+    }
     for (const relPath of pureAgentFiles) {
       const raw = fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf8');
-      const body = raw.replace(/^---[\s\S]*?---\s*/, '');
-      expect(body).toContain('<system_identity>');
+      const body = raw.replace(/^---[\s\S]*?---\s*/, '').trim();
+      expect(body).toBe('Write the next turn directly in prose.');
+      expect(body).not.toMatch(xmlTag);
       expect(body).not.toMatch(pinkElephant);
       expect(body).not.toMatch(negativeRule);
     }
@@ -2832,7 +2846,8 @@ describe('SillyTavern Chat Completion workflow', () => {
       const raw = fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf8');
       const body = raw.replace(/^---[\s\S]*?---\s*/, '').trim();
       const lastParagraph = body.split(/\r?\n\r?\n/).pop() ?? '';
-      expect(lastParagraph).toContain('<system_identity>');
+      expect(lastParagraph).toBe('Write the next turn directly in prose.');
+      expect(body).not.toMatch(xmlTag);
       expect(body).not.toMatch(pinkElephant);
       expect(lastParagraph).not.toMatch(negativeRule);
     }
