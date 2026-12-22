@@ -137,8 +137,26 @@ export function formatCompactState(state: LiveCharacterState, charName: string):
   return lines.length > 1 ? lines.join('\n') : '';
 }
 
+export interface ChatCompletionMessage {
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+}
+
+export interface StructuredChatCompletionPayload {
+  /** Strictly static top-level system prompts occurring BEFORE Chat History (Gemini `systemInstruction`) */
+  systemInstruction: string;
+  /** Ordered pre-history messages (preserves non-system roles if present) */
+  preHistoryMessages: ChatCompletionMessage[];
+  /** Multi-turn chat array: real user/assistant turns, @ Depth N injections, AI Lore Notebook, latest user turn, and Depth-0 / Post-History tail */
+  messages: ChatCompletionMessage[];
+  /** Whether consecutive system blocks should be squashed on OpenAI-compatible endpoints */
+  squashSystemMessages: boolean;
+}
+
 export interface SessionStartBundle {
   systemMessage: string;
+  /** Structured SillyTavern multi-turn Chat Completion payload for external/local APIs (Gemini/Vertex/OpenAI-compat) */
+  chatCompletion: StructuredChatCompletionPayload;
   variables: Record<string, string>;
   statData: Record<string, unknown>;
   stats: {
@@ -905,9 +923,12 @@ export function assembleSessionStart(params: {
   }
   snapshotSegments.push(...preHistorySegments);
 
+  const resolvedHistoryItems: HistoryItemSnapshot[] = historyItemsBuilder
+    ? historyItemsBuilder(historyBudget, { namesBehavior: cc.namesBehavior })
+    : [];
+
   if (historyItemsBuilder) {
-    const items = historyItemsBuilder(historyBudget, { namesBehavior: cc.namesBehavior });
-    for (const item of items) {
+    for (const item of resolvedHistoryItems) {
       snapshotSegments.push({
         role: item.role,
         label:
@@ -1072,10 +1093,148 @@ export function assembleSessionStart(params: {
     segments: snapshotSegments,
   };
 
+  // --- Structured SillyTavern Multi-Turn Chat Completion Payload ---
+  // Strictly separates static top-level pre-history prompts (`systemInstruction`) from
+  // real alternating multi-turn `contents[]` / `messages[]` with exact @ Depth N placement.
+  const applyBopomofo = (text: string): string =>
+    config.sensitiveWordFilter?.enabled
+      ? filterSensitiveWordsToBopomofo(text, config.sensitiveWordFilter).text
+      : text;
+
+  const preHistoryMessages: ChatCompletionMessage[] = [];
+  if (paddingBlock.trim()) {
+    preHistoryMessages.push({ role: 'system', content: paddingBlock.trim() });
+  }
+  for (const seg of preHistorySegments) {
+    const content = applyBopomofo(seg.content).trim();
+    if (!content) continue;
+    preHistoryMessages.push({ role: seg.role, content });
+  }
+  const systemInstruction = preHistoryMessages
+    .filter((m) => m.role === 'system')
+    .map((m) => m.content)
+    .join('\n\n');
+
+  // Build real multi-turn chat history array (NEVER flattened into ### Turn N markdown)
+  const chatBaseMessages: ChatCompletionMessage[] = [];
+  if (historyItemsBuilder) {
+    for (const item of resolvedHistoryItems) {
+      const cleaned = applyBopomofo(item.content).trim();
+      if (!cleaned) continue;
+      const content =
+        cc.namesBehavior === 2
+          ? `${item.role === 'user' ? userName : card.name}: ${cleaned}`
+          : cleaned;
+      chatBaseMessages.push({ role: item.role, content });
+    }
+  } else if (renderedGreetingText.trim()) {
+    chatBaseMessages.push({
+      role: 'assistant',
+      content: applyBopomofo(renderedGreetingText).trim(),
+    });
+  }
+  if (trimmedCurrentUserInput) {
+    const userContent = applyBopomofo(trimmedCurrentUserInput).trim();
+    if (userContent) {
+      chatBaseMessages.push({
+        role: 'user',
+        content: cc.namesBehavior === 2 ? `${userName}: ${userContent}` : userContent,
+      });
+    }
+  }
+
+  // Group all In-Chat @ Depth N injections (Preset @ Depth + World Info @ Depth + Script @ Depth)
+  const depthMap = new Map<number, ChatCompletionMessage[]>();
+  const pushDepthMsg = (depth: number, role: 'system' | 'user' | 'assistant', rawText: string) => {
+    const content = applyBopomofo(rawText).trim();
+    if (!content) return;
+    const d = Math.max(0, Math.floor(depth));
+    const list = depthMap.get(d) ?? [];
+    list.push({ role, content });
+    depthMap.set(d, list);
+  };
+
+  // Place AI Lore Notebook (fallback below Chat History), Live State, Author's Note, and Plot Guidance
+  // immediately before the latest User message (depth 1 when a pending user input is present, else depth 0).
+  const preLatestUserDepth = trimmedCurrentUserInput ? 1 : 0;
+  if (fallbackNotebookBlock) {
+    pushDepthMsg(preLatestUserDepth, 'system', fallbackNotebookBlock);
+  }
+  for (const blk of preUserDepthBlocks) {
+    pushDepthMsg(blk.depth, blk.role, blk.text);
+  }
+  if (compactState) {
+    pushDepthMsg(preLatestUserDepth, 'system', compactState);
+  }
+  if (authorsNoteBlock) {
+    pushDepthMsg(preLatestUserDepth, 'system', `[Author's Note]\n${authorsNoteBlock}`);
+  }
+  if (plotPlanText && plotPlanText.trim()) {
+    pushDepthMsg(preLatestUserDepth, 'system', `[Director Plot Guidance]\n${plotPlanText.trim()}`);
+  }
+  for (const blk of postUserDepthBlocks) {
+    pushDepthMsg(0, blk.role, blk.text);
+  }
+
+  // Weave @ Depth N injections at their exact positions inside chatBaseMessages
+  const structuredMessages: ChatCompletionMessage[] = [];
+  const totalChatLen = chatBaseMessages.length;
+  const highDepthKeys = Array.from(depthMap.keys())
+    .filter((d) => d > totalChatLen)
+    .sort((a, b) => b - a);
+
+  for (let idx = 0; idx <= totalChatLen; idx++) {
+    if (idx === 0) {
+      for (const hd of highDepthKeys) {
+        for (const msg of depthMap.get(hd) ?? []) {
+          structuredMessages.push(msg);
+        }
+      }
+    }
+    const targetDepth = totalChatLen - idx;
+    if (targetDepth > 0) {
+      for (const msg of depthMap.get(targetDepth) ?? []) {
+        structuredMessages.push(msg);
+      }
+    }
+    if (idx < totalChatLen) {
+      structuredMessages.push(chatBaseMessages[idx]);
+    }
+  }
+
+  // Depth = 0 blocks sit strictly AFTER the latest User turn
+  for (const msg of depthMap.get(0) ?? []) {
+    structuredMessages.push(msg);
+  }
+
+  // Relative blocks below `chatHistory` (Post-History Instructions, Jailbreak, AI Lore Notebook marker, Assistant Prefill)
+  for (const seg of trailingPostSegments) {
+    const content = applyBopomofo(seg.content).trim();
+    if (!content) continue;
+    structuredMessages.push({ role: seg.role, content });
+  }
+  if (memoryContract) {
+    structuredMessages.push({ role: 'system', content: memoryContract });
+  }
+  if (notebookSelfUpdateInstruction) {
+    structuredMessages.push({ role: 'system', content: notebookSelfUpdateInstruction });
+  }
+  if (bopomofoHint) {
+    structuredMessages.push({ role: 'system', content: bopomofoHint });
+  }
+
+  const chatCompletion: StructuredChatCompletionPayload = {
+    systemInstruction,
+    preHistoryMessages,
+    messages: structuredMessages,
+    squashSystemMessages: cc.squashSystemMessages,
+  };
+
   return {
     tokenReport,
     promptSnapshot,
     systemMessage,
+    chatCompletion,
     variables: { ...ctx.vars },
     statData,
     stats: {
@@ -1085,6 +1244,32 @@ export function assembleSessionStart(params: {
     },
     triggeredLorebookKeys: scan.triggered.map((x) => x.entryKey),
     nextLorebookTimedState: scan.nextTimedState,
+  };
+}
+
+/**
+ * Structured SillyTavern multi-turn Chat Completion assembler for external/local APIs
+ * (Google AI Studio, Vertex AI, and OpenAI-Compatible / Local LM Studio).
+ * Always omits Antigravity hook delivery boilerplate and keeps `systemInstruction`
+ * strictly separated from alternating `contents[]` / `messages[]`.
+ */
+export function assembleChatCompletionMessages(
+  params: Parameters<typeof assembleSessionStart>[0],
+): StructuredChatCompletionPayload & {
+  tokenReport: PromptTokenReport;
+  promptSnapshot: PromptSnapshot;
+  variables: Record<string, string>;
+  statData: Record<string, unknown>;
+  nextLorebookTimedState: Record<string, LorebookEntryTimedState>;
+} {
+  const bundle = assembleSessionStart({ ...params, omitDeliveryBlock: true });
+  return {
+    ...bundle.chatCompletion,
+    tokenReport: bundle.tokenReport,
+    promptSnapshot: bundle.promptSnapshot,
+    variables: bundle.variables,
+    statData: bundle.statData,
+    nextLorebookTimedState: bundle.nextLorebookTimedState,
   };
 }
 

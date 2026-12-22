@@ -527,6 +527,15 @@ export function AppView() {
   const [showSavedOpening, setShowSavedOpening] = useState(false);
   const [composerText, setComposerText] = useState<string>('');
   const [pendingSend, setPendingSend] = useState<string | null>(null);
+  const [activeStream, setActiveStream] = useState<{
+    streamId: string;
+    profileName: string;
+    modelId: string;
+    prose: string;
+    thought: string;
+    originalText: string;
+    startedAt: number;
+  } | null>(null);
   const sendingRef = useRef<boolean>(false);
   const pendingBaseLastTurnIdRef = useRef<string | null>(null);
   const pendingIsTrailingReplyRef = useRef<boolean>(false);
@@ -985,10 +994,115 @@ export function AppView() {
     }
   }, []);
 
+  // Live 150ms polling loop for active external/local SSE streaming turns (thoughts + prose)
+  const activeStreamId = activeStream?.streamId ?? null;
+  useEffect(() => {
+    if (!activeStreamId) return;
+    let cancelled = false;
+    let timer = 0;
+
+    const pollStream = async () => {
+      if (cancelled) return;
+      const app = appRef.current;
+      if (!app) return;
+      try {
+        const res = await callAppTool(app, 'story_app_poll_stream_turn', { streamId: activeStreamId });
+        if (cancelled) return;
+        const sc = res?.structuredContent as
+          | {
+              found?: boolean;
+              status?: 'streaming' | 'done' | 'error' | 'aborted';
+              prose?: string;
+              thought?: string;
+              generatedModel?: string;
+              serviceTier?: string;
+              error?: string;
+              bootstrap?: BootstrapData;
+            }
+          | undefined;
+        if (!sc || sc.found === false) {
+          setActiveStream(null);
+          setPendingSend(null);
+          sendingRef.current = false;
+          setStatusMsg(sc?.error || 'Stream ended unexpectedly');
+          return;
+        }
+        if (sc.status === 'streaming') {
+          setActiveStream((prev) => {
+            if (!prev || prev.streamId !== activeStreamId) return prev;
+            const nextProse = sc.prose ?? '';
+            const nextThought = sc.thought ?? '';
+            if (prev.prose === nextProse && prev.thought === nextThought) return prev;
+            return { ...prev, prose: nextProse, thought: nextThought };
+          });
+          if (isNearBottomRef.current) {
+            chatEndRef.current?.scrollIntoView({ behavior: 'auto' });
+          }
+          timer = window.setTimeout(pollStream, 150);
+          return;
+        }
+        if (sc.status === 'done') {
+          if (sc.bootstrap?.config) {
+            setData(sc.bootstrap);
+          } else {
+            void callTool('story_app_bootstrap', {});
+          }
+          setActiveStream(null);
+          setPendingSend(null);
+          setQuickReplyUndoText(null);
+          sendingRef.current = false;
+          const tierLabel = sc.serviceTier && sc.serviceTier !== 'standard' ? ` · ${sc.serviceTier}` : '';
+          setStatusMsg(`Streamed via ${sc.generatedModel || 'external API'}${tierLabel}`);
+          void refreshTokenReport();
+          return;
+        }
+        // error or aborted
+        const wasAborted = sc.status === 'aborted';
+        setActiveStream((prev) => {
+          if (!wasAborted && prev?.originalText && !composerTextRef.current.trim()) {
+            composerTextRef.current = prev.originalText;
+            setComposerText(prev.originalText);
+            if (composerRef.current) composerRef.current.value = prev.originalText;
+          }
+          return null;
+        });
+        setPendingSend(null);
+        sendingRef.current = false;
+        setStatusMsg(wasAborted ? 'Streaming stopped.' : `Generation failed: ${sc.error || 'Unknown error'}`);
+      } catch {
+        if (!cancelled) {
+          timer = window.setTimeout(pollStream, 350);
+        }
+      }
+    };
+
+    timer = window.setTimeout(pollStream, 120);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeStreamId]);
+
+  async function handleAbortActiveStream() {
+    const cur = activeStream;
+    const app = appRef.current;
+    if (!cur || !app) return;
+    try {
+      await callAppTool(app, 'story_app_abort_stream_turn', { streamId: cur.streamId });
+    } catch {
+      // ignore
+    }
+    setActiveStream(null);
+    setPendingSend(null);
+    sendingRef.current = false;
+    setStatusMsg('Streaming stopped.');
+  }
+
   // Adaptive auto-poll while waiting for a reply (2.5s for first 3 min, then 5s up to 20 min)
   const backendTurnBusy = Boolean(data?.directorTurnBusy);
   useEffect(() => {
-    if (!pendingSend && !backendTurnBusy) return;
+    if ((!pendingSend && !backendTurnBusy) || activeStream) return;
     let cancelled = false;
     const startedAt = Date.now();
     const MAX_POLL_MS = 20 * 60 * 1000;
@@ -1406,6 +1520,44 @@ export function AppView() {
       if (composerRef.current) composerRef.current.value = '';
       pendingIsTrailingReplyRef.current = replyingToTrailingUser;
       setPendingSend(text);
+      const wantLiveStreaming = (data?.chatCompletion?.streaming ?? true) !== false;
+      if (wantLiveStreaming) {
+        setStatusMsg(`Streaming via ${activeConn.name}${activeConn.modelId ? ` (${activeConn.modelId})` : ''}...`);
+        try {
+          const startRes = await callAppTool(app, 'story_app_start_stream_turn', {
+            userMessage: text,
+            ...(replyingToTrailingUser ? { replyToTrailingUser: true } : {}),
+            profileId: activeConn.id,
+          });
+          if (startRes?.isError) {
+            const errText = startRes.content?.find((c) => c.type === 'text')?.text || 'Failed to start stream';
+            throw new Error(errText);
+          }
+          const sc = startRes?.structuredContent as
+            | { streamId?: string; profileName?: string; modelId?: string }
+            | undefined;
+          if (!sc?.streamId) throw new Error('Backend did not return a streamId');
+          setActiveStream({
+            streamId: sc.streamId,
+            profileName: sc.profileName || activeConn.name,
+            modelId: sc.modelId || activeConn.modelId || '',
+            prose: '',
+            thought: '',
+            originalText: text,
+            startedAt: Date.now(),
+          });
+        } catch (err) {
+          setActiveStream(null);
+          setPendingSend(null);
+          composerTextRef.current = text;
+          setComposerText(text);
+          if (composerRef.current) composerRef.current.value = text;
+          setStatusMsg(`Generation failed: ${err instanceof Error ? err.message : String(err)}`);
+          sendingRef.current = false;
+        }
+        return;
+      }
+
       setStatusMsg(`Generating reply via ${activeConn.name}${activeConn.modelId ? ` (${activeConn.modelId})` : ''}...`);
       try {
         const res = await callAppTool(
@@ -4732,12 +4884,57 @@ export function AppView() {
                     {pendingSend}
                   </div>
                 )}
-                <div className="story-paper">
-                  <div className="muted">🕯️ {activeCard?.name ?? 'Character'} is writing… (auto-syncs automatically when finished)</div>
-                  <button className="btn btn-xs" type="button" onClick={() => void restorePendingInput()}>
-                    {submissionIdRef.current ? 'Cancel & Restore Input' : 'Stop Waiting'}
-                  </button>
-                </div>
+                {activeStream ? (
+                  <div className="story-paper streaming-paper">
+                    <div className="row" style={{ marginBottom: 6 }}>
+                      <span className="muted" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                        <span className="masthead-dot writing" />
+                        <span>
+                          {activeCard?.name ?? 'Character'} · Streaming…
+                          {activeStream.prose || activeStream.thought
+                            ? ` (${formatTokenCount(estimateTokens(activeStream.prose + activeStream.thought))})`
+                            : ''}
+                        </span>
+                      </span>
+                      <button
+                        className="btn btn-xs btn-danger"
+                        type="button"
+                        onClick={() => void handleAbortActiveStream()}
+                      >
+                        ⏹ Stop
+                      </button>
+                    </div>
+                    {data.config.showModelThinking !== false && activeStream.thought && (
+                      <details className="floor-thought streaming-thought" open={!activeStream.prose}>
+                        <summary>
+                          💭 Thought Process{!activeStream.prose ? ' (thinking…)' : ''}
+                        </summary>
+                        <pre className="streaming-thought-body">{activeStream.thought}</pre>
+                      </details>
+                    )}
+                    <div className="story-prose streaming-prose">
+                      {activeStream.prose ? (
+                        <>
+                          {activeStream.prose}
+                          <span className="stream-cursor" aria-hidden="true">▋</span>
+                        </>
+                      ) : (
+                        <span className="muted">
+                          {activeStream.thought
+                            ? 'Reasoning in progress…'
+                            : `Awaiting first token from ${activeStream.profileName}${activeStream.modelId ? ` (${activeStream.modelId})` : ''}…`}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="story-paper">
+                    <div className="muted">🕯️ {activeCard?.name ?? 'Character'} is writing… (auto-syncs automatically when finished)</div>
+                    <button className="btn btn-xs" type="button" onClick={() => void restorePendingInput()}>
+                      {submissionIdRef.current ? 'Cancel & Restore Input' : 'Stop Waiting'}
+                    </button>
+                  </div>
+                )}
               </>
             ) : data.directorTurnBusy && data.inFlightUserMessage ? (
               <>

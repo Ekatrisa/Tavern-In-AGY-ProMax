@@ -1,9 +1,24 @@
 import type { ConnectionProfile, GeminiServiceTier, ThinkingLevel } from '../core/types.js';
+import type {
+  ChatCompletionMessage,
+  StructuredChatCompletionPayload,
+} from '../core/prompt-assembler.js';
 import { extractThinkingBlocks } from '../core/thinking-utils.js';
+
+export interface ProfileStreamDelta {
+  proseDelta?: string;
+  thoughtDelta?: string;
+  fullProse: string;
+  fullThought: string;
+}
 
 export interface ProfileGenerationRequest {
   systemPrompt: string;
   userPrompt: string;
+  /** True SillyTavern structured multi-turn payload (`systemInstruction` + alternating `contents[]` / `messages[]`) */
+  structuredPayload?: StructuredChatCompletionPayload;
+  /** Optional extra trailing user/system instruction appended after structured messages (e.g. Impersonate / Continue) */
+  appendUserPrompt?: string;
   maxTokens?: number;
   temperature?: number;
   topP?: number;
@@ -17,6 +32,12 @@ export interface ProfileGenerationRequest {
   enableWebSearch?: boolean;
   /** Request native model thought summaries (`thinkingConfig.includeThoughts` / `reasoning_content`) */
   includeThoughts?: boolean;
+  /** Enable real token-by-token SSE streaming (default false for backward compat; set true when Preset Streaming is ON) */
+  stream?: boolean;
+  /** Invoked live on every streamed thought or prose delta */
+  onDelta?: (delta: ProfileStreamDelta) => void;
+  /** Optional external AbortSignal (e.g. user clicked Stop during streaming) */
+  abortSignal?: AbortSignal;
   timeoutMs?: number;
 }
 
@@ -254,6 +275,77 @@ export function sanitizeGeminiPayload(body: Record<string, unknown>): Record<str
   return stripKeysRecursive(body, UNSUPPORTED_GEMINI_KEYS) as Record<string, unknown>;
 }
 
+/**
+ * Converts a `StructuredChatCompletionPayload` into Gemini's native `systemInstruction`
+ * (strictly top-level static pre-history system prompts) + alternating `contents[]`
+ * (real `user` / `model` turns, cleanly merging only adjacent same-role entries).
+ */
+export function buildGeminiStructuredContents(
+  structured: StructuredChatCompletionPayload,
+  appendUserPrompt?: string,
+): {
+  systemInstructionText: string;
+  contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }>;
+} {
+  const systemInstructionText = structured.systemInstruction.trim();
+  const nonSystemPre = structured.preHistoryMessages.filter((m) => m.role !== 'system');
+  const rawTurns: ChatCompletionMessage[] = [
+    ...nonSystemPre,
+    ...structured.messages,
+    ...(appendUserPrompt?.trim() ? [{ role: 'user' as const, content: appendUserPrompt.trim() }] : []),
+  ];
+
+  const contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
+  for (const msg of rawTurns) {
+    const text = msg.content.trim();
+    if (!text) continue;
+    // Gemini `contents[]` strictly uses 'user' and 'model' roles (in-chat system blocks map to 'user')
+    const geminiRole: 'user' | 'model' = msg.role === 'assistant' ? 'model' : 'user';
+    const prev = contents[contents.length - 1];
+    if (prev && prev.role === geminiRole) {
+      prev.parts[0].text = `${prev.parts[0].text}\n\n${text}`;
+    } else {
+      contents.push({ role: geminiRole, parts: [{ text }] });
+    }
+  }
+  if (contents.length === 0) {
+    contents.push({ role: 'user', parts: [{ text: 'Continue.' }] });
+  }
+  return { systemInstructionText, contents };
+}
+
+/**
+ * Converts a `StructuredChatCompletionPayload` into OpenAI-Compatible `messages[]`
+ * (leading squashed `role: "system"` when `squashSystemMessages` is ON, followed by
+ * real `user`, `assistant`, and in-chat `@ Depth` `system` messages).
+ */
+export function buildOpenAiStructuredMessages(
+  structured: StructuredChatCompletionPayload,
+  appendUserPrompt?: string,
+): ChatCompletionMessage[] {
+  const combined: ChatCompletionMessage[] = [
+    ...structured.preHistoryMessages,
+    ...structured.messages,
+    ...(appendUserPrompt?.trim() ? [{ role: 'user' as const, content: appendUserPrompt.trim() }] : []),
+  ];
+
+  const out: ChatCompletionMessage[] = [];
+  for (const msg of combined) {
+    const text = msg.content.trim();
+    if (!text) continue;
+    const prev = out[out.length - 1];
+    if (structured.squashSystemMessages && msg.role === 'system' && prev && prev.role === 'system') {
+      prev.content = `${prev.content}\n\n${text}`;
+    } else {
+      out.push({ role: msg.role, content: text });
+    }
+  }
+  if (out.length === 0) {
+    out.push({ role: 'user', content: 'Continue.' });
+  }
+  return out;
+}
+
 function resolveEffectiveGeminiServiceTier(
   profile: ConnectionProfile,
   normalizedExtra: Record<string, unknown>,
@@ -409,24 +501,36 @@ function formatGeminiEmptyError(
     : `${providerLabel} returned an empty response (no text candidates returned)`;
 }
 
-function buildVertexGenerateUrl(profile: ConnectionProfile, model: string): string {
+function buildVertexGenerateUrl(profile: ConnectionProfile, model: string, stream = false): string {
+  const action = stream ? 'streamGenerateContent' : 'generateContent';
   const custom = (profile.endpoint ?? '').trim().replace(/\/+$/, '');
+  let base: string;
   if (custom) {
-    if (/:generateContent$/i.test(custom)) return custom;
-    if (/\/models\/[^/]+$/i.test(custom)) return `${custom}:generateContent`;
-    if (/\/models$/i.test(custom)) return `${custom}/${encodeURIComponent(model)}:generateContent`;
-    return `${custom}/publishers/google/models/${encodeURIComponent(model)}:generateContent`;
+    if (/:(?:streamGenerateContent|generateContent)$/i.test(custom)) {
+      base = custom.replace(/:(?:streamGenerateContent|generateContent)$/i, `:${action}`);
+    } else if (/\/models\/[^/]+$/i.test(custom)) {
+      base = `${custom}:${action}`;
+    } else if (/\/models$/i.test(custom)) {
+      base = `${custom}/${encodeURIComponent(model)}:${action}`;
+    } else {
+      base = `${custom}/publishers/google/models/${encodeURIComponent(model)}:${action}`;
+    }
+  } else {
+    const project = (profile.projectId ?? '').trim();
+    const location = (profile.location ?? 'us-central1').trim() || 'us-central1';
+    if (!project) {
+      throw new Error('Vertex AI profile requires either a custom Endpoint URL or a GCP Project ID.');
+    }
+    const host =
+      location === 'global'
+        ? 'https://aiplatform.googleapis.com'
+        : `https://${location}-aiplatform.googleapis.com`;
+    base = `${host}/v1/projects/${encodeURIComponent(project)}/locations/${encodeURIComponent(location)}/publishers/google/models/${encodeURIComponent(model)}:${action}`;
   }
-  const project = (profile.projectId ?? '').trim();
-  const location = (profile.location ?? 'us-central1').trim() || 'us-central1';
-  if (!project) {
-    throw new Error('Vertex AI profile requires either a custom Endpoint URL or a GCP Project ID.');
+  if (stream && !/[?&]alt=sse(?:&|$)/i.test(base)) {
+    base += (base.includes('?') ? '&' : '?') + 'alt=sse';
   }
-  const host =
-    location === 'global'
-      ? 'https://aiplatform.googleapis.com'
-      : `https://${location}-aiplatform.googleapis.com`;
-  return `${host}/v1/projects/${encodeURIComponent(project)}/locations/${encodeURIComponent(location)}/publishers/google/models/${encodeURIComponent(model)}:generateContent`;
+  return base;
 }
 
 export class ProfileHttpError extends Error {
@@ -439,6 +543,280 @@ export class ProfileHttpError extends Error {
     this.httpStatus = httpStatus;
     this.apiErrorMessage = apiErrorMessage;
   }
+}
+
+/**
+ * Helper to create a combined AbortController that cancels on either timeout OR external `abortSignal`.
+ */
+function createTimedAbortController(timeoutMs: number, externalSignal?: AbortSignal): {
+  controller: AbortController;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+  return {
+    controller,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+    },
+  };
+}
+
+/**
+ * Streams SSE `data: ...` payloads from a Fetch Response body safely across arbitrary UTF-8 chunk boundaries.
+ */
+async function readSseDataFrames(
+  res: Response,
+  onData: (payload: string) => void,
+): Promise<void> {
+  const body = res.body;
+  if (!body || typeof body.getReader !== 'function') {
+    const full = await res.text();
+    for (const line of full.split(/\r?\n/)) {
+      if (line.startsWith('data:')) {
+        const payload = line.slice(5).trim();
+        if (payload && payload !== '[DONE]') onData(payload);
+      }
+    }
+    return;
+  }
+
+  const reader = body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? '';
+      for (const line of lines) {
+        if (!line.startsWith('data:')) continue;
+        const payload = line.slice(5).trim();
+        if (!payload || payload === '[DONE]') continue;
+        onData(payload);
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      for (const line of buffer.split(/\r?\n/)) {
+        if (!line.startsWith('data:')) continue;
+        const payload = line.slice(5).trim();
+        if (!payload || payload === '[DONE]') continue;
+        onData(payload);
+      }
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+/**
+ * Splits a live stream containing optional inline `<think>...</think>` tags cleanly into
+ * live `thought` and `prose` views so local models streaming `<think>` update both panels live.
+ */
+function splitLiveInlineThink(rawProseStream: string, nativeThought: string): {
+  liveProse: string;
+  liveThought: string;
+} {
+  const openRe = /<(think|thinking|thought)\b[^>]*>/i;
+  const openMatch = openRe.exec(rawProseStream);
+  if (!openMatch) {
+    return { liveProse: rawProseStream, liveThought: nativeThought };
+  }
+  const tagName = openMatch[1];
+  const closeRe = new RegExp(`</${tagName}>`, 'i');
+  const afterOpenIdx = openMatch.index + openMatch[0].length;
+  const closeMatch = closeRe.exec(rawProseStream.slice(afterOpenIdx));
+  if (!closeMatch) {
+    // Still inside open <think> block
+    const before = rawProseStream.slice(0, openMatch.index);
+    const inThought = rawProseStream.slice(afterOpenIdx);
+    const mergedThought = [nativeThought, inThought].filter(Boolean).join('\n\n');
+    return { liveProse: before, liveThought: mergedThought };
+  }
+  // Closed <think>...</think> block(s) — use full extractor
+  const extracted = extractThinkingBlocks(rawProseStream);
+  const mergedThought = [nativeThought, extracted.thought ?? ''].filter(Boolean).join('\n\n');
+  return { liveProse: extracted.cleaned, liveThought: mergedThought };
+}
+
+async function consumeGeminiSseStream(
+  res: Response,
+  fallbackTier: string | undefined,
+  includeThoughts: boolean,
+  onDelta?: (delta: ProfileStreamDelta) => void,
+): Promise<{
+  text: string;
+  thought?: string;
+  serviceTier?: string;
+  finishReason?: string;
+  blockReason?: string;
+  usage?: { promptTokens?: number; completionTokens?: number };
+}> {
+  let rawProse = '';
+  let nativeThought = '';
+  let finishReason: string | undefined;
+  let blockReason: string | undefined;
+  let serviceTier: string | undefined =
+    res.headers?.get?.('x-gemini-service-tier')?.trim()?.toLowerCase() || fallbackTier;
+  let usage: { promptTokens?: number; completionTokens?: number } | undefined;
+
+  await readSseDataFrames(res, (payload) => {
+    let chunk: Record<string, unknown>;
+    try {
+      chunk = JSON.parse(payload) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    const pf = chunk.promptFeedback as Record<string, unknown> | undefined;
+    if (typeof pf?.blockReason === 'string' && pf.blockReason.trim()) {
+      blockReason = pf.blockReason.trim();
+    }
+    const um = chunk.usageMetadata as Record<string, unknown> | undefined;
+    if (um) {
+      usage = {
+        promptTokens: typeof um.promptTokenCount === 'number' ? um.promptTokenCount : usage?.promptTokens,
+        completionTokens:
+          typeof um.candidatesTokenCount === 'number' ? um.candidatesTokenCount : usage?.completionTokens,
+      };
+      if (typeof um.serviceTier === 'string' && um.serviceTier.trim()) {
+        serviceTier = um.serviceTier.trim().toLowerCase();
+      }
+    }
+    if (typeof chunk.serviceTier === 'string' && chunk.serviceTier.trim()) {
+      serviceTier = chunk.serviceTier.trim().toLowerCase();
+    } else if (typeof chunk.service_tier === 'string' && chunk.service_tier.trim()) {
+      serviceTier = chunk.service_tier.trim().toLowerCase();
+    }
+
+    const candidates = Array.isArray(chunk.candidates) ? chunk.candidates : [];
+    const first = candidates[0] as Record<string, unknown> | undefined;
+    if (typeof first?.finishReason === 'string' && first.finishReason.trim()) {
+      finishReason = first.finishReason.trim();
+    }
+    const content = first?.content as { parts?: Array<Record<string, unknown>> } | undefined;
+    const parts = Array.isArray(content?.parts) ? content.parts : [];
+    let proseDelta = '';
+    let thoughtDelta = '';
+    for (const part of parts) {
+      if (typeof part.text !== 'string' || !part.text) continue;
+      if (part.thought === true) {
+        nativeThought += part.text;
+        thoughtDelta += part.text;
+      } else {
+        rawProse += part.text;
+        proseDelta += part.text;
+      }
+    }
+    if (onDelta && (proseDelta || thoughtDelta)) {
+      const split = splitLiveInlineThink(rawProse, nativeThought);
+      onDelta({
+        ...(proseDelta ? { proseDelta } : {}),
+        ...(thoughtDelta && includeThoughts ? { thoughtDelta } : {}),
+        fullProse: split.liveProse,
+        fullThought: includeThoughts ? split.liveThought : '',
+      });
+    }
+  });
+
+  const inline = extractThinkingBlocks(rawProse.trim());
+  const combinedThought =
+    [nativeThought.trim(), inline.thought?.trim() ?? ''].filter(Boolean).join('\n\n') || undefined;
+  return {
+    text: (inline.cleaned || rawProse).trim(),
+    thought: includeThoughts ? combinedThought : undefined,
+    serviceTier: serviceTier || 'standard',
+    finishReason,
+    blockReason,
+    usage,
+  };
+}
+
+async function consumeOpenAiSseStream(
+  res: Response,
+  fallbackModel: string,
+  isFlexOpenAi: boolean,
+  includeThoughts: boolean,
+  onDelta?: (delta: ProfileStreamDelta) => void,
+): Promise<ProfileGenerationResult> {
+  let rawProse = '';
+  let nativeThought = '';
+  let resolvedModel = fallbackModel;
+  let serviceTier: string | undefined;
+  let usage: { promptTokens?: number; completionTokens?: number } | undefined;
+
+  await readSseDataFrames(res, (payload) => {
+    let chunk: {
+      model?: string;
+      service_tier?: string;
+      usage?: { prompt_tokens?: number; completion_tokens?: number };
+      choices?: Array<{
+        delta?: {
+          content?: string;
+          reasoning_content?: string;
+          reasoning?: string;
+          thought?: string;
+        };
+        text?: string;
+      }>;
+    };
+    try {
+      chunk = JSON.parse(payload);
+    } catch {
+      return;
+    }
+    if (chunk.model) resolvedModel = chunk.model;
+    if (chunk.service_tier) serviceTier = chunk.service_tier;
+    if (chunk.usage) {
+      usage = {
+        promptTokens: chunk.usage.prompt_tokens,
+        completionTokens: chunk.usage.completion_tokens,
+      };
+    }
+    const delta = chunk.choices?.[0]?.delta;
+    const thoughtPart = delta?.reasoning_content ?? delta?.reasoning ?? delta?.thought ?? '';
+    const prosePart = delta?.content ?? chunk.choices?.[0]?.text ?? '';
+    if (thoughtPart) nativeThought += thoughtPart;
+    if (prosePart) rawProse += prosePart;
+    if (onDelta && (prosePart || thoughtPart)) {
+      const split = splitLiveInlineThink(rawProse, nativeThought);
+      onDelta({
+        ...(prosePart ? { proseDelta: prosePart } : {}),
+        ...(thoughtPart && includeThoughts ? { thoughtDelta: thoughtPart } : {}),
+        fullProse: split.liveProse,
+        fullThought: includeThoughts ? split.liveThought : '',
+      });
+    }
+  });
+
+  const inline = extractThinkingBlocks(rawProse.trim());
+  const combinedThought = includeThoughts
+    ? [nativeThought.trim(), inline.thought?.trim() ?? ''].filter(Boolean).join('\n\n') || undefined
+    : undefined;
+  return {
+    text: (inline.cleaned || rawProse).trim(),
+    thought: combinedThought,
+    model: resolvedModel,
+    serviceTier: serviceTier || (isFlexOpenAi ? 'flex' : 'standard'),
+    usage,
+  };
 }
 
 export async function fetchProfileModels(profile: ConnectionProfile): Promise<string[]> {
@@ -544,13 +922,24 @@ function buildFinalGeminiRequest(
   );
   if (thinkingConfig) generationConfig.thinkingConfig = thinkingConfig;
 
+  let systemText: string;
+  let contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }>;
+  if (req.structuredPayload) {
+    const builtStruct = buildGeminiStructuredContents(req.structuredPayload, req.appendUserPrompt);
+    systemText = builtStruct.systemInstructionText;
+    contents = builtStruct.contents;
+  } else {
+    systemText = req.systemPrompt.trim();
+    contents = [{ role: 'user', parts: [{ text: req.userPrompt }] }];
+  }
+
   let body: Record<string, unknown> = {
-    contents: [{ role: 'user', parts: [{ text: req.userPrompt }] }],
-    ...(req.systemPrompt.trim()
+    contents,
+    ...(systemText
       ? {
           systemInstruction: includeSystemRole
-            ? { role: 'system', parts: [{ text: req.systemPrompt }] }
-            : { parts: [{ text: req.systemPrompt }] },
+            ? { role: 'system', parts: [{ text: systemText }] }
+            : { parts: [{ text: systemText }] },
         }
       : {}),
     ...(req.enableWebSearch ? { tools: [{ googleSearch: {} }] } : {}),
@@ -591,6 +980,15 @@ function buildFinalGeminiRequest(
   };
 }
 
+function isSseResponse(res: Response, requestedStream: boolean): boolean {
+  if (!requestedStream) return false;
+  const ct = res.headers?.get?.('content-type')?.toLowerCase() ?? '';
+  if (ct.includes('text/event-stream')) return true;
+  if (ct.includes('application/json')) return false;
+  // If header omitted in mocks/proxies, check if a ReadableStream body exists
+  return Boolean(res.body && typeof res.body.getReader === 'function');
+}
+
 export async function generateWithProfile(
   profile: ConnectionProfile,
   req: ProfileGenerationRequest,
@@ -600,22 +998,29 @@ export async function generateWithProfile(
   }
 
   const model = (profile.modelId ?? '').trim();
+  const wantStream = Boolean(req.stream);
+  const includeThoughts = req.includeThoughts !== false;
 
   if (profile.type === 'google_ai_studio') {
     const apiKey = (profile.apiKey ?? '').trim();
     if (!apiKey) throw new Error(`Connection profile "${profile.name}" is missing a Google AI Studio API Key.`);
     const resolvedModel = model || 'gemini-2.5-flash';
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(resolvedModel)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const action = wantStream ? 'streamGenerateContent' : 'generateContent';
+    const sseQuery = wantStream ? 'alt=sse&' : '';
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(resolvedModel)}:${action}?${sseQuery}key=${encodeURIComponent(apiKey)}`;
 
     const built = buildFinalGeminiRequest(profile, req, resolvedModel, false);
     const timeoutMs = req.timeoutMs ?? (built.isFlex ? FLEX_MODE_TIMEOUT_MS : DEFAULT_TIMEOUT_MS);
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const { controller, cleanup } = createTimedAbortController(timeoutMs, req.abortSignal);
 
     try {
       const res = await fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...built.extraHeaders },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(wantStream ? { Accept: 'text/event-stream' } : {}),
+          ...built.extraHeaders,
+        },
         body: JSON.stringify(built.body),
         signal: controller.signal,
       });
@@ -623,21 +1028,25 @@ export async function generateWithProfile(
         const errMsg = extractApiErrorMessage(res.status, await res.text().catch(() => ''));
         throw new ProfileHttpError('Google AI Studio', res.status, errMsg);
       }
-      const data = (await res.json()) as Record<string, unknown>;
-      const extracted = extractGeminiResponse(data, res.headers, built.effectiveTier);
+      const extracted = isSseResponse(res, wantStream)
+        ? await consumeGeminiSseStream(res, built.effectiveTier, includeThoughts, req.onDelta)
+        : extractGeminiResponse((await res.json()) as Record<string, unknown>, res.headers, built.effectiveTier);
       if (!extracted.text) {
         throw new Error(formatGeminiEmptyError('Google AI Studio', extracted));
       }
       return { ...extracted, model: resolvedModel };
     } finally {
-      clearTimeout(timer);
+      cleanup();
     }
   }
 
   if (profile.type === 'vertex_ai') {
     const resolvedModel = model || 'gemini-2.5-flash';
-    let url = buildVertexGenerateUrl(profile, resolvedModel);
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    let url = buildVertexGenerateUrl(profile, resolvedModel, wantStream);
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...(wantStream ? { Accept: 'text/event-stream' } : {}),
+    };
     const bearer = (profile.bearerToken ?? '').trim();
     const apiKey = (profile.apiKey ?? '').trim();
     if (bearer) {
@@ -655,8 +1064,7 @@ export async function generateWithProfile(
     Object.assign(headers, built.extraHeaders);
 
     const timeoutMs = req.timeoutMs ?? (built.isFlex ? FLEX_MODE_TIMEOUT_MS : DEFAULT_TIMEOUT_MS);
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const { controller, cleanup } = createTimedAbortController(timeoutMs, req.abortSignal);
 
     try {
       const res = await fetch(url, {
@@ -669,35 +1077,40 @@ export async function generateWithProfile(
         const errMsg = extractApiErrorMessage(res.status, await res.text().catch(() => ''));
         throw new ProfileHttpError('Vertex AI', res.status, errMsg);
       }
-      const data = (await res.json()) as Record<string, unknown>;
-      const extracted = extractGeminiResponse(data, res.headers, built.effectiveTier);
+      const extracted = isSseResponse(res, wantStream)
+        ? await consumeGeminiSseStream(res, built.effectiveTier, includeThoughts, req.onDelta)
+        : extractGeminiResponse((await res.json()) as Record<string, unknown>, res.headers, built.effectiveTier);
       if (!extracted.text) {
         throw new Error(formatGeminiEmptyError('Vertex AI', extracted));
       }
       return { ...extracted, model: resolvedModel };
     } finally {
-      clearTimeout(timer);
+      cleanup();
     }
   }
 
-  // OpenAI-Compatible / Local LM Studio
+  // OpenAI-Compatible / Local LM Studio / NanoGPT / OpenRouter
   const base = normalizeOpenAiBaseUrl(profile.baseUrl);
   const url = `${base}/chat/completions`;
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...(wantStream ? { Accept: 'text/event-stream' } : {}),
+  };
   if (profile.apiKey?.trim()) {
     headers.Authorization = `Bearer ${profile.apiKey.trim()}`;
   }
 
-  const messages: Array<{ role: 'system' | 'user'; content: string }> = [];
-  if (req.systemPrompt.trim()) {
-    messages.push({ role: 'system', content: req.systemPrompt });
-  }
-  messages.push({ role: 'user', content: req.userPrompt });
+  const messages: ChatCompletionMessage[] = req.structuredPayload
+    ? buildOpenAiStructuredMessages(req.structuredPayload, req.appendUserPrompt)
+    : [
+        ...(req.systemPrompt.trim() ? [{ role: 'system' as const, content: req.systemPrompt }] : []),
+        { role: 'user' as const, content: req.userPrompt },
+      ];
 
   let body: Record<string, unknown> = {
     model: model || 'local-model',
     messages,
-    stream: false,
+    stream: wantStream,
   };
   if (req.maxTokens && req.maxTokens > 0) body.max_tokens = req.maxTokens;
   if (typeof req.temperature === 'number') body.temperature = req.temperature;
@@ -714,8 +1127,7 @@ export async function generateWithProfile(
   const isFlexOpenAi =
     typeof body.service_tier === 'string' && body.service_tier.trim().toLowerCase() === 'flex';
   const timeoutMs = req.timeoutMs ?? (isFlexOpenAi ? FLEX_MODE_TIMEOUT_MS : DEFAULT_TIMEOUT_MS);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const { controller, cleanup } = createTimedAbortController(timeoutMs, req.abortSignal);
 
   try {
     const res = await fetch(url, {
@@ -728,6 +1140,20 @@ export async function generateWithProfile(
       const errMsg = extractApiErrorMessage(res.status, await res.text().catch(() => ''));
       throw new ProfileHttpError('OpenAI-Compatible', res.status, errMsg);
     }
+    if (isSseResponse(res, Boolean(body.stream))) {
+      const streamed = await consumeOpenAiSseStream(
+        res,
+        model || 'local-model',
+        isFlexOpenAi,
+        includeThoughts,
+        req.onDelta,
+      );
+      if (!streamed.text) {
+        throw new Error(`Endpoint ${base} returned an empty streamed completion.`);
+      }
+      return streamed;
+    }
+
     const data = (await res.json()) as {
       model?: string;
       service_tier?: string;
@@ -747,7 +1173,7 @@ export async function generateWithProfile(
     const inline = extractThinkingBlocks(rawContent);
     const nativeThought = (msg?.reasoning_content ?? msg?.reasoning ?? msg?.thought ?? '').trim();
     const combinedThought =
-      req.includeThoughts === false
+      !includeThoughts
         ? undefined
         : [nativeThought, inline.thought ?? ''].filter(Boolean).join('\n\n') || undefined;
     const text = inline.cleaned || rawContent;
@@ -767,7 +1193,7 @@ export async function generateWithProfile(
         : undefined,
     };
   } finally {
-    clearTimeout(timer);
+    cleanup();
   }
 }
 

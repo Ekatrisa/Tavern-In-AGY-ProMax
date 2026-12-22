@@ -2,7 +2,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { assembleSessionStart } from '../src/core/prompt-assembler.js';
+import {
+  assembleChatCompletionMessages,
+  assembleSessionStart,
+} from '../src/core/prompt-assembler.js';
 import { resolveChatCompletionSettings } from '../src/core/chat-completion.js';
 import { handlePreToolUse } from '../src/agy/hook-pre-tool-use.js';
 import { commitStoryTurn } from '../src/agy/commit-turn.js';
@@ -29,6 +32,8 @@ import {
 import { foldUnknownCustomTags, splitFloorSegments } from '../src/core/regex-engine.js';
 import { proseTextToStMesHtml } from '../src/ui/sandbox-shim.js';
 import {
+  buildGeminiStructuredContents,
+  buildOpenAiStructuredMessages,
   FLEX_MODE_TIMEOUT_MS,
   generateWithProfile,
   parseExtraBody,
@@ -1689,6 +1694,208 @@ describe('SillyTavern Chat Completion workflow', () => {
     } finally {
       setTimeoutSpy.mockRestore();
       vi.unstubAllGlobals();
+    }
+  });
+
+  it('assembles true structured multi-turn payloads (systemInstruction + alternating contents[]/messages[] with @ Depth N) and streams live SSE thoughts + prose on Gemini & OpenAI-compat', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-struct-stream-'));
+    try {
+      const log = new StoryLogStore(tmpDir);
+      log.appendTurn('card-struct', {
+        userMessage: 'I step into the lantern-lit bookshop.',
+        narrative: 'The brass bell chimes overhead as Mara glances up from her ledger.',
+      });
+      const turns = log.readTurns('card-struct');
+      const card = { ...makeBaseCard(), id: 'card-struct', name: 'Mara', firstMessage: 'Rain taps on the shop window.' };
+      const preset = parsePresetJson({
+        prompts: [
+          { identifier: 'main', name: 'Main Prompt', role: 'system', content: 'STATIC_MAIN_PROMPT', enabled: true },
+          { identifier: 'worldInfoBefore', name: 'World Info (before)', role: 'system', marker: true, enabled: true },
+          { identifier: 'charDescription', name: 'Char Description', role: 'system', marker: true, enabled: true },
+          { identifier: 'chatHistory', name: 'Chat History', role: 'system', marker: true, enabled: true },
+          {
+            identifier: 'depth1-dynamic',
+            name: 'Dynamic Outlet @1',
+            role: 'user',
+            injection_position: 1,
+            injection_depth: 1,
+            injection_order: 100,
+            content: 'OUTLET_AT_DEPTH_1',
+            enabled: true,
+          },
+          {
+            identifier: 'depth0-gm',
+            name: 'GM Notebook @0',
+            role: 'system',
+            injection_position: 1,
+            injection_depth: 0,
+            injection_order: 100,
+            content: '<internal_gmnotebook>DEPTH_0_REMINDER</internal_gmnotebook>',
+            enabled: true,
+          },
+        ],
+      });
+
+      const structured = assembleChatCompletionMessages({
+        config: {
+          ...makeBaseConfig(),
+          activeCardId: card.id,
+          aiLoreNotebook: { enabled: true, allowAiSelfUpdates: false, targetTokenBudget: 2000 },
+        },
+        card,
+        preset,
+        lorebooks: [],
+        session: makeSession(),
+        historyItemsBuilder: (budget, opts) =>
+          log.collectBudgetedHistoryItems(turns, card.name, 'User', {
+            maxContextTokens: budget,
+            namesBehavior: opts.namesBehavior,
+            hasOpening: true,
+            openingText: card.firstMessage,
+          }),
+        currentUserInput: 'I ask Mara about the missing folio.',
+        loreNotebookText: 'NOTEBOOK_ARC_FACT',
+      });
+
+      // 1) systemInstruction contains strictly static pre-history prompts — NEVER Chat History or ### Turn N!
+      expect(structured.systemInstruction).toContain('STATIC_MAIN_PROMPT');
+      expect(structured.systemInstruction).not.toContain('I step into the lantern-lit bookshop.');
+      expect(structured.systemInstruction).not.toContain('The brass bell chimes overhead');
+      expect(structured.systemInstruction).not.toContain('### Turn');
+
+      // 2) Gemini structured contents[] preserves alternating real turns + exact @ Depth 1 / @ Depth 0 ordering
+      const geminiBuilt = buildGeminiStructuredContents(structured);
+      expect(geminiBuilt.systemInstructionText).toContain('STATIC_MAIN_PROMPT');
+      expect(geminiBuilt.contents.length).toBeGreaterThanOrEqual(4);
+      // Opening #0 (model) -> User #1 (user) -> AI #2 (model) -> Depth 1 + Notebook + Latest User #3 + Depth 0 (user)
+      expect(geminiBuilt.contents[0].role).toBe('model');
+      expect(geminiBuilt.contents[0].parts[0].text).toContain('Rain taps on the shop window.');
+      expect(geminiBuilt.contents[1].role).toBe('user');
+      expect(geminiBuilt.contents[1].parts[0].text).toContain('I step into the lantern-lit bookshop.');
+      expect(geminiBuilt.contents[2].role).toBe('model');
+      expect(geminiBuilt.contents[2].parts[0].text).toContain('The brass bell chimes overhead');
+      const tailUserText = geminiBuilt.contents[geminiBuilt.contents.length - 1].parts[0].text;
+      expect(tailUserText.indexOf('NOTEBOOK_ARC_FACT')).toBeLessThan(tailUserText.indexOf('I ask Mara about the missing folio.'));
+      expect(tailUserText.indexOf('OUTLET_AT_DEPTH_1')).toBeLessThan(tailUserText.indexOf('I ask Mara about the missing folio.'));
+      expect(tailUserText.indexOf('I ask Mara about the missing folio.')).toBeLessThan(tailUserText.indexOf('DEPTH_0_REMINDER'));
+
+      // 3) OpenAI structured messages[] preserves leading system + real assistant/user turns + Depth 0 tail
+      const oaMessages = buildOpenAiStructuredMessages(structured);
+      expect(oaMessages[0].role).toBe('system');
+      expect(oaMessages[0].content).toContain('STATIC_MAIN_PROMPT');
+      expect(oaMessages[0].content).not.toContain('The brass bell chimes overhead');
+      expect(oaMessages.some((m) => m.role === 'assistant' && m.content.includes('The brass bell chimes overhead'))).toBe(true);
+      expect(oaMessages.some((m) => m.role === 'user' && m.content.includes('I step into the lantern-lit bookshop.'))).toBe(true);
+      const latestUserIdx = oaMessages.findIndex((m) => m.role === 'user' && m.content.includes('I ask Mara about the missing folio.'));
+      const depth0Idx = oaMessages.findIndex((m) => m.content.includes('DEPTH_0_REMINDER'));
+      expect(latestUserIdx).toBeGreaterThan(0);
+      expect(depth0Idx).toBeGreaterThan(latestUserIdx);
+
+      // 4) Live SSE Streaming on Google AI Studio (:streamGenerateContent?alt=sse + Flex) & OpenAI-Compat (stream: true)
+      const makeSseStream = (chunks: string[]) => {
+        const encoder = new TextEncoder();
+        return new ReadableStream<Uint8Array>({
+          start(controller) {
+            for (const c of chunks) controller.enqueue(encoder.encode(c));
+            controller.close();
+          },
+        });
+      };
+
+      const capturedRequests: Array<{ url: string; headers: Record<string, string>; body: Record<string, unknown> }> = [];
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: unknown, init?: { headers?: Record<string, string>; body?: string }) => {
+          const urlStr = String(url);
+          capturedRequests.push({
+            url: urlStr,
+            headers: init?.headers ?? {},
+            body: init?.body ? (JSON.parse(init.body) as Record<string, unknown>) : {},
+          });
+          if (urlStr.includes(':streamGenerateContent')) {
+            return new Response(
+              makeSseStream([
+                `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ thought: true, text: 'Plan: ' }] } }] })}\n\n`,
+                `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ thought: true, text: 'reveal the ledger.' }] } }] })}\n\n`,
+                `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'Mara slid ' }] } }] })}\n\n`,
+                `data: ${JSON.stringify({ serviceTier: 'flex', candidates: [{ finishReason: 'STOP', content: { parts: [{ text: 'the folio across.' }] } }] })}\n\n`,
+              ]),
+              { status: 200, headers: { 'Content-Type': 'text/event-stream', 'x-gemini-service-tier': 'flex' } },
+            );
+          }
+          return new Response(
+            makeSseStream([
+              `data: ${JSON.stringify({ model: 'qwen3-local', choices: [{ delta: { reasoning_content: 'Check tone. ' } }] })}\n\n`,
+              `data: ${JSON.stringify({ model: 'qwen3-local', choices: [{ delta: { content: 'She whispered, ' } }] })}\n\n`,
+              `data: ${JSON.stringify({ model: 'qwen3-local', choices: [{ delta: { content: '"Take this."' } }] })}\n\n`,
+              'data: [DONE]\n\n',
+            ]),
+            { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+          );
+        }),
+      );
+
+      try {
+        const geminiDeltas: Array<{ fullProse: string; fullThought: string }> = [];
+        const gemStreamRes = await generateWithProfile(
+          {
+            id: 'g-stream',
+            name: 'Gemini Flex Stream',
+            type: 'google_ai_studio',
+            apiKey: 'AIzaTest',
+            modelId: 'gemini-2.5-pro',
+            thinkingLevel: 'medium',
+            serviceTier: 'flex',
+          },
+          {
+            systemPrompt: '',
+            userPrompt: 'I ask Mara about the missing folio.',
+            structuredPayload: structured,
+            stream: true,
+            includeThoughts: true,
+            onDelta: (d) => geminiDeltas.push({ fullProse: d.fullProse, fullThought: d.fullThought }),
+          },
+        );
+        expect(capturedRequests[0].url).toContain(':streamGenerateContent?alt=sse');
+        expect(capturedRequests[0].headers['x-gemini-service-tier']).toBe('flex');
+        expect(capturedRequests[0].body.serviceTier).toBe('flex');
+        expect(Array.isArray(capturedRequests[0].body.contents)).toBe(true);
+        expect((capturedRequests[0].body.contents as unknown[]).length).toBeGreaterThanOrEqual(4);
+        expect(geminiDeltas.length).toBe(4);
+        expect(geminiDeltas[1].fullThought).toBe('Plan: reveal the ledger.');
+        expect(gemStreamRes.thought).toBe('Plan: reveal the ledger.');
+        expect(gemStreamRes.text).toBe('Mara slid the folio across.');
+        expect(gemStreamRes.serviceTier).toBe('flex');
+
+        const oaDeltas: Array<{ fullProse: string; fullThought: string }> = [];
+        const oaStreamRes = await generateWithProfile(
+          {
+            id: 'oa-stream',
+            name: 'LM Studio Stream',
+            type: 'openai_compatible',
+            baseUrl: 'http://localhost:1234/v1',
+            modelId: 'qwen3-local',
+          },
+          {
+            systemPrompt: '',
+            userPrompt: 'I ask Mara about the missing folio.',
+            structuredPayload: structured,
+            stream: true,
+            includeThoughts: true,
+            onDelta: (d) => oaDeltas.push({ fullProse: d.fullProse, fullThought: d.fullThought }),
+          },
+        );
+        expect(capturedRequests[1].body.stream).toBe(true);
+        expect(Array.isArray(capturedRequests[1].body.messages)).toBe(true);
+        expect((capturedRequests[1].body.messages as unknown[]).length).toBeGreaterThanOrEqual(4);
+        expect(oaDeltas.length).toBe(3);
+        expect(oaStreamRes.thought).toBe('Check tone.');
+        expect(oaStreamRes.text).toBe('She whispered, "Take this."');
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

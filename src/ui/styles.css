@@ -3281,3 +3281,41 @@ body[data-theme="dark"] .conn-test-banner.error,
 .app-shell .conn-test-banner.error {
   color: #d94141;
 }
+
+/* --- Live SSE Streaming Card (Thought Process + Story Prose) --- */
+.streaming-paper {
+  border-left: 3px solid var(--ink-accent);
+}
+
+.streaming-thought {
+  margin-bottom: 8px;
+}
+
+.streaming-thought-body {
+  margin: 6px 0 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--font-ui);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-text-muted);
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.streaming-prose {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.stream-cursor {
+  display: inline-block;
+  margin-left: 2px;
+  color: var(--ink-accent);
+  animation: streamCursorBlink 0.9s steps(2, start) infinite;
+}
+
+@keyframes streamCursorBlink {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0; }
+}

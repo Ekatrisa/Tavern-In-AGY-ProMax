@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { clearTurnHandoff } from '../core/story-turn-handoff.js';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -3774,6 +3774,7 @@ registerAppAction(
     const generated = await generateWithProfile(target, {
       systemPrompt: assembled.bundle.systemMessage,
       userPrompt: trimmed,
+      structuredPayload: assembled.bundle.chatCompletion,
       maxTokens: cc.maxResponseTokens,
       temperature: cc.temperature,
       topP: cc.topP,
@@ -3819,6 +3820,256 @@ registerAppAction(
         generatedModel: generated.model,
         usage: generated.usage,
       },
+    };
+  },
+);
+
+interface ExternalStreamSession {
+  streamId: string;
+  profileName: string;
+  modelId: string;
+  status: 'streaming' | 'done' | 'error' | 'aborted';
+  prose: string;
+  thought: string;
+  generatedModel?: string;
+  serviceTier?: string;
+  error?: string;
+  committedBootstrap?: Record<string, unknown>;
+  abortController: AbortController;
+  startedAt: number;
+  updatedAt: number;
+}
+
+const activeExternalStreams = new Map<string, ExternalStreamSession>();
+
+function pruneStaleExternalStreams(): void {
+  const cutoff = Date.now() - 30 * 60 * 1000;
+  for (const [id, st] of activeExternalStreams.entries()) {
+    if (st.updatedAt < cutoff) {
+      try {
+        st.abortController.abort();
+      } catch {
+        // ignore
+      }
+      activeExternalStreams.delete(id);
+    }
+  }
+}
+
+registerAppAction(
+  'story_app_start_stream_turn',
+  {
+    title: 'Start Live Streaming Turn via External/Local Connection Profile',
+    description:
+      'Assembles a true structured multi-turn Chat Completion payload (systemInstruction + alternating contents[]/messages[]) and starts live SSE streaming of thoughts and prose in the Node backend.',
+    inputSchema: {
+      userMessage: z.string().optional(),
+      replyToTrailingUser: z.boolean().optional(),
+      profileId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ userMessage, replyToTrailingUser, profileId }) => {
+    pruneStaleExternalStreams();
+    const configNow = storage.getConfig();
+    const storyKeyNow = getActiveStoryKey(configNow);
+    const allTurnsNow = storyLog.readTurns(storyKeyNow);
+    const lastTurnNow = allTurnsNow.length > 0 ? allTurnsNow[allTurnsNow.length - 1] : undefined;
+    const rawTrimmed = (userMessage ?? '').trim();
+    const isTrailingReply = Boolean(
+      lastTurnNow?.userOnly &&
+        (replyToTrailingUser || !rawTrimmed || rawTrimmed === (lastTurnNow.userMessage ?? '').trim()),
+    );
+    const trimmed = isTrailingReply
+      ? ((lastTurnNow?.userMessage ?? '').trim() || 'Continue.')
+      : rawTrimmed;
+    if (!trimmed) throw new Error('Message text cannot be empty.');
+    const target = resolveTargetProfile(profileId);
+    if (target.type === 'antigravity_native') {
+      throw new Error('Antigravity Native uses the host chat window; select an external or local profile for streaming.');
+    }
+    const assembled = await assembleDirectGenerationBundle(storage, storyLog, {
+      pendingInput: trimmed,
+      ...(isTrailingReply ? { overrideTurns: allTurnsNow.slice(0, -1) } : {}),
+      omitDeliveryBlock: true,
+    });
+    if (!assembled) {
+      throw new Error('No active character card selected.');
+    }
+
+    const cc = assembled.bundle.tokenReport.settings;
+    const streamId = randomUUID();
+    const now = Date.now();
+    const streamState: ExternalStreamSession = {
+      streamId,
+      profileName: target.name,
+      modelId: target.modelId || '',
+      status: 'streaming',
+      prose: '',
+      thought: '',
+      abortController: new AbortController(),
+      startedAt: now,
+      updatedAt: now,
+    };
+    activeExternalStreams.set(streamId, streamState);
+
+    // Run SSE stream asynchronously so UI can poll live thoughts + prose every ~150ms
+    void (async () => {
+      try {
+        const generated = await generateWithProfile(target, {
+          systemPrompt: assembled.bundle.systemMessage,
+          userPrompt: trimmed,
+          structuredPayload: assembled.bundle.chatCompletion,
+          maxTokens: cc.maxResponseTokens,
+          temperature: cc.temperature,
+          topP: cc.topP,
+          topK: cc.topK,
+          frequencyPenalty: cc.frequencyPenalty,
+          presencePenalty: cc.presencePenalty,
+          enableWebSearch: cc.enableWebSearch,
+          includeThoughts: assembled.config.showModelThinking !== false,
+          stream: cc.streaming !== false,
+          abortSignal: streamState.abortController.signal,
+          onDelta: (delta) => {
+            streamState.prose = delta.fullProse;
+            streamState.thought = delta.fullThought;
+            streamState.updatedAt = Date.now();
+          },
+        });
+
+        if (streamState.abortController.signal.aborted) {
+          streamState.status = 'aborted';
+          streamState.updatedAt = Date.now();
+          return;
+        }
+
+        const shared = storage.getSession(DEFAULT_SESSION_ID);
+        clearTurnHandoff(shared);
+        shared.lastIssuedCommitId = undefined;
+        shared.variables = assembled.bundle.variables;
+        shared.lorebookTimedState = assembled.bundle.nextLorebookTimedState;
+        if (Object.keys(shared.statData ?? {}).length === 0 && Object.keys(assembled.bundle.statData ?? {}).length > 0) {
+          shared.statData = { ...assembled.bundle.statData };
+        }
+        storage.saveSession(shared);
+
+        const committed = await commitStoryTurn(
+          {
+            userMessage: isTrailingReply ? (lastTurnNow?.userMessage ?? '') : trimmed,
+            narrative: generated.text,
+            thought: generated.thought,
+            promptSnapshot: {
+              ...assembled.bundle.promptSnapshot,
+              model: generated.model,
+            },
+          },
+          storage,
+          storyLog,
+        );
+        if (!committed.ok) {
+          streamState.status = 'error';
+          streamState.error = committed.errorMessage;
+          streamState.updatedAt = Date.now();
+          return;
+        }
+        streamState.prose = generated.text;
+        streamState.thought = generated.thought ?? streamState.thought;
+        streamState.generatedModel = generated.model;
+        streamState.serviceTier = generated.serviceTier;
+        streamState.committedBootstrap = buildBootstrapPayload() as unknown as Record<string, unknown>;
+        streamState.status = 'done';
+        streamState.updatedAt = Date.now();
+      } catch (err) {
+        if (streamState.abortController.signal.aborted || (err instanceof Error && err.name === 'AbortError' && streamState.status === 'aborted')) {
+          streamState.status = 'aborted';
+          streamState.error = 'Generation stopped by user.';
+        } else {
+          streamState.status = 'error';
+          streamState.error =
+            err instanceof Error && err.name === 'AbortError'
+              ? 'Request timed out'
+              : err instanceof Error
+                ? err.message
+                : String(err);
+        }
+        streamState.updatedAt = Date.now();
+      }
+    })();
+
+    return {
+      content: [{ type: 'text', text: `Started stream ${streamId}` }],
+      structuredContent: {
+        streamId,
+        profileName: target.name,
+        modelId: target.modelId || '',
+        streaming: cc.streaming !== false,
+      },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_poll_stream_turn',
+  {
+    title: 'Poll Live External Stream State',
+    description: 'Returns live streamed thought & prose buffers for an active external generation stream.',
+    inputSchema: {
+      streamId: z.string(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ streamId }) => {
+    const st = activeExternalStreams.get(streamId);
+    if (!st) {
+      return {
+        content: [{ type: 'text', text: 'stream not found' }],
+        structuredContent: { found: false, status: 'error', error: 'Stream session expired or not found.' },
+      };
+    }
+    const payload = {
+      found: true,
+      status: st.status,
+      prose: st.prose,
+      thought: st.thought,
+      generatedModel: st.generatedModel,
+      serviceTier: st.serviceTier,
+      error: st.error,
+      ...(st.status === 'done' && st.committedBootstrap ? { bootstrap: st.committedBootstrap } : {}),
+    };
+    if (st.status === 'done' || st.status === 'error' || st.status === 'aborted') {
+      activeExternalStreams.delete(streamId);
+    }
+    return {
+      content: [],
+      structuredContent: payload,
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_abort_stream_turn',
+  {
+    title: 'Abort Live External Stream',
+    description: 'Cancels an in-flight external streaming turn cleanly via AbortController.',
+    inputSchema: {
+      streamId: z.string(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ streamId }) => {
+    const st = activeExternalStreams.get(streamId);
+    if (st) {
+      st.status = 'aborted';
+      st.updatedAt = Date.now();
+      try {
+        st.abortController.abort();
+      } catch {
+        // ignore
+      }
+    }
+    return {
+      content: [{ type: 'text', text: 'aborted' }],
+      structuredContent: { ok: true },
     };
   },
 );
@@ -5148,6 +5399,8 @@ registerAppAction(
     const generated = await generateWithProfile(target, {
       systemPrompt: assembled.bundle.systemMessage,
       userPrompt: impersonatePrompt,
+      structuredPayload: assembled.bundle.chatCompletion,
+      appendUserPrompt: impersonatePrompt,
       maxTokens: Math.min(cc.maxResponseTokens || 1200, 1500),
       temperature: cc.temperature,
       topP: cc.topP,
@@ -5203,6 +5456,7 @@ registerAppAction(
       const generated = await generateWithProfile(target, {
         systemPrompt: assembled.bundle.systemMessage,
         userPrompt: trailingPrompt,
+        structuredPayload: assembled.bundle.chatCompletion,
         maxTokens: cc.maxResponseTokens,
         temperature: cc.temperature,
         topP: cc.topP,
@@ -5256,6 +5510,8 @@ registerAppAction(
     const generated = await generateWithProfile(target, {
       systemPrompt: assembled.bundle.systemMessage,
       userPrompt: continuePrompt,
+      structuredPayload: assembled.bundle.chatCompletion,
+      appendUserPrompt: continuePrompt,
       maxTokens: cc.maxResponseTokens,
       temperature: cc.temperature,
       topP: cc.topP,
