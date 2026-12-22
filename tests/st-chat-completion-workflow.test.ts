@@ -29,7 +29,8 @@ import {
   sortEntriesByOrder,
   recalculateOrdersAfterMove,
 } from '../src/core/lorebook-engine.js';
-import { foldUnknownCustomTags, splitFloorSegments } from '../src/core/regex-engine.js';
+import { foldUnknownCustomTags, resolveRegexScripts, splitFloorSegments } from '../src/core/regex-engine.js';
+import { normalizePayloadText } from '../src/core/text-normalize.js';
 import { proseTextToStMesHtml } from '../src/ui/sandbox-shim.js';
 import {
   buildGeminiStructuredContents,
@@ -1891,6 +1892,247 @@ describe('SillyTavern Chat Completion workflow', () => {
         expect(oaDeltas.length).toBe(3);
         expect(oaStreamRes.thought).toBe('Check tone.');
         expect(oaStreamRes.text).toBe('She whispered, "Take this."');
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('normalizes \\r\\n and double-escaped \\\\n, removes fake --- dividers, emits distinct Gemini systemInstruction.parts when squash is OFF, and runs Prompt-Only regexes at exact Depth on structured contents[]', async () => {
+    // 1) Unit checks on normalizePayloadText
+    expect(
+      normalizePayloadText(
+        'Line A\r\n<internal_states><details><summary>NPC</summary>\\n- <b>Mara</b> | alert\\nLine 2</details></internal_states>',
+      ),
+    ).toBe('Line A\n<internal_states><details><summary>NPC</summary>\n- <b>Mara</b> | alert\nLine 2</details></internal_states>');
+    // Preserves inline/fenced code, EJS templates, and Windows paths
+    expect(normalizePayloadText('Path C:\\new\\notes and `a\\nb`')).toBe('Path C:\\new\\notes and `a\\nb`');
+    expect(normalizePayloadText('<% const x = s.split("\\n"); %>\r\nOK')).toBe('<% const x = s.split("\\n"); %>\nOK');
+
+    // 2) Imported .jsonl turns normalize \r\n and double-escaped \\n inside <internal_states>
+    const jsonlRaw = [
+      JSON.stringify({ user_name: 'Alex', character_name: 'Mara' }),
+      JSON.stringify({ name: 'Alex', is_user: true, mes: 'Hello\r\nWorld' }),
+      JSON.stringify({
+        name: 'Mara',
+        is_user: false,
+        mes: 'Prose line 1\r\nProse line 2\r\n<internal_states>\\n- <b>Mood</b> | calm\\n</internal_states>',
+      }),
+    ].join('\n');
+    const imported = parseSillyTavernChatJsonl(jsonlRaw, { preserveMessageIds: true });
+    expect(imported.turns[0].userMessage).toBe('Hello\nWorld');
+    expect(imported.turns[0].narrative).toBe(
+      'Prose line 1\nProse line 2\n<internal_states>\n- <b>Mood</b> | calm\n</internal_states>',
+    );
+    expect(imported.turns[0].narrative).not.toContain('\r');
+    expect(imported.turns[0].narrative).not.toContain('\\n');
+
+    // 3) Structured payload: zero --- dividers, clean \n, squash OFF -> multiple systemInstruction.parts[],
+    //    squash ON -> single \n\n-joined part, AND Prompt-Only regexes (minDepth: 1) strip GFX wrappers on prior AI + Greeting #0!
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-payload-clean-'));
+    try {
+      const log = new StoryLogStore(tmpDir);
+      log.appendTurn('card-clean', {
+        userMessage: 'I check the notice board.\r\nAny news?',
+        narrative:
+          '<div style="color:red;border:1px solid gold">GFX_BANNER_OLD</div>\r\nMara points to the parchment.\r\n<internal_states>\\n- <b>Mara</b> | watching\\n</internal_states>',
+      });
+      const turns = log.readTurns('card-clean');
+
+      const card = {
+        ...makeBaseCard(),
+        id: 'card-clean',
+        name: 'Mara',
+        description: 'Shopkeeper\r\nKeeper of forbidden folios.',
+        personality: 'Sharp\r\nObservant',
+        firstMessage: '<div style="background:#000">GREETING_GFX</div>\r\nWelcome inside.',
+        regexScripts: [
+          {
+            id: 'card-display-only',
+            scriptName: 'Display Only Decoration',
+            findRegex: '/Mara/g',
+            replaceString: 'DISPLAY_SHOULD_NOT_RUN_ON_PROMPT',
+            disabled: false,
+            placement: [2],
+            markdownOnly: true,
+            promptOnly: false,
+          },
+        ],
+      };
+
+      const lorebook = parseLorebookJson({
+        name: 'CleanBook',
+        entries: [
+          {
+            id: 1,
+            keys: [],
+            comment: 'World Rules',
+            content: 'Rule 1\r\nRule 2\\nRule 3',
+            enabled: true,
+            constant: true,
+            position: 'before_char',
+            insertion_order: 10,
+          },
+        ],
+      });
+
+      const preset = parsePresetJson({
+        prompts: [
+          { identifier: 'main', name: 'Main Prompt', role: 'system', content: 'MAIN_LINE_1\r\nMAIN_LINE_2', enabled: true },
+          { identifier: 'worldInfoBefore', name: 'Lorebook Before', role: 'system', marker: true, enabled: true },
+          { identifier: 'charDescription', name: 'Char Description', role: 'system', marker: true, enabled: true },
+          { identifier: 'charPersonality', name: 'Char Personality', role: 'system', marker: true, enabled: true },
+          { identifier: 'chatHistory', name: 'Chat History', role: 'system', marker: true, enabled: true },
+        ],
+        extensions: {
+          regex_scripts: [
+            {
+              id: 'ff5-gfx-stripper',
+              scriptName: 'FF5 - GFX Stripper',
+              findRegex: '/<div\\s+style="[^"]*">[\\s\\S]*?<\\/div>\\s*/gi',
+              replaceString: '',
+              disabled: false,
+              placement: [2],
+              markdownOnly: false,
+              promptOnly: true,
+              minDepth: '1',
+            },
+            {
+              id: 'user-depth0-clean',
+              scriptName: 'User Tag Strip Depth 0',
+              findRegex: '/\\[OOC:[^\\]]*\\]/gi',
+              replaceString: '',
+              disabled: false,
+              placement: [1],
+              markdownOnly: false,
+              promptOnly: true,
+              minDepth: 0,
+              maxDepth: 0,
+            },
+          ],
+        },
+      });
+
+      const activeRegex = resolveRegexScripts([], preset, card);
+      const pendingUser = 'I ask about the ledger. [OOC: strip me]\r\nPlease show it.';
+
+      const buildForSquash = (squashSystemMessages: boolean) =>
+        assembleChatCompletionMessages({
+          config: {
+            ...makeBaseConfig(),
+            activeCardId: card.id,
+          },
+          card,
+          preset: {
+            ...preset,
+            samplingMeta: {
+              ...(preset.samplingMeta ?? {}),
+              squash_system_messages: squashSystemMessages,
+            },
+          },
+          lorebooks: [lorebook],
+          session: makeSession(),
+          historyItemsBuilder: (budget, opts) =>
+            log.collectBudgetedHistoryItems(
+              turns,
+              card.name,
+              'User',
+              {
+                maxContextTokens: budget,
+                namesBehavior: opts.namesBehavior,
+                hasOpening: true,
+                openingText: card.firstMessage,
+                initialDepth: 1,
+              },
+              activeRegex,
+            ),
+          currentUserInput: pendingUser,
+          regexScripts: activeRegex,
+        });
+
+      const unsquashed = buildForSquash(false);
+      // Zero artificial --- dividers & zero \r or double-escaped \n anywhere
+      expect(unsquashed.systemInstruction).not.toContain('\n---\n');
+      expect(unsquashed.systemInstruction).not.toContain('\r');
+      expect(unsquashed.systemInstruction).not.toContain('\\n');
+      expect(unsquashed.systemInstructionParts.length).toBeGreaterThanOrEqual(4);
+      expect(unsquashed.systemInstructionParts[0]).toBe('MAIN_LINE_1\nMAIN_LINE_2');
+      expect(unsquashed.systemInstructionParts[1]).toBe('Rule 1\nRule 2\nRule 3');
+
+      // Gemini with squash OFF: distinct systemInstruction.parts[] entries
+      const gemUnsquashed = buildGeminiStructuredContents(unsquashed);
+      expect(gemUnsquashed.systemInstructionParts.length).toBe(unsquashed.systemInstructionParts.length);
+      expect(gemUnsquashed.systemInstructionParts.map((p) => p.text)).toEqual(unsquashed.systemInstructionParts);
+
+      // OpenAI with squash OFF: separate leading role: "system" messages (matching systemInstructionParts)
+      const countLeadingSystem = (msgs: Array<{ role: string }>) => {
+        let count = 0;
+        for (const m of msgs) {
+          if (m.role !== 'system') break;
+          count += 1;
+        }
+        return count;
+      };
+      const oaUnsquashed = buildOpenAiStructuredMessages(unsquashed);
+      expect(countLeadingSystem(oaUnsquashed)).toBe(unsquashed.systemInstructionParts.length);
+
+      // Prompt-Only regexes executed on Greeting #0, prior AI turn (depth 1!), AND current user turn (depth 0)!
+      const allContentText = gemUnsquashed.contents.map((c) => c.parts[0].text).join('\n===\n');
+      expect(allContentText).not.toContain('GREETING_GFX');
+      expect(allContentText).not.toContain('GFX_BANNER_OLD');
+      expect(allContentText).not.toContain('[OOC: strip me]');
+      expect(allContentText).not.toContain('DISPLAY_SHOULD_NOT_RUN_ON_PROMPT');
+      expect(allContentText).not.toContain('\r');
+      expect(allContentText).not.toContain('\\n');
+      expect(allContentText).toContain('Welcome inside.');
+      expect(allContentText).toContain('Mara points to the parchment.');
+      expect(allContentText).toContain('- <b>Mara</b> | watching');
+      expect(allContentText).toContain('I ask about the ledger.');
+
+      // Squash ON: single \n\n-joined systemInstruction part (and single leading OpenAI system message) with zero ---
+      const squashed = buildForSquash(true);
+      const gemSquashed = buildGeminiStructuredContents(squashed);
+      expect(gemSquashed.systemInstructionParts.length).toBe(1);
+      expect(gemSquashed.systemInstructionParts[0].text).toContain('MAIN_LINE_1\nMAIN_LINE_2\n\nRule 1\nRule 2\nRule 3');
+      expect(gemSquashed.systemInstructionParts[0].text).not.toContain('---');
+
+      const oaSquashed = buildOpenAiStructuredMessages(squashed);
+      expect(countLeadingSystem(oaSquashed)).toBe(1);
+
+      // Verify actual JSON body sent to Google AI Studio emits multi-part systemInstruction.parts[] when squash is OFF
+      let sentBody: Record<string, unknown> | null = null;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (_url: unknown, init?: { body?: string }) => {
+          sentBody = init?.body ? (JSON.parse(init.body) as Record<string, unknown>) : null;
+          return new Response(
+            JSON.stringify({
+              candidates: [{ finishReason: 'STOP', content: { parts: [{ text: 'Clean reply.' }] } }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }),
+      );
+      try {
+        await generateWithProfile(
+          {
+            id: 'g-parts',
+            name: 'AI Studio Parts',
+            type: 'google_ai_studio',
+            apiKey: 'AIzaTest',
+            modelId: 'gemini-2.5-flash',
+          },
+          {
+            systemPrompt: '',
+            userPrompt: pendingUser,
+            structuredPayload: unsquashed,
+            includeThoughts: false,
+          },
+        );
+        const sysInst = (sentBody as { systemInstruction?: { parts?: Array<{ text: string }> } } | null)?.systemInstruction;
+        expect(sysInst?.parts?.length).toBe(unsquashed.systemInstructionParts.length);
       } finally {
         vi.unstubAllGlobals();
       }

@@ -152,6 +152,7 @@ export async function assembleDirectGenerationBundle(
       }).trim()
     : '';
 
+  const initialHistoryDepth = pendingInput ? 1 : 0;
   const historyBuilder: HistoryBuilder | undefined =
     turns.length > 0
       ? (budgetTokens, o) =>
@@ -164,6 +165,7 @@ export async function assembleDirectGenerationBundle(
               maxContextTokens: budgetTokens,
               hasOpeningGreeting,
               namesBehavior: o.namesBehavior,
+              initialDepth: initialHistoryDepth,
             },
             activeRegexScripts,
           )
@@ -180,6 +182,7 @@ export async function assembleDirectGenerationBundle(
         hasOpening: hasOpeningGreeting,
         openingText: renderedOpening,
         greetingHidden,
+        initialDepth: initialHistoryDepth,
       },
       activeRegexScripts,
     );
@@ -201,6 +204,7 @@ export async function assembleDirectGenerationBundle(
     bookSources,
     deterministicProbability: !pendingInput,
     omitDeliveryBlock: Boolean(opts.omitDeliveryBlock),
+    regexScripts: activeRegexScripts,
   });
 
   let hiddenMessageCount = config.hiddenGreetings?.[storyKey] && hasOpeningGreeting ? 1 : 0;

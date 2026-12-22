@@ -8,6 +8,7 @@ import {
 } from './card-parser.js';
 import { isRegexImportJson } from './regex-parser.js';
 import { isHelperScriptImportJson, parseRegexPlacement } from './tavern-helper-compat.js';
+import { normalizeLineEndings, normalizePayloadText } from './text-normalize.js';
 
 /** Canonical SillyTavern Chat Completion system markers in default prompt order. */
 export const SYSTEM_MARKER_DEFS: ReadonlyArray<{ identifier: string; name: string }> = [
@@ -182,7 +183,7 @@ export function parsePresetJson(
 
   const toItem = (p: Record<string, unknown>, enabledOverride?: boolean, unused?: boolean): PresetPromptItem => {
     const identifier = String(p.identifier ?? '');
-    const content = typeof p.content === 'string' ? p.content : '';
+    const content = typeof p.content === 'string' ? normalizeLineEndings(p.content) : '';
     const isKnownMarker = SYSTEM_MARKER_MAP.has(identifier);
     const marker = Boolean(p.marker) || isKnownMarker;
     const roleRaw = String(p.role ?? 'system');
@@ -281,11 +282,19 @@ export function parsePresetJson(
   const regexScripts: RegexScript[] = [];
   const origins = new Set<string>();
   const ext = obj.extensions as Record<string, unknown> | undefined;
+  const parseOptionalDepth = (v: unknown): number | null => {
+    if (typeof v === 'number' && Number.isFinite(v)) return v;
+    if (typeof v === 'string' && v.trim() !== '') {
+      const n = Number(v.trim());
+      if (Number.isFinite(n)) return n;
+    }
+    return null;
+  };
   if (ext && Array.isArray(ext.regex_scripts)) {
     for (const rs of ext.regex_scripts as Array<unknown>) {
       if (!rs || typeof rs !== 'object' || Array.isArray(rs)) continue;
       const rx = rs as Record<string, unknown>;
-      const replaceString = String(rx.replaceString ?? '');
+      const replaceString = normalizeLineEndings(String(rx.replaceString ?? ''));
       extractOriginsFromText(replaceString, origins);
       regexScripts.push({
         id: typeof rx.id === 'string' ? rx.id : undefined,
@@ -298,8 +307,8 @@ export function parsePresetJson(
         markdownOnly: Boolean(rx.markdownOnly),
         promptOnly: Boolean(rx.promptOnly),
         runOnEdit: Boolean(rx.runOnEdit),
-        minDepth: typeof rx.minDepth === 'number' ? rx.minDepth : null,
-        maxDepth: typeof rx.maxDepth === 'number' ? rx.maxDepth : null,
+        minDepth: parseOptionalDepth(rx.minDepth),
+        maxDepth: parseOptionalDepth(rx.maxDepth),
         substituteRegex: typeof rx.substituteRegex === 'number' ? rx.substituteRegex : 0,
       });
     }
@@ -498,7 +507,7 @@ export function compilePreset(
 
   const renderBlock = (raw: string): string => {
     const afterEjs = options.ejsRender ? options.ejsRender(raw) : raw;
-    return evaluateMacros(afterEjs, ctx).trim();
+    return normalizePayloadText(evaluateMacros(afterEjs, ctx)).trim();
   };
 
   for (const item of preset.prompts) {

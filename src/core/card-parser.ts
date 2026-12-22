@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { CharacterCard, Lorebook, RegexScript, TavernHelperScript } from './types.js';
 import { parseLorebookJson } from './lorebook-engine.js';
+import { normalizeLineEndings } from './text-normalize.js';
 import { normalizeScriptButtons } from './helper-scripts.js';
 import { parseRegexPlacement } from './tavern-helper-compat.js';
 
@@ -266,11 +267,20 @@ export function parseCharacterCardJson(
 
   const origins = new Set<string>();
   const regexScripts: RegexScript[] = [];
+  const parseOptionalDepth = (v: unknown): number | null => {
+    if (typeof v === 'number' && Number.isFinite(v)) return v;
+    if (typeof v === 'string' && v.trim() !== '') {
+      const n = Number(v.trim());
+      if (Number.isFinite(n)) return n;
+    }
+    return null;
+  };
+
   if (Array.isArray(ext.regex_scripts)) {
     for (const rs of ext.regex_scripts as Array<unknown>) {
       if (!rs || typeof rs !== 'object' || Array.isArray(rs)) continue;
       const rx = rs as Record<string, unknown>;
-      const replaceString = String(rx.replaceString ?? '');
+      const replaceString = normalizeLineEndings(String(rx.replaceString ?? ''));
       extractOriginsFromText(replaceString, origins);
       regexScripts.push({
         id: typeof rx.id === 'string' ? rx.id : undefined,
@@ -283,8 +293,8 @@ export function parseCharacterCardJson(
         markdownOnly: Boolean(rx.markdownOnly),
         promptOnly: Boolean(rx.promptOnly),
         runOnEdit: rx.runOnEdit !== undefined ? Boolean(rx.runOnEdit) : undefined,
-        minDepth: typeof rx.minDepth === 'number' ? rx.minDepth : null,
-        maxDepth: typeof rx.maxDepth === 'number' ? rx.maxDepth : null,
+        minDepth: parseOptionalDepth(rx.minDepth),
+        maxDepth: parseOptionalDepth(rx.maxDepth),
         substituteRegex: typeof rx.substituteRegex === 'number' ? rx.substituteRegex : 0,
       });
     }
@@ -304,10 +314,10 @@ export function parseCharacterCardJson(
     ),
   );
 
-  const firstMessage = String(data.first_mes ?? data.firstMessage ?? '');
+  const firstMessage = normalizeLineEndings(String(data.first_mes ?? data.firstMessage ?? ''));
   const rawAlts = data.alternate_greetings ?? data.alternateGreetings;
   const alternateGreetings = Array.isArray(rawAlts)
-    ? rawAlts.map((g) => String(g ?? '')).filter((g) => g.length > 0)
+    ? rawAlts.map((g) => normalizeLineEndings(String(g ?? ''))).filter((g) => g.length > 0)
     : [];
 
   extractOriginsFromText(firstMessage, origins);
@@ -321,15 +331,15 @@ export function parseCharacterCardJson(
     name,
     creator: String(data.creator ?? obj.creator ?? '').trim() || undefined,
     characterVersion: String(data.character_version ?? obj.character_version ?? '').trim() || undefined,
-    description: String(data.description ?? ''),
-    personality: String(data.personality ?? ''),
-    scenario: String(data.scenario ?? ''),
+    description: normalizeLineEndings(String(data.description ?? '')),
+    personality: normalizeLineEndings(String(data.personality ?? '')),
+    scenario: normalizeLineEndings(String(data.scenario ?? '')),
     firstMessage,
     alternateGreetings: alternateGreetings.length > 0 ? alternateGreetings : undefined,
-    messageExample: String(data.mes_example ?? data.messageExample ?? ''),
-    systemPrompt: String(data.system_prompt ?? data.systemPrompt ?? ''),
-    postHistoryInstructions: String(data.post_history_instructions ?? data.postHistoryInstructions ?? ''),
-    creatorNotes: String(data.creator_notes ?? data.creatorNotes ?? ''),
+    messageExample: normalizeLineEndings(String(data.mes_example ?? data.messageExample ?? '')),
+    systemPrompt: normalizeLineEndings(String(data.system_prompt ?? data.systemPrompt ?? '')),
+    postHistoryInstructions: normalizeLineEndings(String(data.post_history_instructions ?? data.postHistoryInstructions ?? '')),
+    creatorNotes: normalizeLineEndings(String(data.creator_notes ?? data.creatorNotes ?? '')),
     tags,
     avatar: typeof avatar === 'string' ? avatar : undefined,
     avatarDataUrl: opts?.avatarDataUrl,

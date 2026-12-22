@@ -11,6 +11,7 @@ import {
   type PromptSegmentCategory,
   type PromptSnapshot,
   type PromptSnapshotSegment,
+  type RegexScript,
   type ScriptInjectedPrompt,
   type SessionRuntime,
   type TavernConfig,
@@ -18,6 +19,8 @@ import {
 import { worldInfoEntryKey } from './world-info.js';
 import { stripThinkingBlocks } from './thinking-utils.js';
 import { evaluateMacros, type MacroContext } from './macro-engine.js';
+import { applyRegexScripts } from './regex-engine.js';
+import { normalizePayloadText } from './text-normalize.js';
 import {
   compareInChatDepthBlocks,
   compilePreset,
@@ -143,13 +146,15 @@ export interface ChatCompletionMessage {
 }
 
 export interface StructuredChatCompletionPayload {
-  /** Strictly static top-level system prompts occurring BEFORE Chat History (Gemini `systemInstruction`) */
+  /** Strictly static top-level system prompts occurring BEFORE Chat History (joined with `\n\n`) */
   systemInstruction: string;
+  /** Distinct pre-history system prompt segments (emitted as separate `systemInstruction.parts[]` when `squashSystemMessages` is OFF) */
+  systemInstructionParts: string[];
   /** Ordered pre-history messages (preserves non-system roles if present) */
   preHistoryMessages: ChatCompletionMessage[];
   /** Multi-turn chat array: real user/assistant turns, @ Depth N injections, AI Lore Notebook, latest user turn, and Depth-0 / Post-History tail */
   messages: ChatCompletionMessage[];
-  /** Whether consecutive system blocks should be squashed on OpenAI-compatible endpoints */
+  /** Whether consecutive system blocks should be squashed (`\n\n`) vs kept as distinct parts/messages */
   squashSystemMessages: boolean;
 }
 
@@ -389,6 +394,8 @@ export function assembleSessionStart(params: {
   deterministicProbability?: boolean;
   /** Omit Antigravity-specific subagent delivery instructions (used for direct external/local LLM profiles) */
   omitDeliveryBlock?: boolean;
+  /** Active SillyTavern regex scripts (Global + Preset + Card) executed for Prompt-Only rules on current user input / greeting */
+  regexScripts?: RegexScript[];
 }): SessionStartBundle {
   const {
     config,
@@ -409,6 +416,7 @@ export function assembleSessionStart(params: {
     bookSources,
     deterministicProbability,
     omitDeliveryBlock,
+    regexScripts,
   } = params;
   const allBooks = card.embeddedLorebook ? [card.embeddedLorebook, ...lorebooks] : lorebooks;
   const userName = config.userName || 'User';
@@ -443,19 +451,38 @@ export function assembleSessionStart(params: {
     }
   }
 
-  const trimmedCurrentUserInput = currentUserInput?.trim() ?? '';
+  const trimmedCurrentUserInput = normalizePayloadText(currentUserInput ?? '').trim();
+  const activeRegex = regexScripts ?? [];
+  const processedCurrentUserInput =
+    trimmedCurrentUserInput && activeRegex.length > 0
+      ? normalizePayloadText(
+          applyRegexScripts(trimmedCurrentUserInput, activeRegex, {
+            placement: 1,
+            target: 'prompt',
+            depth: 0,
+            macroCtx: {
+              char: card.name,
+              user: userName,
+              persona: config.userPersona,
+              scenario: card.scenario,
+              vars: { ...session.variables },
+              statData,
+            },
+          }),
+        ).trim()
+      : trimmedCurrentUserInput;
   const notebookCfg = resolveAiLoreNotebookConfig(config.aiLoreNotebook);
-  const activeNotebookText = notebookCfg.enabled ? (loreNotebookText ?? '').trim() : '';
+  const activeNotebookText = notebookCfg.enabled ? normalizePayloadText(loreNotebookText ?? '').trim() : '';
   const ctx: MacroContext = {
     char: card.name,
     user: userName,
-    persona: config.userPersona,
-    scenario: card.scenario,
+    persona: normalizePayloadText(config.userPersona),
+    scenario: normalizePayloadText(card.scenario),
     scratchpad: activeNotebookText,
     vars: { ...session.variables },
     statData,
-    lastUserMessage: trimmedCurrentUserInput || undefined,
-    lastMessage: trimmedCurrentUserInput || undefined,
+    lastUserMessage: processedCurrentUserInput || undefined,
+    lastMessage: processedCurrentUserInput || undefined,
   };
 
   const ejsRender = (raw: string): string =>
@@ -467,7 +494,7 @@ export function assembleSessionStart(params: {
       userName,
     });
 
-  const renderText = (raw: string): string => evaluateMacros(ejsRender(raw), ctx);
+  const renderText = (raw: string): string => normalizePayloadText(evaluateMacros(ejsRender(raw), ctx));
 
   const cleanRecentTexts = (recentTurnTexts ?? []).map((t) => stripThinkingBlocks(t)).filter(Boolean);
   const availableCtxForWi = Math.max(0, cc.contextSize - cc.maxResponseTokens);
@@ -512,7 +539,9 @@ export function assembleSessionStart(params: {
 
   // World Info activation runs BEFORE preset macro expansion: Outlet entries (position 7) are grouped by
   // outlet name, sorted by Insertion Order, joined by newlines and exposed ONLY via {{outlet::Name}}.
-  ctx.outlets = groupOutletEntries(allActiveLore, (content) => evaluateMacros(renderEntryEjs(content), ctx));
+  ctx.outlets = groupOutletEntries(allActiveLore, (content) =>
+    normalizePayloadText(evaluateMacros(renderEntryEjs(content), ctx)),
+  );
 
   // Example-message lore wraps the dialogue examples slot (Before/After Example Messages)
   const rawDialogueExamples = [joinLore(beforeExampleLore), card.messageExample ?? '', joinLore(afterExampleLore)]
@@ -758,8 +787,8 @@ export function assembleSessionStart(params: {
   }
 
   // 3. [Current Turn User Input] — strictly BEFORE Depth=0 injections and Post-History Instructions
-  if (trimmedCurrentUserInput) {
-    parts.push(`[Current Turn User Input]\n${trimmedCurrentUserInput}`);
+  if (processedCurrentUserInput) {
+    parts.push(`[Current Turn User Input]\n${processedCurrentUserInput}`);
   }
 
   // 4. Depth = 0 In-Chat injections (World Info @D0 + Preset @D0), sorted by Role (user -> assistant -> system) + order asc
@@ -843,7 +872,7 @@ export function assembleSessionStart(params: {
   const effectiveContextSize = Math.max(0, cc.contextSize - cc.maxResponseTokens);
   const nonHistoryText = [paddingBlock, ...parts.filter((p) => p !== HISTORY_PLACEHOLDER), deliveryBlock]
     .filter((p) => p.trim().length > 0)
-    .join('\n\n---\n\n');
+    .join('\n\n');
   const historyBudget = Math.max(0, effectiveContextSize - estimateTokens(nonHistoryText));
   const historyText = (
     historyBuilder
@@ -852,16 +881,18 @@ export function assembleSessionStart(params: {
   ).trim();
   const finalParts = parts.map((p) => (p === HISTORY_PLACEHOLDER ? historyText : p));
 
-  const assembledContent = finalParts.filter((p) => p.trim().length > 0).join('\n\n---\n\n');
+  const assembledContent = finalParts.filter((p) => p.trim().length > 0).join('\n\n');
   const filteredContent = filterSensitiveWordsToBopomofo(
     assembledContent,
     config.sensitiveWordFilter,
   );
   const bopomofoHint =
     filteredContent.hitCount > 0 ? buildBopomofoFilterHint(config.sensitiveWordFilter) : '';
-  const systemMessage = [paddingBlock, filteredContent.text, bopomofoHint, deliveryBlock]
-    .filter((p) => p.trim().length > 0)
-    .join('\n\n---\n\n');
+  const systemMessage = normalizePayloadText(
+    [paddingBlock, filteredContent.text, bopomofoHint, deliveryBlock]
+      .filter((p) => p.trim().length > 0)
+      .join('\n\n'),
+  );
 
   const historyTokens = (historyText ? estimateTokens(historyText) : 0) + (renderedGreetingText ? estimateTokens(renderedGreetingText) : 0);
   const outletTokens: Record<string, number> = {};
@@ -1025,14 +1056,14 @@ export function assembleSessionStart(params: {
       content: ptxt,
     });
   }
-  if (trimmedCurrentUserInput) {
+  if (processedCurrentUserInput) {
     snapshotSegments.push({
       role: 'user',
       label: `Latest User Message (${userName})`,
       category: 'chat_history',
       subCategory: 'userInput',
-      tokens: estimateTokens(trimmedCurrentUserInput),
-      content: trimmedCurrentUserInput,
+      tokens: estimateTokens(processedCurrentUserInput),
+      content: processedCurrentUserInput,
     });
   }
   for (const blk of postUserDepthBlocks) {
@@ -1096,24 +1127,27 @@ export function assembleSessionStart(params: {
   // --- Structured SillyTavern Multi-Turn Chat Completion Payload ---
   // Strictly separates static top-level pre-history prompts (`systemInstruction`) from
   // real alternating multi-turn `contents[]` / `messages[]` with exact @ Depth N placement.
-  const applyBopomofo = (text: string): string =>
-    config.sensitiveWordFilter?.enabled
-      ? filterSensitiveWordsToBopomofo(text, config.sensitiveWordFilter).text
-      : text;
+  const applyBopomofo = (text: string): string => {
+    const clean = normalizePayloadText(text);
+    return config.sensitiveWordFilter?.enabled
+      ? filterSensitiveWordsToBopomofo(clean, config.sensitiveWordFilter).text
+      : clean;
+  };
 
   const preHistoryMessages: ChatCompletionMessage[] = [];
   if (paddingBlock.trim()) {
-    preHistoryMessages.push({ role: 'system', content: paddingBlock.trim() });
+    preHistoryMessages.push({ role: 'system', content: normalizePayloadText(paddingBlock).trim() });
   }
   for (const seg of preHistorySegments) {
     const content = applyBopomofo(seg.content).trim();
     if (!content) continue;
     preHistoryMessages.push({ role: seg.role, content });
   }
-  const systemInstruction = preHistoryMessages
+  const systemInstructionParts = preHistoryMessages
     .filter((m) => m.role === 'system')
     .map((m) => m.content)
-    .join('\n\n');
+    .filter((c) => c.length > 0);
+  const systemInstruction = systemInstructionParts.join('\n\n');
 
   // Build real multi-turn chat history array (NEVER flattened into ### Turn N markdown)
   const chatBaseMessages: ChatCompletionMessage[] = [];
@@ -1128,13 +1162,25 @@ export function assembleSessionStart(params: {
       chatBaseMessages.push({ role: item.role, content });
     }
   } else if (renderedGreetingText.trim()) {
-    chatBaseMessages.push({
-      role: 'assistant',
-      content: applyBopomofo(renderedGreetingText).trim(),
-    });
+    const greetingPromptText =
+      activeRegex.length > 0
+        ? applyRegexScripts(renderedGreetingText, activeRegex, {
+            placement: 2,
+            target: 'prompt',
+            depth: processedCurrentUserInput ? 1 : 0,
+            macroCtx: ctx,
+          })
+        : renderedGreetingText;
+    const cleanedGreeting = applyBopomofo(greetingPromptText).trim();
+    if (cleanedGreeting) {
+      chatBaseMessages.push({
+        role: 'assistant',
+        content: cleanedGreeting,
+      });
+    }
   }
-  if (trimmedCurrentUserInput) {
-    const userContent = applyBopomofo(trimmedCurrentUserInput).trim();
+  if (processedCurrentUserInput) {
+    const userContent = applyBopomofo(processedCurrentUserInput).trim();
     if (userContent) {
       chatBaseMessages.push({
         role: 'user',
@@ -1156,7 +1202,7 @@ export function assembleSessionStart(params: {
 
   // Place AI Lore Notebook (fallback below Chat History), Live State, Author's Note, and Plot Guidance
   // immediately before the latest User message (depth 1 when a pending user input is present, else depth 0).
-  const preLatestUserDepth = trimmedCurrentUserInput ? 1 : 0;
+  const preLatestUserDepth = processedCurrentUserInput ? 1 : 0;
   if (fallbackNotebookBlock) {
     pushDepthMsg(preLatestUserDepth, 'system', fallbackNotebookBlock);
   }
@@ -1214,17 +1260,18 @@ export function assembleSessionStart(params: {
     structuredMessages.push({ role: seg.role, content });
   }
   if (memoryContract) {
-    structuredMessages.push({ role: 'system', content: memoryContract });
+    structuredMessages.push({ role: 'system', content: normalizePayloadText(memoryContract) });
   }
   if (notebookSelfUpdateInstruction) {
-    structuredMessages.push({ role: 'system', content: notebookSelfUpdateInstruction });
+    structuredMessages.push({ role: 'system', content: normalizePayloadText(notebookSelfUpdateInstruction) });
   }
   if (bopomofoHint) {
-    structuredMessages.push({ role: 'system', content: bopomofoHint });
+    structuredMessages.push({ role: 'system', content: normalizePayloadText(bopomofoHint) });
   }
 
   const chatCompletion: StructuredChatCompletionPayload = {
     systemInstruction,
+    systemInstructionParts,
     preHistoryMessages,
     messages: structuredMessages,
     squashSystemMessages: cc.squashSystemMessages,

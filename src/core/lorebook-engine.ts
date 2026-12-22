@@ -41,11 +41,12 @@ function toStringArray(val: unknown): string[] {
  * in exported V2/V3 character_book and World Info JSON entries (while leaving EJS/JS code untouched).
  */
 export function unescapeDoubleEscapedLoreContent(raw: string): string {
-  if (!raw || (!raw.includes('\\n') && !raw.includes('\\"'))) return raw;
+  if (!raw) return raw;
+  let out = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  if (!out.includes('\\n') && !out.includes('\\"')) return out;
   // Never rewrite JS/EJS templates that already have real line breaks (e.g. `split('\\n')`)
-  if (raw.includes('<%') && raw.includes('\n')) return raw;
+  if (out.includes('<%') && out.includes('\n')) return out;
 
-  let out = raw;
   const hasRealNewline = out.includes('\n');
   const hasLiteralNewline = /(?:^|[^\\])(?:\\r\\n|\\n)/.test(out);
   const hasLiteralQuote = /(?:^|[^\\])\\"/.test(out);
@@ -55,11 +56,11 @@ export function unescapeDoubleEscapedLoreContent(raw: string): string {
       .replace(/\\r\\n/g, '\n')
       .replace(/(^|[^\\])\\n/g, '$1\n')
       .replace(/(^|[^\\])\\t/g, '$1\t');
-  } else if (hasLiteralNewline && !raw.includes('<%')) {
+  } else if (hasLiteralNewline && !out.includes('<%')) {
     out = out.replace(/\\r\\n/g, '\n').replace(/(^|[^\\])\\n/g, '$1\n');
   }
 
-  if (hasLiteralQuote && !raw.includes('<%')) {
+  if (hasLiteralQuote && !out.includes('<%')) {
     out = out.replace(/(^|[^\\])\\"/g, '$1"');
   }
 

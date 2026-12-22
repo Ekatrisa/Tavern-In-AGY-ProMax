@@ -354,6 +354,7 @@ export function handleSessionStart(
   );
   const historyForBuilder = trailingUserTurnMatchesPending ? historyTurns.slice(0, -1) : historyTurns;
 
+  const initialHistoryDepth = pendingDirectorInput ? 1 : 0;
   const historyBuilder: HistoryBuilder | undefined =
     historyForBuilder.length > 0
       ? (budgetTokens, opts) =>
@@ -366,6 +367,7 @@ export function handleSessionStart(
               maxContextTokens: budgetTokens,
               hasOpeningGreeting,
               namesBehavior: opts.namesBehavior,
+              initialDepth: initialHistoryDepth,
             },
             activeRegexScripts,
           )
@@ -401,7 +403,7 @@ export function handleSessionStart(
     : '';
   const historyItemsBuilder: HistoryItemsBuilder = (budgetTokens, opts) =>
     storyLog.collectBudgetedHistoryItems(
-      historyTurns,
+      historyForBuilder,
       card.name,
       config.legacyUserName || userName,
       {
@@ -410,6 +412,7 @@ export function handleSessionStart(
         hasOpening: hasOpeningGreeting,
         openingText: renderedOpening,
         greetingHidden,
+        initialDepth: initialHistoryDepth,
       },
       activeRegexScripts,
     );
@@ -431,6 +434,7 @@ export function handleSessionStart(
     loreNotebookText: branchNotebook.content,
     tableDbEnabled: tableDbEnabled && Boolean(tableDbLorebook),
     bookSources,
+    regexScripts: activeRegexScripts,
   });
 
   session.lorebookTimedState = bundle.nextLorebookTimedState;

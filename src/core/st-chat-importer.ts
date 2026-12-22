@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import readline from 'node:readline';
 import { extractMemorySummary } from './memory-engine.js';
+import { normalizePayloadText } from './text-normalize.js';
 import type { StoryTurn } from './types.js';
 
 export interface StChatImportOptions {
@@ -282,7 +283,8 @@ export function parseSillyTavernChatJsonl(
   };
 
   const commitTurn = (userMessage: string | undefined, aiMsg: RawStMessage | null) => {
-    const rawNarrative = aiMsg && typeof aiMsg.mes === 'string' ? aiMsg.mes : '';
+    const cleanUserMessage = userMessage !== undefined ? normalizePayloadText(userMessage) : undefined;
+    const rawNarrative = aiMsg && typeof aiMsg.mes === 'string' ? normalizePayloadText(aiMsg.mes) : '';
     const extractedMem = extractMemorySummary(rawNarrative);
     const persistedNarrative =
       extractedMem.matchedTag === 'memory_summary' ? extractedMem.strippedText : rawNarrative;
@@ -295,7 +297,7 @@ export function parseSillyTavernChatJsonl(
     const turn: StoryTurn = {
       turnId: `turn-${ts}-${turnIndex}`,
       index: turnIndex,
-      ...(userMessage !== undefined ? { userMessage } : {}),
+      ...(cleanUserMessage !== undefined ? { userMessage: cleanUserMessage } : {}),
       ...(pendingUserName ? { userName: pendingUserName } : {}),
       ...(aiMsg === null ? { userOnly: true } : {}),
       narrative: persistedNarrative,
@@ -308,7 +310,7 @@ export function parseSillyTavernChatJsonl(
     if (aiMsg) {
       const thought = extractReasoning(aiMsg);
       if (thought) {
-        turn.thought = thought;
+        turn.thought = normalizePayloadText(thought);
       }
       const statData = extractStatData(aiMsg);
       if (statData) {
@@ -318,7 +320,7 @@ export function parseSillyTavernChatJsonl(
       if (preserve) {
         if (aiMsg.is_system === true) turn.hidden = true;
         if (Array.isArray(aiMsg.swipes) && aiMsg.swipes.length > 1) {
-          const rawSwipes = aiMsg.swipes.map((s) => (typeof s === 'string' ? s : ''));
+          const rawSwipes = aiMsg.swipes.map((s) => (typeof s === 'string' ? normalizePayloadText(s) : ''));
           const swipeId =
             typeof aiMsg.swipe_id === 'number' && Number.isInteger(aiMsg.swipe_id)
               ? Math.max(0, Math.min(rawSwipes.length - 1, aiMsg.swipe_id))
@@ -434,7 +436,8 @@ export async function parseSillyTavernChatJsonlStream(
   };
 
   const commitTurn = (userMessage: string | undefined, aiMsg: RawStMessage | null) => {
-    const rawNarrative = aiMsg && typeof aiMsg.mes === 'string' ? aiMsg.mes : '';
+    const cleanUserMessage = userMessage !== undefined ? normalizePayloadText(userMessage) : undefined;
+    const rawNarrative = aiMsg && typeof aiMsg.mes === 'string' ? normalizePayloadText(aiMsg.mes) : '';
     const extractedMem = extractMemorySummary(rawNarrative);
     const persistedNarrative =
       extractedMem.matchedTag === 'memory_summary' ? extractedMem.strippedText : rawNarrative;
@@ -447,7 +450,7 @@ export async function parseSillyTavernChatJsonlStream(
     const turn: StoryTurn = {
       turnId: `turn-${ts}-${turnIndex}`,
       index: turnIndex,
-      ...(userMessage !== undefined ? { userMessage } : {}),
+      ...(cleanUserMessage !== undefined ? { userMessage: cleanUserMessage } : {}),
       ...(pendingUserName ? { userName: pendingUserName } : {}),
       ...(aiMsg === null ? { userOnly: true } : {}),
       narrative: persistedNarrative,
@@ -459,7 +462,7 @@ export async function parseSillyTavernChatJsonlStream(
     }
     if (aiMsg) {
       const thought = extractReasoning(aiMsg);
-      if (thought) turn.thought = thought;
+      if (thought) turn.thought = normalizePayloadText(thought);
       const statData = extractStatData(aiMsg);
       if (statData) {
         turn.statData = statData;
@@ -468,7 +471,7 @@ export async function parseSillyTavernChatJsonlStream(
       if (preserve) {
         if (aiMsg.is_system === true) turn.hidden = true;
         if (Array.isArray(aiMsg.swipes) && aiMsg.swipes.length > 1) {
-          const rawSwipes = aiMsg.swipes.map((s) => (typeof s === 'string' ? s : ''));
+          const rawSwipes = aiMsg.swipes.map((s) => (typeof s === 'string' ? normalizePayloadText(s) : ''));
           const swipeId =
             typeof aiMsg.swipe_id === 'number' && Number.isInteger(aiMsg.swipe_id)
               ? Math.max(0, Math.min(rawSwipes.length - 1, aiMsg.swipe_id))

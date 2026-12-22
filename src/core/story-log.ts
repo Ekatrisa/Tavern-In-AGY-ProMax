@@ -6,6 +6,7 @@ import { estimateTokens } from './tokenizer.js';
 import { applyRegexScripts } from './regex-engine.js';
 import { stripThinkingBlocks } from './thinking-utils.js';
 import { stripScratchpadUpdateTags } from './scratchpad-utils.js';
+import { normalizePayloadText } from './text-normalize.js';
 import { renameWithRetry } from './storage.js';
 import { splitMvuNarrative } from './mvu-engine.js';
 import {
@@ -124,6 +125,8 @@ export interface ResumeBudgetOptions {
    * (speaker name in the turn header), 2 Message Content (prefix each message with "Name: ").
    */
   namesBehavior?: number;
+  /** Starting depth offset for the newest historical message (1 when a pending user input sits at depth 0). */
+  initialDepth?: number;
 }
 
 // Keep at most one recently-read archive's snapshots; large archives use the uncached path.
@@ -1130,7 +1133,7 @@ export class StoryLogStore {
     const selectedBlocks: string[] = [];
     let usedTokens = 0;
     let usedBytes = 0;
-    let msgDepth = 0;
+    let msgDepth = Math.max(0, Math.floor(opts.initialDepth ?? 0));
 
     for (let i = candidateTurns.length - 1; i >= 0; i--) {
       const t = candidateTurns[i];
@@ -1139,28 +1142,33 @@ export class StoryLogStore {
       const userDepth = t.userMessage ? msgDepth++ : aiDepth + 1;
       const parts: string[] = [];
       if (t.userMessage) {
+        const cleanUser = normalizePayloadText(t.userMessage);
         const userText =
           regexScripts.length > 0
-            ? applyRegexScripts(t.userMessage, regexScripts, {
-                placement: 1,
-                target: 'prompt',
-                depth: userDepth,
-                macroCtx: resumeMacroCtx(t),
-              })
-            : t.userMessage;
+            ? normalizePayloadText(
+                applyRegexScripts(cleanUser, regexScripts, {
+                  placement: 1,
+                  target: 'prompt',
+                  depth: userDepth,
+                  macroCtx: resumeMacroCtx(t),
+                }),
+              )
+            : cleanUser;
         parts.push(fmt(t, 'user', userText));
       }
       if (!t.userOnly) {
         // ALWAYS strip <think>...</think> & <scratchpad_update> blocks from historical turns
-        const cleanNarrative = stripScratchpadUpdateTags(stripThinkingBlocks(t.narrative));
+        const cleanNarrative = normalizePayloadText(stripScratchpadUpdateTags(stripThinkingBlocks(t.narrative)));
         const aiText =
           regexScripts.length > 0
-            ? applyRegexScripts(cleanNarrative, regexScripts, {
-                placement: 2,
-                target: 'prompt',
-                depth: aiDepth,
-                macroCtx: resumeMacroCtx(t),
-              })
+            ? normalizePayloadText(
+                applyRegexScripts(cleanNarrative, regexScripts, {
+                  placement: 2,
+                  target: 'prompt',
+                  depth: aiDepth,
+                  macroCtx: resumeMacroCtx(t),
+                }),
+              )
             : cleanNarrative;
         parts.push(fmt(t, 'char', aiText));
       }
@@ -1206,6 +1214,7 @@ export class StoryLogStore {
       hasOpening?: boolean;
       openingText?: string;
       greetingHidden?: boolean;
+      initialDepth?: number;
     } = {},
     regexScripts: RegexScript[] = [],
   ): Array<{
@@ -1233,9 +1242,9 @@ export class StoryLogStore {
       return userVis || aiVis;
     });
 
-    const resumeMacroCtx = (turn: StoryTurn) => ({
+    const resumeMacroCtx = (turn?: StoryTurn) => ({
       char: charName,
-      user: turn.userName || userName,
+      user: turn?.userName || userName,
       persona: '',
       scenario: '',
       vars: {} as Record<string, string>,
@@ -1253,7 +1262,7 @@ export class StoryLogStore {
     const selectedTurnItems: Item[][] = [];
     let usedTokens = 0;
     let usedBytes = 0;
-    let msgDepth = 0;
+    let msgDepth = Math.max(0, Math.floor(opts.initialDepth ?? 0));
 
     for (let i = visibleAnnotated.length - 1; i >= 0; i--) {
       const { turn: t, userId, aiId } = visibleAnnotated[i];
@@ -1267,15 +1276,18 @@ export class StoryLogStore {
       const turnItems: Item[] = [];
 
       if (userVisible && t.userMessage) {
+        const cleanUser = normalizePayloadText(t.userMessage);
         const userText =
           regexScripts.length > 0
-            ? applyRegexScripts(t.userMessage, regexScripts, {
-                placement: 1,
-                target: 'prompt',
-                depth: userDepth,
-                macroCtx: resumeMacroCtx(t),
-              })
-            : t.userMessage;
+            ? normalizePayloadText(
+                applyRegexScripts(cleanUser, regexScripts, {
+                  placement: 1,
+                  target: 'prompt',
+                  depth: userDepth,
+                  macroCtx: resumeMacroCtx(t),
+                }),
+              )
+            : cleanUser;
         blockParts.push(fmtBlock(t, 'user', userText));
         turnItems.push({
           role: 'user',
@@ -1286,15 +1298,17 @@ export class StoryLogStore {
       }
       if (aiVisible) {
         // ALWAYS strip <think>...</think> & <scratchpad_update> blocks from historical turns
-        const cleanNarrative = stripScratchpadUpdateTags(stripThinkingBlocks(t.narrative));
+        const cleanNarrative = normalizePayloadText(stripScratchpadUpdateTags(stripThinkingBlocks(t.narrative)));
         const aiText =
           regexScripts.length > 0
-            ? applyRegexScripts(cleanNarrative, regexScripts, {
-                placement: 2,
-                target: 'prompt',
-                depth: aiDepth,
-                macroCtx: resumeMacroCtx(t),
-              })
+            ? normalizePayloadText(
+                applyRegexScripts(cleanNarrative, regexScripts, {
+                  placement: 2,
+                  target: 'prompt',
+                  depth: aiDepth,
+                  macroCtx: resumeMacroCtx(t),
+                }),
+              )
             : cleanNarrative;
         blockParts.push(fmtBlock(t, 'char', aiText));
         turnItems.push({
@@ -1323,12 +1337,24 @@ export class StoryLogStore {
     selectedTurnItems.reverse();
     const out: Array<{ name: string; role: 'user' | 'assistant'; messageId: number; tokens: number; content: string }> = [];
     if (opts.hasOpening && !opts.greetingHidden && opts.openingText?.trim()) {
+      const cleanOpening = normalizePayloadText(opts.openingText);
+      const openingPromptText =
+        regexScripts.length > 0
+          ? normalizePayloadText(
+              applyRegexScripts(cleanOpening, regexScripts, {
+                placement: 2,
+                target: 'prompt',
+                depth: msgDepth,
+                macroCtx: resumeMacroCtx(),
+              }),
+            )
+          : cleanOpening;
       out.push({
         name: 'chatHistory-0',
         role: 'assistant',
         messageId: 0,
-        tokens: estimateContextTokens(opts.openingText),
-        content: opts.openingText,
+        tokens: estimateContextTokens(openingPromptText),
+        content: openingPromptText,
       });
     }
     let seq = out.length;

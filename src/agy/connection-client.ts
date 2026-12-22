@@ -4,6 +4,7 @@ import type {
   StructuredChatCompletionPayload,
 } from '../core/prompt-assembler.js';
 import { extractThinkingBlocks } from '../core/thinking-utils.js';
+import { normalizePayloadText } from '../core/text-normalize.js';
 
 export interface ProfileStreamDelta {
   proseDelta?: string;
@@ -277,7 +278,8 @@ export function sanitizeGeminiPayload(body: Record<string, unknown>): Record<str
 
 /**
  * Converts a `StructuredChatCompletionPayload` into Gemini's native `systemInstruction`
- * (strictly top-level static pre-history system prompts) + alternating `contents[]`
+ * (strictly top-level static pre-history system prompts — emitted as distinct `{ text }` parts
+ * when `squashSystemMessages` is OFF, or joined with clean `\n\n` when ON) + alternating `contents[]`
  * (real `user` / `model` turns, cleanly merging only adjacent same-role entries).
  */
 export function buildGeminiStructuredContents(
@@ -285,19 +287,40 @@ export function buildGeminiStructuredContents(
   appendUserPrompt?: string,
 ): {
   systemInstructionText: string;
+  systemInstructionParts: Array<{ text: string }>;
   contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }>;
 } {
-  const systemInstructionText = structured.systemInstruction.trim();
+  const rawSystemSegments =
+    Array.isArray(structured.systemInstructionParts) && structured.systemInstructionParts.length > 0
+      ? structured.systemInstructionParts.map((s) => normalizePayloadText(s).trim()).filter(Boolean)
+      : structured.preHistoryMessages
+          .filter((m) => m.role === 'system')
+          .map((m) => normalizePayloadText(m.content).trim())
+          .filter(Boolean);
+  const fallbackSystem = normalizePayloadText(structured.systemInstruction).trim();
+  const effectiveSystemSegments =
+    rawSystemSegments.length > 0 ? rawSystemSegments : fallbackSystem ? [fallbackSystem] : [];
+
+  const systemInstructionText = effectiveSystemSegments.join('\n\n');
+  const systemInstructionParts: Array<{ text: string }> =
+    effectiveSystemSegments.length === 0
+      ? []
+      : structured.squashSystemMessages
+        ? [{ text: systemInstructionText }]
+        : effectiveSystemSegments.map((text) => ({ text }));
+
   const nonSystemPre = structured.preHistoryMessages.filter((m) => m.role !== 'system');
   const rawTurns: ChatCompletionMessage[] = [
     ...nonSystemPre,
     ...structured.messages,
-    ...(appendUserPrompt?.trim() ? [{ role: 'user' as const, content: appendUserPrompt.trim() }] : []),
+    ...(appendUserPrompt?.trim()
+      ? [{ role: 'user' as const, content: normalizePayloadText(appendUserPrompt).trim() }]
+      : []),
   ];
 
   const contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
   for (const msg of rawTurns) {
-    const text = msg.content.trim();
+    const text = normalizePayloadText(msg.content).trim();
     if (!text) continue;
     // Gemini `contents[]` strictly uses 'user' and 'model' roles (in-chat system blocks map to 'user')
     const geminiRole: 'user' | 'model' = msg.role === 'assistant' ? 'model' : 'user';
@@ -311,13 +334,13 @@ export function buildGeminiStructuredContents(
   if (contents.length === 0) {
     contents.push({ role: 'user', parts: [{ text: 'Continue.' }] });
   }
-  return { systemInstructionText, contents };
+  return { systemInstructionText, systemInstructionParts, contents };
 }
 
 /**
  * Converts a `StructuredChatCompletionPayload` into OpenAI-Compatible `messages[]`
- * (leading squashed `role: "system"` when `squashSystemMessages` is ON, followed by
- * real `user`, `assistant`, and in-chat `@ Depth` `system` messages).
+ * (separate `role: "system"` messages when `squashSystemMessages` is OFF, or squashed
+ * with clean `\n\n` when ON, followed by real `user`, `assistant`, and in-chat `@ Depth` messages).
  */
 export function buildOpenAiStructuredMessages(
   structured: StructuredChatCompletionPayload,
@@ -326,12 +349,14 @@ export function buildOpenAiStructuredMessages(
   const combined: ChatCompletionMessage[] = [
     ...structured.preHistoryMessages,
     ...structured.messages,
-    ...(appendUserPrompt?.trim() ? [{ role: 'user' as const, content: appendUserPrompt.trim() }] : []),
+    ...(appendUserPrompt?.trim()
+      ? [{ role: 'user' as const, content: normalizePayloadText(appendUserPrompt).trim() }]
+      : []),
   ];
 
   const out: ChatCompletionMessage[] = [];
   for (const msg of combined) {
-    const text = msg.content.trim();
+    const text = normalizePayloadText(msg.content).trim();
     if (!text) continue;
     const prev = out[out.length - 1];
     if (structured.squashSystemMessages && msg.role === 'system' && prev && prev.role === 'system') {
@@ -922,24 +947,25 @@ function buildFinalGeminiRequest(
   );
   if (thinkingConfig) generationConfig.thinkingConfig = thinkingConfig;
 
-  let systemText: string;
+  let systemParts: Array<{ text: string }>;
   let contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }>;
   if (req.structuredPayload) {
     const builtStruct = buildGeminiStructuredContents(req.structuredPayload, req.appendUserPrompt);
-    systemText = builtStruct.systemInstructionText;
+    systemParts = builtStruct.systemInstructionParts;
     contents = builtStruct.contents;
   } else {
-    systemText = req.systemPrompt.trim();
-    contents = [{ role: 'user', parts: [{ text: req.userPrompt }] }];
+    const cleanSys = normalizePayloadText(req.systemPrompt).trim();
+    systemParts = cleanSys ? [{ text: cleanSys }] : [];
+    contents = [{ role: 'user', parts: [{ text: normalizePayloadText(req.userPrompt) }] }];
   }
 
   let body: Record<string, unknown> = {
     contents,
-    ...(systemText
+    ...(systemParts.length > 0
       ? {
           systemInstruction: includeSystemRole
-            ? { role: 'system', parts: [{ text: systemText }] }
-            : { parts: [{ text: systemText }] },
+            ? { role: 'system', parts: systemParts }
+            : { parts: systemParts },
         }
       : {}),
     ...(req.enableWebSearch ? { tools: [{ googleSearch: {} }] } : {}),

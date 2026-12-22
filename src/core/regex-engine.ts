@@ -175,7 +175,7 @@ export function applyRegexScripts(
     const regex = parseStRegex(patternStr);
     if (!regex) continue;
 
-    let rawReplace = script.replaceString ?? '';
+    let rawReplace = (script.replaceString ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
     // In widget JavaScript, $$ may be a helper and $& may be a nested JS replacement.
     // Escape both for the legacy pass below, without changing surrounding HTML or prose.
     const widgetTemplate = /<script\b/i.test(rawReplace);
