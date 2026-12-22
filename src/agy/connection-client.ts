@@ -343,10 +343,21 @@ function extractGeminiResponse(
   text: string;
   thought?: string;
   serviceTier?: string;
+  finishReason?: string;
+  blockReason?: string;
   usage?: { promptTokens?: number; completionTokens?: number };
 } {
   const candidates = Array.isArray(data.candidates) ? data.candidates : [];
   const first = candidates[0] as Record<string, unknown> | undefined;
+  const finishReason =
+    typeof first?.finishReason === 'string' && first.finishReason.trim()
+      ? first.finishReason.trim()
+      : undefined;
+  const promptFeedback = data.promptFeedback as Record<string, unknown> | undefined;
+  const blockReason =
+    typeof promptFeedback?.blockReason === 'string' && promptFeedback.blockReason.trim()
+      ? promptFeedback.blockReason.trim()
+      : undefined;
   const content = first?.content as { parts?: Array<Record<string, unknown>> } | undefined;
   const parts = Array.isArray(content?.parts) ? content.parts : [];
   const textParts: string[] = [];
@@ -379,8 +390,23 @@ function extractGeminiResponse(
     text: inline.cleaned || rawText,
     thought: combinedThoughts.length > 0 ? combinedThoughts.join('\n\n') : undefined,
     serviceTier: returnedTier.toLowerCase(),
+    finishReason,
+    blockReason,
     usage,
   };
+}
+
+function formatGeminiEmptyError(
+  providerLabel: string,
+  extracted: { finishReason?: string; blockReason?: string },
+): string {
+  const details = [
+    extracted.blockReason ? `blockReason: ${extracted.blockReason}` : '',
+    extracted.finishReason ? `finishReason: ${extracted.finishReason}` : '',
+  ].filter(Boolean);
+  return details.length > 0
+    ? `${providerLabel} returned an empty response (${details.join(', ')})`
+    : `${providerLabel} returned an empty response (no text candidates returned)`;
 }
 
 function buildVertexGenerateUrl(profile: ConnectionProfile, model: string): string {
@@ -600,7 +626,7 @@ export async function generateWithProfile(
       const data = (await res.json()) as Record<string, unknown>;
       const extracted = extractGeminiResponse(data, res.headers, built.effectiveTier);
       if (!extracted.text) {
-        throw new Error('Google AI Studio returned an empty response (check safety filters or model ID).');
+        throw new Error(formatGeminiEmptyError('Google AI Studio', extracted));
       }
       return { ...extracted, model: resolvedModel };
     } finally {
@@ -646,7 +672,7 @@ export async function generateWithProfile(
       const data = (await res.json()) as Record<string, unknown>;
       const extracted = extractGeminiResponse(data, res.headers, built.effectiveTier);
       if (!extracted.text) {
-        throw new Error('Vertex AI returned an empty response.');
+        throw new Error(formatGeminiEmptyError('Vertex AI', extracted));
       }
       return { ...extracted, model: resolvedModel };
     } finally {
@@ -767,7 +793,7 @@ export async function testConnectionProfile(profile: ConnectionProfile): Promise
       const res = await generateWithProfile(profile, {
         systemPrompt: 'Reply with OK.',
         userPrompt: 'Ping',
-        maxTokens: 16,
+        maxTokens: 1024,
         temperature: 0,
         includeThoughts: false,
         timeoutMs: isFlexTest ? 90_000 : 30_000,
@@ -789,7 +815,7 @@ export async function testConnectionProfile(profile: ConnectionProfile): Promise
       const res = await generateWithProfile(profile, {
         systemPrompt: 'Reply with OK.',
         userPrompt: 'Ping',
-        maxTokens: 16,
+        maxTokens: 1024,
         temperature: 0,
         includeThoughts: false,
         timeoutMs: 25_000,

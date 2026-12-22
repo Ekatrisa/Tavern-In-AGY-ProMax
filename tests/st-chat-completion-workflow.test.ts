@@ -1478,6 +1478,29 @@ describe('SillyTavern Chat Completion workflow', () => {
         headers: init?.headers ?? {},
         body: parsedBody,
       });
+      if (String(url).includes('max-tokens-empty')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          text: async () => '',
+          json: async () => ({
+            candidates: [{ finishReason: 'MAX_TOKENS', content: { parts: [{ thought: true, text: 'thinking...' }] } }],
+          }),
+        };
+      }
+      if (String(url).includes('blocked-model')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          text: async () => '',
+          json: async () => ({
+            promptFeedback: { blockReason: 'SAFETY' },
+            candidates: [],
+          }),
+        };
+      }
       if (String(url).includes('fail-model')) {
         return {
           ok: false,
@@ -1600,13 +1623,15 @@ describe('SillyTavern Chat Completion workflow', () => {
       expect(capturedCalls[2].body.presence_penalty).toBeUndefined();
       expect(capturedCalls[2].body.temperature).toBe(0.7);
 
-      // D) testConnectionProfile returns model, latency, returned serviceTier on 200 and exact HTTP status + error on 400
+      // D) testConnectionProfile sends maxTokens=1024 (room for thinking models), returns model/latency/tier on 200,
+      //    exact HTTP status + error on 400, and exact finishReason / blockReason on empty responses
       const okTest = await testConnectionProfile({
         id: 'g-ok',
         name: 'Gemini OK',
         type: 'google_ai_studio',
         apiKey: 'AIzaTest',
         modelId: 'gemini-2.5-pro',
+        thinkingLevel: 'medium',
         serviceTier: 'flex',
       });
       expect(okTest.ok).toBe(true);
@@ -1615,6 +1640,40 @@ describe('SillyTavern Chat Completion workflow', () => {
       expect(okTest.httpStatus).toBe(200);
       expect(okTest.message).toContain('gemini-2.5-pro');
       expect(okTest.message).toContain('tier: flex');
+      const okTestCall = capturedCalls[capturedCalls.length - 1];
+      expect((okTestCall.body.generationConfig as Record<string, unknown>).maxOutputTokens).toBe(1024);
+
+      const oaTest = await testConnectionProfile({
+        id: 'oa-test',
+        name: 'Local Test',
+        type: 'openai_compatible',
+        baseUrl: 'http://localhost:1234/v1',
+        modelId: 'local-qwen',
+      });
+      expect(oaTest.ok).toBe(true);
+      expect(capturedCalls[capturedCalls.length - 1].body.max_tokens).toBe(1024);
+
+      const maxTokErr = await testConnectionProfile({
+        id: 'g-maxtok',
+        name: 'Gemini MaxTok',
+        type: 'google_ai_studio',
+        apiKey: 'AIzaTest',
+        modelId: 'max-tokens-empty',
+      });
+      expect(maxTokErr.ok).toBe(false);
+      expect(maxTokErr.message).toContain('finishReason: MAX_TOKENS');
+
+      const blockErr = await testConnectionProfile({
+        id: 'vx-block',
+        name: 'Vertex Block',
+        type: 'vertex_ai',
+        projectId: 'my-proj',
+        location: 'us-central1',
+        bearerToken: 'ya29.test',
+        modelId: 'blocked-model',
+      });
+      expect(blockErr.ok).toBe(false);
+      expect(blockErr.message).toContain('blockReason: SAFETY');
 
       const errTest = await testConnectionProfile({
         id: 'g-err',
