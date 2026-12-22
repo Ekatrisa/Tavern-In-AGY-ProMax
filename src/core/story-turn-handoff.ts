@@ -18,6 +18,10 @@ export function clearTurnHandoff(session: SessionRuntime): void {
   session.directorOriginConversationId = undefined;
   session.pendingDirectorInput = undefined;
   session.pendingDirectorInputAt = undefined;
+  session.stagedTargetTurnId = undefined;
+  session.pendingDirectorTargetTurnId = undefined;
+  session.activeTargetTurnId = undefined;
+  session.writerTargetTurnId = undefined;
   session.pendingDirectorScriptPrompts = undefined;
   session.stagedSidePaneInput = undefined;
   session.stagedSidePaneInputAt = undefined;

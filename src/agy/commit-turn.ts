@@ -47,6 +47,8 @@ export interface CommitStoryTurnInput {
   > | null;
   /** Optional exact PromptSnapshot captured by direct external/local generation */
   promptSnapshot?: PromptSnapshot | null;
+  /** Optional target turnId being regenerated / swiped / completed in-place (prevents duplicate turns) */
+  targetTurnId?: string | null;
 }
 
 export type CommitStoryTurnResult =
@@ -180,19 +182,27 @@ export function commitStoryTurnSync(
       errorMessage: 'Empty assistant reply; skipped committing 0t stub.',
     };
   }
-  const turn = storyLog.appendTurn(storyKey, {
-    userMessage: resolvedUserMessage,
-    userName,
-    narrative: finalNarrative,
-    ...(cleanedDisplay !== undefined ? { displayNarrative: cleanedDisplay } : {}),
-    ...(mvuCommands.length ? { mvuCommands } : {}),
-    thought: combinedThought,
-    memorySummary: text.memorySummary || args.summary?.trim() || undefined,
-    statsSnapshot: { ...st },
-    statData: session.statData,
-    options: normalizedOptions.length > 0 ? normalizedOptions : undefined,
-    ...(resolvedPromptSnapshot ? { hasPromptSnapshot: true } : {}),
-  });
+  const resolvedTargetTurnId =
+    (args.targetTurnId && args.targetTurnId.trim()) ||
+    session.activeTargetTurnId ||
+    undefined;
+  const turn = storyLog.appendTurn(
+    storyKey,
+    {
+      userMessage: resolvedUserMessage,
+      userName,
+      narrative: finalNarrative,
+      ...(cleanedDisplay !== undefined ? { displayNarrative: cleanedDisplay } : {}),
+      ...(mvuCommands.length ? { mvuCommands } : {}),
+      thought: combinedThought,
+      memorySummary: text.memorySummary || args.summary?.trim() || undefined,
+      statsSnapshot: { ...st },
+      statData: session.statData,
+      options: normalizedOptions.length > 0 ? normalizedOptions : undefined,
+      ...(resolvedPromptSnapshot ? { hasPromptSnapshot: true } : {}),
+    },
+    resolvedTargetTurnId ? { targetTurnId: resolvedTargetTurnId } : undefined,
+  );
 
   // Persist AI Lore Notebook update when enabled & self-updates are allowed
   const nbCfg = resolveAiLoreNotebookConfig(config.aiLoreNotebook);

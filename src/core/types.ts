@@ -452,6 +452,11 @@ export interface SessionRuntime {
   /** Latest user input cached by PreInvocation in directorMode for the spawned subagent's SessionStart lorebook scan */
   pendingDirectorInput?: string;
   pendingDirectorInputAt?: number;
+  /** Optional target turnId being regenerated / swiped / completed in Director Mode (slices history strictly before it) */
+  stagedTargetTurnId?: string;
+  pendingDirectorTargetTurnId?: string;
+  activeTargetTurnId?: string;
+  writerTargetTurnId?: string;
   /** Real user input staged by the side-pane reader so the main chat only receives a minimal floor-trigger signal */
   stagedSidePaneInput?: string;
   stagedSidePaneInputAt?: number;

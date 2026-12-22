@@ -6519,6 +6519,7 @@ registerAppAction(
       submissionId: z.string().uuid().optional(),
       promptsOnly: z.boolean().optional(),
       persistUserTurn: z.boolean().optional(),
+      targetTurnId: z.string().optional(),
       source: z.enum(['ui', 'im']).optional(),
       imTarget: z.object({
         provider: z.enum(['telegram', 'feishu', 'discord', 'matrix']),
@@ -6537,11 +6538,12 @@ registerAppAction(
     },
     _meta: APP_ONLY_META,
   },
-  async ({ text, submissionId, promptsOnly, persistUserTurn, source, imTarget, injectedPrompts }) => {
+  async ({ text, submissionId, promptsOnly, persistUserTurn, targetTurnId, source, imTarget, injectedPrompts }) => {
     const trimmed = (text ?? '').trim();
     const now = Date.now();
     const session = storage.getSession(DEFAULT_SESSION_ID);
     let userPersisted = false;
+    let resolvedTargetTurnId = targetTurnId?.trim() || undefined;
     // Stage ONLY into stagedSidePaneInput (never pendingDirectorInput directly) so unbound / failed sends
     // can never hijack unrelated sessions or subagents; PreInvocation promotes it only after verifying rpModeActive.
     if (!promptsOnly) {
@@ -6558,16 +6560,20 @@ registerAppAction(
         const alreadyTrailing = Boolean(
           lastExisting?.userOnly && (lastExisting.userMessage ?? '').trim() === trimmed,
         );
-        if (!alreadyTrailing) {
-          storyLog.appendTurn(storyKeyNow, {
+        if (alreadyTrailing && lastExisting) {
+          resolvedTargetTurnId = resolvedTargetTurnId ?? lastExisting.turnId;
+        } else {
+          const persistedTurn = storyLog.appendTurn(storyKeyNow, {
             userMessage: trimmed,
             userName: cfgNow.userName || 'User',
             narrative: '',
             userOnly: true,
           });
+          resolvedTargetTurnId = resolvedTargetTurnId ?? persistedTurn.turnId;
         }
         userPersisted = true;
       }
+      session.stagedTargetTurnId = resolvedTargetTurnId;
     }
     const cleanedPrompts = (injectedPrompts ?? []).filter((p) => p && typeof p.content === 'string' && p.content.trim().length > 0);
     session.stagedScriptPrompts = cleanedPrompts.length > 0 ? cleanedPrompts : undefined;

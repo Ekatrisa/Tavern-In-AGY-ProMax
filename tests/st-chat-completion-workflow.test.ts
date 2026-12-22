@@ -10,6 +10,8 @@ import {
 import { assembleDirectGenerationBundle } from '../src/agy/prompt-report.js';
 import { resolveChatCompletionSettings } from '../src/core/chat-completion.js';
 import { handlePreToolUse } from '../src/agy/hook-pre-tool-use.js';
+import { handlePostToolUse } from '../src/agy/hook-post-tool-use.js';
+import { handleStopHook } from '../src/agy/hook-stop.js';
 import { commitStoryTurn } from '../src/agy/commit-turn.js';
 import { extractScratchpadUpdate, stripScratchpadUpdateTags } from '../src/core/scratchpad-utils.js';
 import { detectInternalStateSection, styleNativeInternalStates } from '../src/core/internal-states-styler.js';
@@ -2580,6 +2582,222 @@ describe('SillyTavern Chat Completion workflow', () => {
       } finally {
         vi.unstubAllGlobals();
       }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('sanitizes invoke_subagent Subagents[] array in PreToolUse, respects Subagents[] in PostToolUse, and tracks targetTurnId across SessionStart/Stop for edit-regen & swipe deduplication', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-subagents-target-'));
+    try {
+      const storage = new TavernStorage(tmpDir);
+      const storyLog = new StoryLogStore(tmpDir);
+      const card = {
+        ...makeBaseCard(),
+        id: 'card-subagents-test',
+        name: 'Mara',
+        firstMessage: 'Opening greeting.',
+      };
+      const preset = parsePresetJson({
+        prompts: [
+          { identifier: 'main', name: 'Main', role: 'system', content: 'STATIC_SYS', enabled: true },
+          { identifier: 'chatHistory', name: 'Chat History', role: 'system', marker: true, enabled: true },
+        ],
+      });
+      storage.saveCard(card);
+      storage.savePreset(preset);
+      storage.saveConfig({
+        enabled: true,
+        directorMode: true,
+        writerCommitMode: 'plain_text_stop_hook',
+        activeCardId: card.id,
+        activePresetId: preset.id,
+      });
+
+      // 1) Task 1: PreToolUse sanitizes Antigravity's `{ Subagents: [...] }` array schema while preserving
+      //    TypeName, Workspace, Model, and non-writer entries!
+      const preBatch = handlePreToolUse(
+        {
+          conversationId: 'conv-root',
+          rootConversationId: 'conv-root',
+          toolCall: {
+            name: 'invoke_subagent',
+            args: {
+              Subagents: [
+                {
+                  TypeName: 'story-writer',
+                  Role: 'Custom Ad-Lib Role #99',
+                  Prompt: 'LEAKED_PARENT_THREAD_HISTORY_AND_DELETED_BRANCH_SUMMARY',
+                  Workspace: 'inherit',
+                  Model: 'inherit',
+                },
+                {
+                  TypeName: 'story-analyzer',
+                  Role: 'Story Background Analyzer',
+                  Prompt: 'Keep analyzer prompt intact.',
+                },
+              ],
+            },
+          },
+        },
+        storage,
+      );
+      expect(preBatch.decision).toBe('allow');
+      expect(preBatch.overwrite).toBeDefined();
+      const rewritten = (preBatch.overwrite as { Subagents?: Array<Record<string, unknown>> }).Subagents;
+      expect(Array.isArray(rewritten)).toBe(true);
+      expect(rewritten).toHaveLength(2);
+      expect(rewritten![0]).toEqual({
+        TypeName: 'story-writer',
+        Role: 'Narrator',
+        Prompt: 'Continue.',
+        Workspace: 'inherit',
+        Model: 'inherit',
+      });
+      // Non-writer entry untouched
+      expect(rewritten![1]).toEqual({
+        TypeName: 'story-analyzer',
+        Role: 'Story Background Analyzer',
+        Prompt: 'Keep analyzer prompt intact.',
+      });
+
+      // Lowercase `subagents` array also sanitized cleanly
+      const preLower = handlePreToolUse(
+        {
+          conversationId: 'conv-root',
+          rootConversationId: 'conv-root',
+          toolCall: {
+            name: 'invoke_subagent',
+            args: {
+              subagents: [
+                {
+                  typeName: 'story-writer-web',
+                  role: 'Leaked Role',
+                  prompt: 'Leaked web prompt',
+                  workspace: 'inherit',
+                },
+              ],
+            },
+          },
+        },
+        storage,
+      );
+      expect(preLower.decision).toBe('allow');
+      expect((preLower.overwrite as { subagents?: Array<Record<string, unknown>> }).subagents?.[0]).toEqual({
+        typeName: 'story-writer-web',
+        role: 'Narrator',
+        prompt: 'Continue.',
+        workspace: 'inherit',
+      });
+
+      // Legacy flat schema still works as fallback
+      const preFlat = handlePreToolUse(
+        {
+          conversationId: 'conv-root',
+          rootConversationId: 'conv-root',
+          toolCall: {
+            name: 'invoke_subagent',
+            args: {
+              TypeName: 'story-writer',
+              Role: 'Turn 42 Narrator',
+              Prompt: 'State sync turn 42',
+            },
+          },
+        },
+        storage,
+      );
+      expect(preFlat.decision).toBe('allow');
+      expect(preFlat.overwrite).toEqual({ Role: 'Narrator', Prompt: 'Continue.' });
+
+      // PostToolUse ignores non-writer `Subagents[]` so story-analyzer never hijacks activeWriterConversationId
+      const sharedBefore = storage.getSession('default');
+      sharedBefore.activeWriterConversationId = 'writer-existing';
+      storage.saveSession(sharedBefore);
+      handlePostToolUse(
+        {
+          conversationId: 'conv-root',
+          rootConversationId: 'conv-root',
+          toolCall: {
+            name: 'invoke_subagent',
+            args: { Subagents: [{ TypeName: 'story-analyzer', Role: 'Analyzer', Prompt: 'Analyze' }] },
+          },
+          toolResponse: { results: [{ conversationId: 'analyzer-child-1' }] },
+        },
+        storage,
+      );
+      expect(storage.getSession('default').activeWriterConversationId).toBe('writer-existing');
+
+      // PostToolUse extracts conversationId from `Subagents[]` array response when target IS story-writer
+      handlePostToolUse(
+        {
+          conversationId: 'conv-root',
+          rootConversationId: 'conv-root',
+          toolCall: {
+            name: 'invoke_subagent',
+            args: { Subagents: [{ TypeName: 'story-writer', Role: 'Narrator', Prompt: 'Continue.' }] },
+          },
+          toolResponse: { results: [{ conversationId: 'writer-child-2' }] },
+        },
+        storage,
+      );
+      expect(storage.getSession('default').activeWriterConversationId).toBe('writer-child-2');
+
+      // 2) Task 3: Explicit `targetTurnId` tracks edit-and-regenerate / swipe target across SessionStart -> Stop
+      //    so historyTurns is sliced strictly BEFORE target T (zero duplication of obsolete T or edited input)
+      //    and Stop commits the new narrative directly onto T without duplicating it!
+      const t1 = storyLog.appendTurn(card.id, { userMessage: 'Turn 1 user.', narrative: 'Turn 1 reply.' });
+      const t2 = storyLog.appendTurn(card.id, {
+        userMessage: 'OBSOLETE_TURN_2_USER_TEXT',
+        narrative: 'OBSOLETE_TURN_2_AI_REPLY',
+      });
+      expect(t1.index).toBe(1);
+      expect(t2.index).toBe(2);
+
+      // assembleDirectGenerationBundle with targetTurnId slices strictly before t2
+      const directEdit = await assembleDirectGenerationBundle(storage, storyLog, {
+        pendingInput: 'EDITED_TURN_2_USER_TEXT',
+        targetTurnId: t2.turnId,
+        omitDeliveryBlock: true,
+      });
+      expect(directEdit!.bundle.systemMessage).toContain('Turn 1 reply.');
+      expect(directEdit!.bundle.systemMessage).not.toContain('OBSOLETE_TURN_2_USER_TEXT');
+      expect(directEdit!.bundle.systemMessage).not.toContain('OBSOLETE_TURN_2_AI_REPLY');
+      expect(directEdit!.bundle.systemMessage.split('EDITED_TURN_2_USER_TEXT').length - 1).toBe(1);
+
+      // Director Mode SessionStart + Stop with pendingDirectorTargetTurnId
+      const sharedDir = storage.getSession('default');
+      sharedDir.pendingDirectorInput = 'EDITED_TURN_2_USER_TEXT';
+      sharedDir.pendingDirectorInputAt = Date.now();
+      sharedDir.pendingDirectorTargetTurnId = t2.turnId;
+      sharedDir.activeTargetTurnId = t2.turnId;
+      sharedDir.lastUserInputForCommit = 'EDITED_TURN_2_USER_TEXT';
+      sharedDir.lastIssuedCommitId = undefined;
+      storage.saveSession(sharedDir);
+
+      const startOut = handleSessionStart(
+        { conversationId: 'conv-writer-edit-regen', rootConversationId: 'conv-root', lastUserInput: 'Continue.' },
+        storage,
+      );
+      const startInjected = (startOut.injectSteps ?? []).map((s) => s.systemMessage.systemMessage).join('\n\n');
+      expect(startInjected).toContain('Turn 1 reply.');
+      expect(startInjected).not.toContain('OBSOLETE_TURN_2_USER_TEXT');
+      expect(startInjected).not.toContain('OBSOLETE_TURN_2_AI_REPLY');
+      expect(startInjected.split('EDITED_TURN_2_USER_TEXT').length - 1).toBe(1);
+      expect(storage.getSession('conv-writer-edit-regen').writerTargetTurnId).toBe(t2.turnId);
+
+      // Stop hook commits directly onto t2 in-place (still 2 total turns, zero duplicate turn!)
+      await handleStopHook(
+        {
+          conversationId: 'conv-writer-edit-regen',
+          rootConversationId: 'conv-root',
+          lastAssistantMessage: 'FRESH_REGENERATED_REPLY_FOR_TURN_2',
+        },
+        storage,
+      );
+      const finalTurns = storyLog.readTurns(card.id);
+      expect(finalTurns.length).toBe(2);
+      expect(finalTurns[1].userMessage).toBe('EDITED_TURN_2_USER_TEXT');
+      expect(finalTurns[1].narrative).toBe('FRESH_REGENERATED_REPLY_FOR_TURN_2');
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

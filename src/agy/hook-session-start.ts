@@ -95,6 +95,7 @@ export function handleSessionStart(
   const session = storage.getSession(convId);
   // Sync latest live state & MVU statData written by MCP server ('default' shared store)
   let pendingDirectorInput = '';
+  let pendingTargetTurnId: string | undefined;
   let turnId: string | undefined;
   let hostBoundWriter = false;
   let scriptInjectedPrompts: ScriptInjectedPrompt[] | undefined;
@@ -210,6 +211,10 @@ export function handleSessionStart(
     if (markerTurnId && markerTurnId !== id) return {};
     if (session.isWriterSubagent) return {};
     pendingDirectorInput = shared.pendingDirectorInput!;
+    pendingTargetTurnId = shared.pendingDirectorTargetTurnId ?? shared.activeTargetTurnId;
+    if (pendingTargetTurnId) {
+      session.writerTargetTurnId = pendingTargetTurnId;
+    }
     const dispatchedPersona = pendingDirectorInput === shared.lastUserInputForCommit
       ? readTurnPersona(shared, resolveStoryKey(card.id, config.activeChatSlots?.[card.id])) : undefined;
     if (dispatchedPersona) {
@@ -228,9 +233,11 @@ export function handleSessionStart(
     const bootTranscriptPath = payload.transcriptPath ?? payload.transcript_path;
     shared.pendingDirectorInput = undefined;
     shared.pendingDirectorInputAt = undefined;
+    shared.pendingDirectorTargetTurnId = undefined;
     shared.stagedSidePaneInput = undefined;
     shared.stagedSidePaneInputAt = undefined;
     shared.stagedSubmissionId = undefined;
+    shared.stagedTargetTurnId = undefined;
     shared.pendingDirectorScriptPrompts = undefined;
     shared.stagedScriptPrompts = undefined;
     shared.stagedScriptPromptsAt = undefined;
@@ -328,17 +335,28 @@ export function handleSessionStart(
   } else {
     historyTurns = storyLog.readTurns(storyKeyForAnalysis);
   }
-  // If replying directly to an existing trailing user-only turn (e.g. immediate user persistence,
-  // `/del 1`, or swipe regeneration), exclude that trailing user-only turn from historyForBuilder
-  // so it is injected once cleanly via currentUserInput without duplicating the player's dialogue.
+  // Deduplicate active / edited / swiped / trailing `userOnly` turn:
+  // 1) If an explicit `pendingTargetTurnId` is tracked in handoff state (swipe, edit-regen, or
+  //    immediately persisted `userOnly` turn), slice strictly to turns BEFORE that target turn.
+  // 2) Otherwise, if replying directly to a trailing `userOnly` turn whose text matches
+  //    `pendingDirectorInput`, exclude that trailing turn so it appears strictly once in `<current_user_input>`.
+  const explicitTargetIdx = pendingTargetTurnId
+    ? historyTurns.findIndex((t) => t.turnId === pendingTargetTurnId)
+    : -1;
   const lastHistTurn = historyTurns.length > 0 ? historyTurns[historyTurns.length - 1] : undefined;
   const trailingUserTurnMatchesPending = Boolean(
-    pendingDirectorInput &&
+    explicitTargetIdx === -1 &&
+      pendingDirectorInput &&
       lastHistTurn?.userOnly &&
       ((lastHistTurn.userMessage ?? '').trim() === pendingDirectorInput.trim() ||
         (!(lastHistTurn.userMessage ?? '').trim() && pendingDirectorInput.trim() === 'Continue.')),
   );
-  const historyForBuilder = trailingUserTurnMatchesPending ? historyTurns.slice(0, -1) : historyTurns;
+  const historyForBuilder =
+    explicitTargetIdx !== -1
+      ? historyTurns.slice(0, explicitTargetIdx)
+      : trailingUserTurnMatchesPending
+        ? historyTurns.slice(0, -1)
+        : historyTurns;
 
   // Hidden messages (/hide) are excluded from World Info scanning as well as from AI context.
   // Apply Prompt-Only regex scripts (respecting exact message depth) so stripped blocks like old

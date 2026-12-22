@@ -21,17 +21,55 @@ export interface PostToolUseInput {
   output?: unknown;
 }
 
+const STORY_WRITER_AGENT_TYPES = new Set([
+  'story-writer',
+  'story-writer-web',
+  'story-writer-enhanced',
+  'story-writer-enhanced-web',
+]);
+
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined;
 }
 
+/**
+ * Extracts invoked subagent type names from BOTH Antigravity's `Subagents[]` / `subagents[]`
+ * array schema AND legacy flat `{ TypeName }` args.
+ */
+function extractInvokedSubagentTypes(rawArgs: unknown): string[] {
+  const args = asRecord(rawArgs);
+  if (!args) return [];
+  const arr = Array.isArray(args.Subagents)
+    ? args.Subagents
+    : Array.isArray(args.subagents)
+      ? args.subagents
+      : null;
+  if (arr) {
+    return arr
+      .map((item) => {
+        const rec = asRecord(item);
+        return rec ? String(rec.TypeName ?? rec.typeName ?? '').trim() : '';
+      })
+      .filter(Boolean);
+  }
+  const single = String(args.TypeName ?? args.typeName ?? '').trim();
+  return single ? [single] : [];
+}
+
 function extractConversationIdFromInvokeResponse(raw: unknown): string | undefined {
   if (!raw) return undefined;
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      const found = extractConversationIdFromInvokeResponse(item);
+      if (found) return found;
+    }
+    return undefined;
+  }
   if (typeof raw === 'string') {
     const trimmed = raw.trim();
-    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
       try {
         return extractConversationIdFromInvokeResponse(JSON.parse(trimmed));
       } catch {
@@ -48,8 +86,12 @@ function extractConversationIdFromInvokeResponse(raw: unknown): string | undefin
       return (rec[k] as string).trim();
     }
   }
-  if (rec.result) return extractConversationIdFromInvokeResponse(rec.result);
-  if (rec.content) return extractConversationIdFromInvokeResponse(rec.content);
+  for (const nestedKey of ['results', 'subagents', 'Subagents', 'result', 'content']) {
+    if (rec[nestedKey]) {
+      const found = extractConversationIdFromInvokeResponse(rec[nestedKey]);
+      if (found) return found;
+    }
+  }
   return undefined;
 }
 
@@ -87,7 +129,13 @@ export function handlePostToolUse(
 
   // 2) Parent session (`story-director`) saw `invoke_subagent` return: capture the writer's
   //    conversationId and commit if the writer already produced a reply before termination.
+  //    Inspects BOTH `Subagents[]` array args and legacy flat `TypeName` so non-writer subagents
+  //    (e.g. story-analyzer) never overwrite `activeWriterConversationId`.
   if (toolName.toLowerCase() === 'invoke_subagent' && (!rootConvId || !convId || convId === rootConvId)) {
+    const invokedTypes = extractInvokedSubagentTypes(rawArgs);
+    if (invokedTypes.length > 0 && !invokedTypes.some((t) => STORY_WRITER_AGENT_TYPES.has(t))) {
+      return {};
+    }
     const shared = storage.getSession('default');
     const returnedConvId = extractConversationIdFromInvokeResponse(
       payload.toolResponse ?? payload.tool_response ?? payload.output,

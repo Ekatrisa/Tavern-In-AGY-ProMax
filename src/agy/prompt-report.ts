@@ -60,6 +60,8 @@ export async function assembleDirectGenerationBundle(
     pendingInput?: string;
     omitDeliveryBlock?: boolean;
     overrideTurns?: StoryTurn[];
+    /** Optional target turnId being regenerated / swiped / completed — slices history strictly prior to it */
+    targetTurnId?: string;
     overrideStatData?: Record<string, unknown>;
     overrideState?: LiveCharacterState;
   } = {},
@@ -87,17 +89,23 @@ export async function assembleDirectGenerationBundle(
 
   const rawTurns = opts.overrideTurns ?? storyLog.readTurns(storyKey);
   const pendingInputTrimmed = opts.pendingInput?.trim() ?? '';
+  const explicitTargetIdx =
+    !opts.overrideTurns && opts.targetTurnId
+      ? rawTurns.findIndex((t) => t.turnId === opts.targetTurnId)
+      : -1;
   const lastRawTurn = rawTurns.length > 0 ? rawTurns[rawTurns.length - 1] : undefined;
-  // Deduplicate active trailing `userOnly` turn: pass strictly prior turns in historyTurns
-  // whenever `pendingInput` matches the trailing `userOnly` turn (never duplicating it).
+  // Deduplicate active / edited / swiped / trailing `userOnly` turn:
+  // pass strictly turns prior to the target turn so `currentUserInput` is NEVER duplicated in historyTurns.
   const turns =
-    !opts.overrideTurns &&
-    pendingInputTrimmed &&
-    lastRawTurn?.userOnly &&
-    ((lastRawTurn.userMessage ?? '').trim() === pendingInputTrimmed ||
-      (!(lastRawTurn.userMessage ?? '').trim() && pendingInputTrimmed === 'Continue.'))
-      ? rawTurns.slice(0, -1)
-      : rawTurns;
+    explicitTargetIdx !== -1
+      ? rawTurns.slice(0, explicitTargetIdx)
+      : !opts.overrideTurns &&
+          pendingInputTrimmed &&
+          lastRawTurn?.userOnly &&
+          ((lastRawTurn.userMessage ?? '').trim() === pendingInputTrimmed ||
+            (!(lastRawTurn.userMessage ?? '').trim() && pendingInputTrimmed === 'Continue.'))
+        ? rawTurns.slice(0, -1)
+        : rawTurns;
   const shared = storage.getSession('default');
   const session = {
     ...shared,

@@ -290,9 +290,58 @@ export class StoryLogStore {
   appendTurn(
     storyKey: string,
     input: Omit<StoryTurn, 'turnId' | 'index' | 'createdAt'>,
+    opts?: { targetTurnId?: string },
   ): StoryTurn {
     const existing = this.readTurns(storyKey);
     const lastExisting = existing.length > 0 ? existing[existing.length - 1] : undefined;
+
+    // Explicit targetTurnId commit (e.g. swipe regeneration, edit-and-regenerate, or trailing userOnly completion):
+    // commits directly onto that existing target turn without creating a duplicate turn.
+    if (!input.userOnly && opts?.targetTurnId) {
+      const targetIdx = existing.findIndex((t) => t.turnId === opts.targetTurnId);
+      if (targetIdx !== -1) {
+        const target = existing[targetIdx];
+        const nextUserMsg = input.userMessage?.trim() ? input.userMessage : target.userMessage;
+        const completed: StoryTurn = {
+          ...input,
+          userOnly: undefined,
+          turnId: `turn-${Date.now()}-${target.index}`,
+          index: target.index,
+          userMessage: nextUserMsg,
+          userName: target.userName ?? input.userName,
+          ...(target.userHidden ? { userHidden: true } : {}),
+          ...(target.hidden ? { hidden: true } : {}),
+          createdAt: new Date().toISOString(),
+        };
+        delete completed.userOnly;
+
+        const stash = this.takeSwipeStash(storyKey);
+        if (
+          stash &&
+          stash.index === completed.index &&
+          (stash.userMessage ?? '').trim() === (completed.userMessage ?? '').trim()
+        ) {
+          completed.swipes = [...stash.swipes, turnToSwipe(completed)];
+          completed.swipeId = completed.swipes.length - 1;
+          if (stash.hidden) completed.hidden = true;
+          if (stash.userHidden) completed.userHidden = true;
+        } else if (
+          !target.userOnly &&
+          (target.userMessage ?? '').trim() === (completed.userMessage ?? '').trim() &&
+          target.narrative.trim().length > 0
+        ) {
+          // Direct in-place swipe onto an existing assistant turn with identical userMessage
+          const priorSwipes = normalizedSwipes(target);
+          completed.swipes = [...priorSwipes, turnToSwipe(completed)];
+          completed.swipeId = completed.swipes.length - 1;
+        }
+
+        // Truncate any obsolete turns after targetIdx (e.g. edit-and-regenerate on an earlier turn)
+        const nextTurns = [...existing.slice(0, targetIdx), completed];
+        this.replaceTurns(storyKey, nextTurns);
+        return completed;
+      }
+    }
 
     // Completing a trailing user-only message (e.g. after `/del 1` or deleting an AI reply):
     // attach the new Assistant reply directly onto that trailing User turn without creating a duplicate/blank user message.

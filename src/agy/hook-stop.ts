@@ -133,9 +133,12 @@ export async function handleStopHook(
       .join('\n\n') || undefined;
 
   const parsedOptions = extractWaveOptions([reply.content]);
+  const shared = storage.getSession('default');
+  const targetTurnId = session.writerTargetTurnId ?? shared.activeTargetTurnId;
   const committed = await commitStoryTurn(
     {
       turnId: boundTurnId,
+      targetTurnId,
       narrative: reply.content,
       thought: nativeThought,
       options: parsedOptions.length > 0 ? parsedOptions : undefined,

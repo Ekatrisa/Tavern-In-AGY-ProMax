@@ -66,10 +66,65 @@ export function handlePreToolUse(payload: PreToolUseInput, storage = new TavernS
   const isParentContext = !rootConversationId || !conversationId || conversationId === rootConversationId;
   if (isParentContext) {
     if (toolName === 'invoke_subagent') {
+      const cfg = storage.getConfig();
+      const canonicalPrompt = formatStaticWriterDispatch(cfg.writerCommitMode ?? 'plain_text_stop_hook');
+
+      // 1) Antigravity array/batch schema: `{ Subagents: [{ TypeName, Role, Prompt, Workspace?, Model? }] }`
+      //    (or lowercase `subagents`). Antigravity's `overwrite` is a shallow top-level merge into `toolCall.args`,
+      //    so we MUST return `{ [subagentsKey]: rewrittenArray }` with every matching writer entry sanitized.
+      const subagentsKey = Array.isArray(args.Subagents)
+        ? 'Subagents'
+        : Array.isArray(args.subagents)
+          ? 'subagents'
+          : null;
+      if (subagentsKey) {
+        const rawList = args[subagentsKey] as unknown[];
+        let changed = false;
+        const rewritten = rawList.map((item) => {
+          const rec = asRecord(item);
+          if (!rec) return item;
+          const entryType = String(rec.TypeName ?? rec.typeName ?? '').trim();
+          if (!STORY_WRITER_AGENT_TYPES.has(entryType)) return item;
+          const currentRole = typeof rec.Role === 'string' ? rec.Role : typeof rec.role === 'string' ? rec.role : undefined;
+          const currentPrompt =
+            typeof rec.Prompt === 'string' ? rec.Prompt : typeof rec.prompt === 'string' ? rec.prompt : undefined;
+          const hasLowercaseDup =
+            ('role' in rec && rec.role !== STATIC_WRITER_ROLE) ||
+            ('prompt' in rec && rec.prompt !== canonicalPrompt);
+          if (currentRole === STATIC_WRITER_ROLE && currentPrompt === canonicalPrompt && !hasLowercaseDup) {
+            return item;
+          }
+          changed = true;
+          const nextEntry: Record<string, unknown> = { ...rec };
+          // Preserve TypeName, Workspace, Model, and other fields; sanitize Role & Prompt cleanly
+          if ('role' in nextEntry && !('Role' in nextEntry)) {
+            nextEntry.role = STATIC_WRITER_ROLE;
+          } else {
+            delete nextEntry.role;
+            nextEntry.Role = STATIC_WRITER_ROLE;
+          }
+          if ('prompt' in nextEntry && !('Prompt' in nextEntry)) {
+            nextEntry.prompt = canonicalPrompt;
+          } else {
+            delete nextEntry.prompt;
+            nextEntry.Prompt = canonicalPrompt;
+          }
+          return nextEntry;
+        });
+        if (changed) {
+          return {
+            decision: 'allow',
+            overwrite: {
+              [subagentsKey]: rewritten,
+            },
+          };
+        }
+        return ALLOW;
+      }
+
+      // 2) Legacy flat schema fallback: `{ TypeName, Role, Prompt }`
       const targetType = String(args.TypeName ?? args.typeName ?? '').trim();
       if (STORY_WRITER_AGENT_TYPES.has(targetType)) {
-        const cfg = storage.getConfig();
-        const canonicalPrompt = formatStaticWriterDispatch(cfg.writerCommitMode ?? 'plain_text_stop_hook');
         const currentRole = typeof args.Role === 'string' ? args.Role : undefined;
         const currentPrompt = typeof args.Prompt === 'string' ? args.Prompt : undefined;
         if (currentRole !== STATIC_WRITER_ROLE || currentPrompt !== canonicalPrompt) {
