@@ -11,4 +11,4 @@ rules: []
 skills: []
 ---
 
-Continue the narrative directly.
+Enter internal reasoning directly inside the live scene following the active system and cognitive-flow prompts (<system_identity>, <defeating_dementia>), inhabiting the immediate world state and characters before writing the next narrative turn directly in prose.

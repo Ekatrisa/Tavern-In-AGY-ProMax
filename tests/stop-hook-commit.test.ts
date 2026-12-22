@@ -10,6 +10,7 @@ import { handleStopHook } from '../src/agy/hook-stop.js';
 import { isDirectorBusy } from '../src/agy/im-dispatcher.js';
 import { TavernStorage } from '../src/core/storage.js';
 import { StoryLogStore, resolveStoryKey } from '../src/core/story-log.js';
+import { STATIC_WRITER_DISPATCH_STOP_HOOK } from '../src/core/story-turn-handoff.js';
 
 const tempDirs: string[] = [];
 
@@ -98,7 +99,7 @@ describe('plain-text Stop hook auto-commit', () => {
     const dispatchMatch = routerMsg.match(/Prompt=("[^"]+")/);
     expect(dispatchMatch).toBeTruthy();
     const dispatchPrompt = JSON.parse(dispatchMatch![1]) as string;
-    expect(dispatchPrompt).toBe('Continue.');
+    expect(dispatchPrompt).toBe(STATIC_WRITER_DISPATCH_STOP_HOOK);
     // KV Prefix Cache & pure-RP invariant: writer Prompt at Token #0 MUST NOT contain per-turn UUID or tool/hook jargon!
     expect(dispatchPrompt).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
     expect(dispatchPrompt).not.toContain('story_commit_turn');
@@ -689,7 +690,7 @@ describe('plain-text Stop hook auto-commit', () => {
     );
     expect(res1).toEqual({
       decision: 'allow',
-      overwrite: { Role: 'Narrator', Prompt: 'Continue.' },
+      overwrite: { Role: 'Narrator', Prompt: STATIC_WRITER_DISPATCH_STOP_HOOK },
     });
 
     // 2) Same sanitization on story-writer-web
@@ -710,10 +711,10 @@ describe('plain-text Stop hook auto-commit', () => {
     );
     expect(res2).toEqual({
       decision: 'allow',
-      overwrite: { Role: 'Narrator', Prompt: 'Continue.' },
+      overwrite: { Role: 'Narrator', Prompt: STATIC_WRITER_DISPATCH_STOP_HOOK },
     });
 
-    // 3) Already exact canonical Role="Narrator" & Prompt="Continue." -> allow with no redundant overwrite
+    // 3) Already exact canonical Role="Narrator" & Prompt=STATIC_WRITER_DISPATCH_STOP_HOOK -> allow with no redundant overwrite
     const res3 = handlePreToolUse(
       {
         conversationId: rootConvId,
@@ -723,7 +724,7 @@ describe('plain-text Stop hook auto-commit', () => {
           args: {
             TypeName: 'story-writer',
             Role: 'Narrator',
-            Prompt: 'Continue.',
+            Prompt: STATIC_WRITER_DISPATCH_STOP_HOOK,
           },
         },
       },

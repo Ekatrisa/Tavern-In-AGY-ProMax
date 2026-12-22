@@ -19,9 +19,13 @@ export function clearTurnHandoff(session: SessionRuntime): void {
   session.pendingDirectorInput = undefined;
   session.pendingDirectorInputAt = undefined;
   session.stagedTargetTurnId = undefined;
+  session.stagedIsSwipe = undefined;
   session.pendingDirectorTargetTurnId = undefined;
+  session.pendingDirectorIsSwipe = undefined;
   session.activeTargetTurnId = undefined;
+  session.activeIsSwipe = undefined;
   session.writerTargetTurnId = undefined;
+  session.writerIsSwipe = undefined;
   session.pendingDirectorScriptPrompts = undefined;
   session.stagedSidePaneInput = undefined;
   session.stagedSidePaneInputAt = undefined;
@@ -39,7 +43,8 @@ export function clearTurnHandoff(session: SessionRuntime): void {
 
 export const STATIC_WRITER_ROLE = 'Narrator';
 
-export const STATIC_WRITER_DISPATCH_STOP_HOOK = 'Continue.';
+export const STATIC_WRITER_DISPATCH_STOP_HOOK =
+  'Enter internal reasoning directly inside the live scene following the active system and cognitive-flow prompts (<system_identity>, <defeating_dementia>), inhabiting the immediate world state and characters before writing the next narrative turn directly in prose.';
 
 export const STATIC_WRITER_DISPATCH_MCP =
   'Begin the turn and submit the complete output via story_commit_turn.';
@@ -58,6 +63,7 @@ export function isStaticWriterDispatch(text?: string): boolean {
   const trimmed = (text ?? '').trim();
   return (
     trimmed === STATIC_WRITER_DISPATCH_STOP_HOOK ||
+    trimmed === 'Continue.' ||
     trimmed === 'Continue the story.' ||
     trimmed === STATIC_WRITER_DISPATCH_MCP
   );

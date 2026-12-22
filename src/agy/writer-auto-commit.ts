@@ -171,10 +171,12 @@ export function tryCommitWriterTurnSync(
 
   const parsedOptions = extractWaveOptions([narrative]);
   const targetTurnId = writerSession.writerTargetTurnId ?? shared.activeTargetTurnId;
+  const isSwipe = Boolean(writerSession.writerIsSwipe ?? shared.activeIsSwipe);
   const committed = commitStoryTurnSync(
     {
       turnId: boundTurnId,
       targetTurnId,
+      isSwipe,
       narrative,
       thought: nativeThought,
       options: parsedOptions.length > 0 ? parsedOptions : undefined,

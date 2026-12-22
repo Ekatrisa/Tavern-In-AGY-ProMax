@@ -547,6 +547,14 @@ export function AppView() {
   } | null>(null);
   const sendingRef = useRef<boolean>(false);
   const pendingBaseLastTurnIdRef = useRef<string | null>(null);
+  const pendingBaseSnapshotRef = useRef<{
+    turnId: string | null;
+    targetTurnId: string | null;
+    narrative: string;
+    userOnly: boolean;
+    swipeCount: number;
+    swipeId: number;
+  } | null>(null);
   const pendingIsTrailingReplyRef = useRef<boolean>(false);
   const [cardFrontend, setCardFrontend] = useState<{ signature: string; payload: CardFrontendPayload } | null>(null);
   const helperScriptCache = useRef<HelperScriptCache>(new Map());
@@ -794,8 +802,23 @@ export function AppView() {
             };
           }),
         }));
-        const latestNotifiedId = sc.storyTurns?.[sc.storyTurns.length - 1]?.turnId ?? null;
-        if (latestNotifiedId && latestNotifiedId !== pendingBaseLastTurnIdRef.current) {
+        const latestTurnNotified = sc.storyTurns?.[sc.storyTurns.length - 1];
+        const baseSnap = pendingBaseSnapshotRef.current;
+        const targetTurnNotified = baseSnap?.targetTurnId
+          ? sc.storyTurns?.find((t) => t.turnId === baseSnap.targetTurnId)
+          : latestTurnNotified;
+        const completedNotified = Boolean(
+          targetTurnNotified &&
+            !targetTurnNotified.userOnly &&
+            (baseSnap
+              ? targetTurnNotified.turnId !== baseSnap.turnId ||
+                (baseSnap.userOnly && !targetTurnNotified.userOnly) ||
+                (targetTurnNotified.swipeCount ?? 0) !== baseSnap.swipeCount ||
+                (targetTurnNotified.swipeId ?? 0) !== baseSnap.swipeId ||
+                (targetTurnNotified.narrative ?? '') !== baseSnap.narrative
+              : targetTurnNotified.turnId !== pendingBaseLastTurnIdRef.current),
+        );
+        if (completedNotified) {
           setPendingSend(null);
         }
         setStatusMsg('Story and MVU state synced');
@@ -1192,12 +1215,26 @@ export function AppView() {
             knownStoryRevision = sc.storyRevision;
             const turns = sc.storyTurns ?? [];
             const latestTurn = turns[turns.length - 1];
-            const latestId = latestTurn?.turnId ?? null;
-            if (latestId && latestId !== pendingBaseLastTurnIdRef.current) {
+            const baseSnap = pendingBaseSnapshotRef.current;
+            const watchedTurn = baseSnap?.targetTurnId
+              ? turns.find((t) => t.turnId === baseSnap.targetTurnId) ?? latestTurn
+              : latestTurn;
+            const completedTurn = Boolean(
+              watchedTurn &&
+                !watchedTurn.userOnly &&
+                (baseSnap
+                  ? watchedTurn.turnId !== baseSnap.turnId ||
+                    (baseSnap.userOnly && !watchedTurn.userOnly) ||
+                    (watchedTurn.swipeCount ?? 0) !== baseSnap.swipeCount ||
+                    (watchedTurn.swipeId ?? 0) !== baseSnap.swipeId ||
+                    (watchedTurn.narrative ?? '') !== baseSnap.narrative
+                  : watchedTurn.turnId !== pendingBaseLastTurnIdRef.current),
+            );
+            if (watchedTurn && completedTurn) {
               pinBottomAfterCommitRef.current = isNearBottomRef.current;
               setData(sc);
               setPendingSend(null);
-              setStatusMsg(`Auto-synced Message #${latestTurn.index}`);
+              setStatusMsg(`Auto-synced Message #${watchedTurn.index}`);
               return;
             }
             if (!pendingSend && sc.directorTurnBusy === false) {
@@ -1476,15 +1513,16 @@ export function AppView() {
 
   async function sendTextToChat(
     rawText: string,
-    origin?: { source?: 'ui' | 'im'; imTarget?: ImTargetRef },
+    origin?: { source?: 'ui' | 'im'; imTarget?: ImTargetRef; targetSwipeTurnId?: string; isSwipe?: boolean },
   ) {
+    const isSwipeGen = Boolean(origin?.isSwipe && origin?.targetSwipeTurnId);
     const curStoryTurns = data?.storyTurns ?? [];
     const trailingUserTurn =
-      curStoryTurns.length > 0 && curStoryTurns[curStoryTurns.length - 1]?.userOnly
+      !isSwipeGen && curStoryTurns.length > 0 && curStoryTurns[curStoryTurns.length - 1]?.userOnly
         ? curStoryTurns[curStoryTurns.length - 1]
         : null;
     const rawTrimmed = rawText.trim();
-    const replyingToTrailingUser = !rawTrimmed && Boolean(trailingUserTurn);
+    const replyingToTrailingUser = !isSwipeGen && !rawTrimmed && Boolean(trailingUserTurn);
     const text = replyingToTrailingUser
       ? ((trailingUserTurn?.userMessage ?? '').trim() || 'Continue.')
       : rawTrimmed;
@@ -1577,8 +1615,8 @@ export function AppView() {
     if (useDirectExternal && activeConn) {
       sendingRef.current = true;
       setComposerValue('');
-      pendingIsTrailingReplyRef.current = replyingToTrailingUser;
-      pendingUserPersistedRef.current = replyingToTrailingUser;
+      pendingIsTrailingReplyRef.current = replyingToTrailingUser || isSwipeGen;
+      pendingUserPersistedRef.current = replyingToTrailingUser || isSwipeGen;
       setPendingSend(text);
       const wantLiveStreaming = (data?.chatCompletion?.streaming ?? true) !== false;
       if (wantLiveStreaming) {
@@ -1587,6 +1625,7 @@ export function AppView() {
           const startRes = await callAppTool(app, 'story_app_start_stream_turn', {
             userMessage: text,
             ...(replyingToTrailingUser ? { replyToTrailingUser: true } : {}),
+            ...(isSwipeGen ? { targetSwipeTurnId: origin?.targetSwipeTurnId, isSwipe: true } : {}),
             profileId: activeConn.id,
           });
           if (startRes?.isError) {
@@ -1650,6 +1689,7 @@ export function AppView() {
           {
             userMessage: text,
             ...(replyingToTrailingUser ? { replyToTrailingUser: true } : {}),
+            ...(isSwipeGen ? { targetSwipeTurnId: origin?.targetSwipeTurnId, isSwipe: true } : {}),
             profileId: activeConn.id,
           },
           { timeout: 920_000 },
@@ -1701,9 +1741,20 @@ export function AppView() {
     const useStateless = !useDirector && Boolean(data?.config.statelessPerTurn);
     setComposerValue('');
     const currentTurns = data?.storyTurns ?? [];
+    const baseTargetTurn = origin?.targetSwipeTurnId
+      ? currentTurns.find((t) => t.turnId === origin.targetSwipeTurnId)
+      : currentTurns[currentTurns.length - 1];
     pendingBaseLastTurnIdRef.current = currentTurns[currentTurns.length - 1]?.turnId ?? null;
-    pendingIsTrailingReplyRef.current = replyingToTrailingUser;
-    pendingUserPersistedRef.current = replyingToTrailingUser;
+    pendingBaseSnapshotRef.current = {
+      turnId: baseTargetTurn?.turnId ?? null,
+      targetTurnId: origin?.targetSwipeTurnId ?? (replyingToTrailingUser ? baseTargetTurn?.turnId ?? null : null),
+      narrative: baseTargetTurn?.narrative ?? '',
+      userOnly: Boolean(baseTargetTurn?.userOnly),
+      swipeCount: baseTargetTurn?.swipeCount ?? 0,
+      swipeId: baseTargetTurn?.swipeId ?? 0,
+    };
+    pendingIsTrailingReplyRef.current = replyingToTrailingUser || isSwipeGen;
+    pendingUserPersistedRef.current = replyingToTrailingUser || isSwipeGen;
     pendingUserTextRef.current = text;
     let submissionId: string | null = null;
     setPendingSend(text);
@@ -1740,7 +1791,8 @@ export function AppView() {
         const stageRes = await callAppTool(app, 'story_app_stage_director_input', {
           text,
           submissionId,
-          persistUserTurn: true,
+          persistUserTurn: !isSwipeGen,
+          ...(isSwipeGen ? { targetTurnId: origin?.targetSwipeTurnId, isSwipe: true } : {}),
           source: origin?.source ?? 'ui',
           ...(origin?.imTarget ? { imTarget: origin.imTarget } : {}),
           injectedPrompts,
@@ -1750,8 +1802,19 @@ export function AppView() {
         if (stageSc.bootstrap?.config) {
           pendingIsTrailingReplyRef.current = true;
           pendingUserPersistedRef.current = Boolean(stageSc.userPersisted);
-          pendingBaseLastTurnIdRef.current =
-            stageSc.bootstrap.storyTurns?.[stageSc.bootstrap.storyTurns.length - 1]?.turnId ?? pendingBaseLastTurnIdRef.current;
+          const stagedTurns = stageSc.bootstrap.storyTurns ?? [];
+          const stagedWatched = origin?.targetSwipeTurnId
+            ? stagedTurns.find((t) => t.turnId === origin.targetSwipeTurnId)
+            : stagedTurns[stagedTurns.length - 1];
+          pendingBaseLastTurnIdRef.current = stagedTurns[stagedTurns.length - 1]?.turnId ?? pendingBaseLastTurnIdRef.current;
+          pendingBaseSnapshotRef.current = {
+            turnId: stagedWatched?.turnId ?? null,
+            targetTurnId: origin?.targetSwipeTurnId ?? (stagedWatched?.userOnly ? stagedWatched.turnId : null),
+            narrative: stagedWatched?.narrative ?? '',
+            userOnly: Boolean(stagedWatched?.userOnly),
+            swipeCount: stagedWatched?.swipeCount ?? 0,
+            swipeId: stagedWatched?.swipeId ?? 0,
+          };
           setData(stageSc.bootstrap);
         }
         outboundText = `Message #${currentTurns.length + 1} • Generating... [${submissionId}]`;
@@ -2019,22 +2082,16 @@ export function AppView() {
     const activeConn = profilesNow.find((p) => p.id === activeConnId) ?? profilesNow[0];
     const canSend = canMessage || Boolean(activeConn && activeConn.type !== 'antigravity_native');
     if (!canSend || rollingBack || pendingSend || sendingRef.current) return;
-    setRollingBack(true);
-    let ok = false;
-    try {
-      ok = Boolean(
-        await callTool('story_app_rollback_turn', {
-          turnId: turn.turnId,
-          inclusive: false,
-          keepAsSwipe: true,
-        }),
-      );
-    } finally {
-      setRollingBack(false);
-    }
-    if (!ok) return;
-    const prompt = turn.userMessage?.trim() || 'Continue.';
-    await sendTextToChat(prompt);
+    // Resolve the prompt from the target turn OR its paired preceding `userOnly` turn (e.g. ST .jsonl import)
+    // without destructively deleting Swipe 0 from disk (parallel swipe branches cleanly from T - 1).
+    const turnsNow = data?.storyTurns ?? [];
+    const idx = turnsNow.findIndex((t) => t.turnId === turn.turnId);
+    const pairedPrevUser =
+      !turn.userMessage?.trim() && idx > 0 && turnsNow[idx - 1]?.userOnly
+        ? turnsNow[idx - 1].userMessage?.trim()
+        : undefined;
+    const prompt = turn.userMessage?.trim() || pairedPrevUser || 'Continue.';
+    await sendTextToChat(prompt, { targetSwipeTurnId: turn.turnId, isSwipe: true });
   }
 
   async function handleRunQuickReply(button: QuickReplyButton) {

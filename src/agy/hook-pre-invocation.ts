@@ -381,7 +381,9 @@ export function handlePreInvocation(
       shared.pendingDirectorInput = staged;
       shared.pendingDirectorInputAt = shared.stagedSidePaneInputAt ?? Date.now();
       shared.pendingDirectorTargetTurnId = shared.stagedTargetTurnId;
+      shared.pendingDirectorIsSwipe = shared.stagedIsSwipe;
       shared.activeTargetTurnId = shared.stagedTargetTurnId;
+      shared.activeIsSwipe = shared.stagedIsSwipe;
       const hasFreshScriptPrompts =
         Array.isArray(shared.stagedScriptPrompts) &&
         shared.stagedScriptPrompts.length > 0 &&
@@ -397,13 +399,16 @@ export function handlePreInvocation(
         shared.stagedSidePaneInputAt = undefined;
         shared.stagedSubmissionId = undefined;
         shared.stagedTargetTurnId = undefined;
+        shared.stagedIsSwipe = undefined;
         shared.stagedScriptPrompts = undefined;
         shared.stagedScriptPromptsAt = undefined;
       }
       shared.pendingDirectorInput = lastUserInput;
       shared.pendingDirectorInputAt = Date.now();
       shared.pendingDirectorTargetTurnId = undefined;
+      shared.pendingDirectorIsSwipe = undefined;
       shared.activeTargetTurnId = undefined;
+      shared.activeIsSwipe = undefined;
       shared.pendingDirectorScriptPrompts = undefined;
       shared.lastTurnSource = 'chat';
       shared.lastTurnImTarget = undefined;

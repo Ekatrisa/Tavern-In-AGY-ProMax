@@ -11,7 +11,7 @@ import { groupOutletEntries, resolveStackedLorebooks, scanLorebooks } from '../c
 import { SYSTEM_MARKER_MAP } from '../core/preset-parser.js';
 import { applyRegexScripts, resolveRegexScripts } from '../core/regex-engine.js';
 import { buildMessageIdMap } from '../core/message-ids.js';
-import { StoryLogStore, resolveStoryKey, visibleTurnsForContext } from '../core/story-log.js';
+import { StoryLogStore, resolveStoryKey, sliceHistoryBeforeTargetTurn, visibleTurnsForContext } from '../core/story-log.js';
 import { stripThinkingBlocks } from '../core/thinking-utils.js';
 import { stripScratchpadUpdateTags } from '../core/scratchpad-utils.js';
 import { estimateTokens } from '../core/tokenizer.js';
@@ -88,24 +88,11 @@ export async function assembleDirectGenerationBundle(
   }
 
   const rawTurns = opts.overrideTurns ?? storyLog.readTurns(storyKey);
-  const pendingInputTrimmed = opts.pendingInput?.trim() ?? '';
-  const explicitTargetIdx =
-    !opts.overrideTurns && opts.targetTurnId
-      ? rawTurns.findIndex((t) => t.turnId === opts.targetTurnId)
-      : -1;
-  const lastRawTurn = rawTurns.length > 0 ? rawTurns[rawTurns.length - 1] : undefined;
-  // Deduplicate active / edited / swiped / trailing `userOnly` turn:
-  // pass strictly turns prior to the target turn so `currentUserInput` is NEVER duplicated in historyTurns.
-  const turns =
-    explicitTargetIdx !== -1
-      ? rawTurns.slice(0, explicitTargetIdx)
-      : !opts.overrideTurns &&
-          pendingInputTrimmed &&
-          lastRawTurn?.userOnly &&
-          ((lastRawTurn.userMessage ?? '').trim() === pendingInputTrimmed ||
-            (!(lastRawTurn.userMessage ?? '').trim() && pendingInputTrimmed === 'Continue.'))
-        ? rawTurns.slice(0, -1)
-        : rawTurns;
+  const sliced = !opts.overrideTurns
+    ? sliceHistoryBeforeTargetTurn(rawTurns, opts.targetTurnId, opts.pendingInput)
+    : { historyTurns: rawTurns, effectiveUserInput: undefined, targetIndex: -1 };
+  const turns = sliced.historyTurns;
+  const effectivePendingInput = opts.pendingInput?.trim() || sliced.effectiveUserInput || undefined;
   const shared = storage.getSession('default');
   const session = {
     ...shared,
@@ -143,7 +130,7 @@ export async function assembleDirectGenerationBundle(
     wiSettings?.maxDepth ?? 0,
     ...(effectiveLorebooks.map((b) => b.scanDepth || 4)),
   );
-  const pendingInput = opts.pendingInput?.trim();
+  const pendingInput = effectivePendingInput;
   const recentTurnTexts: string[] = [];
   const visTurns = visibleTurnsForContext(turns);
   const scanSlice = maxRecentWindow >= visTurns.length ? visTurns : visTurns.slice(-maxRecentWindow);

@@ -454,9 +454,13 @@ export interface SessionRuntime {
   pendingDirectorInputAt?: number;
   /** Optional target turnId being regenerated / swiped / completed in Director Mode (slices history strictly before it) */
   stagedTargetTurnId?: string;
+  stagedIsSwipe?: boolean;
   pendingDirectorTargetTurnId?: string;
+  pendingDirectorIsSwipe?: boolean;
   activeTargetTurnId?: string;
+  activeIsSwipe?: boolean;
   writerTargetTurnId?: string;
+  writerIsSwipe?: boolean;
   /** Real user input staged by the side-pane reader so the main chat only receives a minimal floor-trigger signal */
   stagedSidePaneInput?: string;
   stagedSidePaneInputAt?: number;

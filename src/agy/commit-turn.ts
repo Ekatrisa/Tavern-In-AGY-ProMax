@@ -49,6 +49,8 @@ export interface CommitStoryTurnInput {
   promptSnapshot?: PromptSnapshot | null;
   /** Optional target turnId being regenerated / swiped / completed in-place (prevents duplicate turns) */
   targetTurnId?: string | null;
+  /** When true, appends narrative into `swipes[]` on `targetTurnId` and activates the new swipe */
+  isSwipe?: boolean;
 }
 
 export type CommitStoryTurnResult =
@@ -186,6 +188,7 @@ export function commitStoryTurnSync(
     (args.targetTurnId && args.targetTurnId.trim()) ||
     session.activeTargetTurnId ||
     undefined;
+  const resolvedIsSwipe = Boolean(args.isSwipe ?? session.activeIsSwipe);
   const turn = storyLog.appendTurn(
     storyKey,
     {
@@ -201,7 +204,7 @@ export function commitStoryTurnSync(
       options: normalizedOptions.length > 0 ? normalizedOptions : undefined,
       ...(resolvedPromptSnapshot ? { hasPromptSnapshot: true } : {}),
     },
-    resolvedTargetTurnId ? { targetTurnId: resolvedTargetTurnId } : undefined,
+    resolvedTargetTurnId ? { targetTurnId: resolvedTargetTurnId, isSwipe: resolvedIsSwipe } : undefined,
   );
 
   // Persist AI Lore Notebook update when enabled & self-updates are allowed

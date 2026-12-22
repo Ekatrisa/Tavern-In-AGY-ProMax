@@ -86,6 +86,69 @@ function applySwipeList(t: StoryTurn, swipes: StorySwipe[], idx: number): StoryT
 }
 
 /**
+ * Slices `turns` strictly prior to an active target turn `T` (swipe, regenerate, edit-regen, or
+ * trailing `userOnly` continuation) so `T.userMessage`, `T.narrative` / all existing swipes of `T`,
+ * AND any separate paired `userOnly` turn immediately preceding an assistant-only `T` are completely
+ * excluded from `historyTurns` while returning `T`'s user message once for `currentUserInput`.
+ */
+export function sliceHistoryBeforeTargetTurn(
+  turns: StoryTurn[],
+  targetTurnId?: string,
+  pendingInput?: string,
+): {
+  historyTurns: StoryTurn[];
+  effectiveUserInput?: string;
+  targetIndex: number;
+  pairedUserTurn?: StoryTurn;
+} {
+  if (turns.length === 0) {
+    return { historyTurns: turns, targetIndex: -1 };
+  }
+  const trimmedTargetId = targetTurnId?.trim();
+  if (trimmedTargetId) {
+    const idx = turns.findIndex((t) => t.turnId === trimmedTargetId);
+    if (idx !== -1) {
+      const target = turns[idx];
+      const targetUser = (target.userMessage ?? '').trim();
+      // If target is an assistant-only turn (no userMessage on target itself, e.g. ST .jsonl import
+      // or /adduser + /addas pair) and the turn right before it is a paired `userOnly` turn,
+      // exclude BOTH the paired `userOnly` turn and `target` so the user message is never duplicated.
+      if (!targetUser && idx > 0 && turns[idx - 1].userOnly) {
+        const paired = turns[idx - 1];
+        return {
+          historyTurns: turns.slice(0, idx - 1),
+          effectiveUserInput: (paired.userMessage ?? '').trim() || undefined,
+          targetIndex: idx,
+          pairedUserTurn: paired,
+        };
+      }
+      return {
+        historyTurns: turns.slice(0, idx),
+        effectiveUserInput: targetUser || undefined,
+        targetIndex: idx,
+      };
+    }
+  }
+
+  const trimmedPending = pendingInput?.trim() ?? '';
+  const lastTurn = turns[turns.length - 1];
+  if (
+    trimmedPending &&
+    lastTurn?.userOnly &&
+    ((lastTurn.userMessage ?? '').trim() === trimmedPending ||
+      (!(lastTurn.userMessage ?? '').trim() && trimmedPending === 'Continue.'))
+  ) {
+    return {
+      historyTurns: turns.slice(0, -1),
+      effectiveUserInput: (lastTurn.userMessage ?? '').trim() || undefined,
+      targetIndex: turns.length - 1,
+    };
+  }
+
+  return { historyTurns: turns, targetIndex: -1 };
+}
+
+/**
  * Removes hidden messages (`/hide`, ST `is_system`) from AI context while keeping the visible half
  * of a partially hidden turn.
  */
@@ -290,7 +353,7 @@ export class StoryLogStore {
   appendTurn(
     storyKey: string,
     input: Omit<StoryTurn, 'turnId' | 'index' | 'createdAt'>,
-    opts?: { targetTurnId?: string },
+    opts?: { targetTurnId?: string; isSwipe?: boolean },
   ): StoryTurn {
     const existing = this.readTurns(storyKey);
     const lastExisting = existing.length > 0 ? existing[existing.length - 1] : undefined;
@@ -301,19 +364,33 @@ export class StoryLogStore {
       const targetIdx = existing.findIndex((t) => t.turnId === opts.targetTurnId);
       if (targetIdx !== -1) {
         const target = existing[targetIdx];
-        const nextUserMsg = input.userMessage?.trim() ? input.userMessage : target.userMessage;
+        const hasPairedPriorUserOnly =
+          !target.userMessage?.trim() && targetIdx > 0 && Boolean(existing[targetIdx - 1].userOnly);
+        // On a swipe of an assistant-only turn paired with a separate prior userOnly turn, keep
+        // `userMessage: undefined` on the assistant turn so the user bubble is never duplicated.
+        const nextUserMsg =
+          opts.isSwipe && hasPairedPriorUserOnly
+            ? undefined
+            : opts.isSwipe
+              ? target.userMessage
+              : input.userMessage?.trim()
+                ? input.userMessage
+                : target.userMessage;
         const completed: StoryTurn = {
           ...input,
           userOnly: undefined,
-          turnId: `turn-${Date.now()}-${target.index}`,
+          turnId: opts.isSwipe ? target.turnId : `turn-${Date.now()}-${target.index}`,
           index: target.index,
-          userMessage: nextUserMsg,
+          ...(nextUserMsg !== undefined ? { userMessage: nextUserMsg } : {}),
           userName: target.userName ?? input.userName,
           ...(target.userHidden ? { userHidden: true } : {}),
           ...(target.hidden ? { hidden: true } : {}),
           createdAt: new Date().toISOString(),
         };
         delete completed.userOnly;
+        if (nextUserMsg === undefined) {
+          delete completed.userMessage;
+        }
 
         const stash = this.takeSwipeStash(storyKey);
         if (
@@ -327,10 +404,10 @@ export class StoryLogStore {
           if (stash.userHidden) completed.userHidden = true;
         } else if (
           !target.userOnly &&
-          (target.userMessage ?? '').trim() === (completed.userMessage ?? '').trim() &&
-          target.narrative.trim().length > 0
+          target.narrative.trim().length > 0 &&
+          (opts.isSwipe || (target.userMessage ?? '').trim() === (completed.userMessage ?? '').trim())
         ) {
-          // Direct in-place swipe onto an existing assistant turn with identical userMessage
+          // Parallel swipe onto an existing assistant turn: append new output into swipes[] and switch swipeId
           const priorSwipes = normalizedSwipes(target);
           completed.swipes = [...priorSwipes, turnToSwipe(completed)];
           completed.swipeId = completed.swipes.length - 1;

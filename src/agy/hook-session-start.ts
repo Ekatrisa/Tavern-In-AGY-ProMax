@@ -18,7 +18,7 @@ import { stripThinkingBlocks } from '../core/thinking-utils.js';
 import { stripScratchpadUpdateTags } from '../core/scratchpad-utils.js';
 import { hasEjsInAssets, initEjsSandbox } from '../core/ejs-engine.js';
 import { applyRegexScripts, resolveRegexScripts } from '../core/regex-engine.js';
-import { StoryLogStore, resolveStoryKey, visibleTurnsForContext } from '../core/story-log.js';
+import { StoryLogStore, resolveStoryKey, sliceHistoryBeforeTargetTurn, visibleTurnsForContext } from '../core/story-log.js';
 import {
   mergeChatAnalysisLorebooks,
   resolveActiveOpeningGreeting,
@@ -212,8 +212,10 @@ export function handleSessionStart(
     if (session.isWriterSubagent) return {};
     pendingDirectorInput = shared.pendingDirectorInput!;
     pendingTargetTurnId = shared.pendingDirectorTargetTurnId ?? shared.activeTargetTurnId;
+    const pendingIsSwipe = Boolean(shared.pendingDirectorIsSwipe ?? shared.activeIsSwipe);
     if (pendingTargetTurnId) {
       session.writerTargetTurnId = pendingTargetTurnId;
+      session.writerIsSwipe = pendingIsSwipe || undefined;
     }
     const dispatchedPersona = pendingDirectorInput === shared.lastUserInputForCommit
       ? readTurnPersona(shared, resolveStoryKey(card.id, config.activeChatSlots?.[card.id])) : undefined;
@@ -234,10 +236,12 @@ export function handleSessionStart(
     shared.pendingDirectorInput = undefined;
     shared.pendingDirectorInputAt = undefined;
     shared.pendingDirectorTargetTurnId = undefined;
+    shared.pendingDirectorIsSwipe = undefined;
     shared.stagedSidePaneInput = undefined;
     shared.stagedSidePaneInputAt = undefined;
     shared.stagedSubmissionId = undefined;
     shared.stagedTargetTurnId = undefined;
+    shared.stagedIsSwipe = undefined;
     shared.pendingDirectorScriptPrompts = undefined;
     shared.stagedScriptPrompts = undefined;
     shared.stagedScriptPromptsAt = undefined;
@@ -335,28 +339,19 @@ export function handleSessionStart(
   } else {
     historyTurns = storyLog.readTurns(storyKeyForAnalysis);
   }
-  // Deduplicate active / edited / swiped / trailing `userOnly` turn:
-  // 1) If an explicit `pendingTargetTurnId` is tracked in handoff state (swipe, edit-regen, or
-  //    immediately persisted `userOnly` turn), slice strictly to turns BEFORE that target turn.
-  // 2) Otherwise, if replying directly to a trailing `userOnly` turn whose text matches
-  //    `pendingDirectorInput`, exclude that trailing turn so it appears strictly once in `<current_user_input>`.
-  const explicitTargetIdx = pendingTargetTurnId
-    ? historyTurns.findIndex((t) => t.turnId === pendingTargetTurnId)
-    : -1;
-  const lastHistTurn = historyTurns.length > 0 ? historyTurns[historyTurns.length - 1] : undefined;
-  const trailingUserTurnMatchesPending = Boolean(
-    explicitTargetIdx === -1 &&
-      pendingDirectorInput &&
-      lastHistTurn?.userOnly &&
-      ((lastHistTurn.userMessage ?? '').trim() === pendingDirectorInput.trim() ||
-        (!(lastHistTurn.userMessage ?? '').trim() && pendingDirectorInput.trim() === 'Continue.')),
+  // Deduplicate active / edited / swiped / paired `userOnly` turn:
+  // `sliceHistoryBeforeTargetTurn` slices strictly prior to `pendingTargetTurnId` (excluding
+  // target T's userMessage, Swipe 0 narrative, AND any separate paired `userOnly` turn right before T),
+  // or excludes a matching trailing `userOnly` turn when no explicit targetTurnId is set.
+  const slicedHistory = sliceHistoryBeforeTargetTurn(
+    historyTurns,
+    pendingTargetTurnId,
+    pendingDirectorInput,
   );
-  const historyForBuilder =
-    explicitTargetIdx !== -1
-      ? historyTurns.slice(0, explicitTargetIdx)
-      : trailingUserTurnMatchesPending
-        ? historyTurns.slice(0, -1)
-        : historyTurns;
+  const historyForBuilder = slicedHistory.historyTurns;
+  if (!pendingDirectorInput.trim() && slicedHistory.effectiveUserInput) {
+    pendingDirectorInput = slicedHistory.effectiveUserInput;
+  }
 
   // Hidden messages (/hide) are excluded from World Info scanning as well as from AI context.
   // Apply Prompt-Only regex scripts (respecting exact message depth) so stripped blocks like old

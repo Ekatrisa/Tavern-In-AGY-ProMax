@@ -48,7 +48,12 @@ import {
 import { handleSessionStart } from '../src/agy/hook-session-start.js';
 import http from 'node:http';
 import { ensureSystemMarkers, parsePresetJson, toSillyTavernPresetJson } from '../src/core/preset-parser.js';
-import { StoryLogStore } from '../src/core/story-log.js';
+import { StoryLogStore, sliceHistoryBeforeTargetTurn } from '../src/core/story-log.js';
+import {
+  STATIC_WRITER_DISPATCH_STOP_HOOK,
+  clearTurnHandoff,
+  formatStaticWriterDispatch,
+} from '../src/core/story-turn-handoff.js';
 import { TavernStorage } from '../src/core/storage.js';
 import { buildPromptTokenReport, getOrReconstructPromptSnapshot } from '../src/agy/prompt-report.js';
 import { formatRawPromptTranscript } from '../src/ui/PromptItemizationModal.js';
@@ -2650,7 +2655,7 @@ describe('SillyTavern Chat Completion workflow', () => {
       expect(rewritten![0]).toEqual({
         TypeName: 'story-writer',
         Role: 'Narrator',
-        Prompt: 'Continue.',
+        Prompt: STATIC_WRITER_DISPATCH_STOP_HOOK,
         Workspace: 'inherit',
         Model: 'inherit',
       });
@@ -2686,7 +2691,7 @@ describe('SillyTavern Chat Completion workflow', () => {
       expect((preLower.overwrite as { subagents?: Array<Record<string, unknown>> }).subagents?.[0]).toEqual({
         typeName: 'story-writer-web',
         role: 'Narrator',
-        prompt: 'Continue.',
+        prompt: STATIC_WRITER_DISPATCH_STOP_HOOK,
         workspace: 'inherit',
       });
 
@@ -2707,7 +2712,7 @@ describe('SillyTavern Chat Completion workflow', () => {
         storage,
       );
       expect(preFlat.decision).toBe('allow');
-      expect(preFlat.overwrite).toEqual({ Role: 'Narrator', Prompt: 'Continue.' });
+      expect(preFlat.overwrite).toEqual({ Role: 'Narrator', Prompt: STATIC_WRITER_DISPATCH_STOP_HOOK });
 
       // PostToolUse ignores non-writer `Subagents[]` so story-analyzer never hijacks activeWriterConversationId
       const sharedBefore = storage.getSession('default');
@@ -2798,6 +2803,230 @@ describe('SillyTavern Chat Completion workflow', () => {
       expect(finalTurns.length).toBe(2);
       expect(finalTurns[1].userMessage).toBe('EDITED_TURN_2_USER_TEXT');
       expect(finalTurns[1].narrative).toBe('FRESH_REGENERATED_REPLY_FOR_TURN_2');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('uses purely affirmative GM cognitive-entry framing with zero pink-elephant or negative rules', () => {
+    const dispatch = formatStaticWriterDispatch('plain_text_stop_hook');
+    expect(dispatch).toBe(STATIC_WRITER_DISPATCH_STOP_HOOK);
+    expect(dispatch).toContain('<system_identity>');
+    expect(dispatch).toContain('<defeating_dementia>');
+
+    const pinkElephant = /\b(subagent|parent|caller|delegated|relay|meta|job)\b/i;
+    const negativeRule = /\b(don't|do not|never)\b/i;
+    expect(dispatch).not.toMatch(pinkElephant);
+    expect(dispatch).not.toMatch(negativeRule);
+
+    const pureAgentFiles = ['plugin/agents/story-writer.md', 'plugin/agents/story-writer-web.md'];
+    const enhancedAgentFiles = ['plugin/agents/story-writer-enhanced.md', 'plugin/agents/story-writer-enhanced-web.md'];
+    for (const relPath of pureAgentFiles) {
+      const raw = fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf8');
+      const body = raw.replace(/^---[\s\S]*?---\s*/, '');
+      expect(body).toContain('<system_identity>');
+      expect(body).not.toMatch(pinkElephant);
+      expect(body).not.toMatch(negativeRule);
+    }
+    for (const relPath of enhancedAgentFiles) {
+      const raw = fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf8');
+      const body = raw.replace(/^---[\s\S]*?---\s*/, '').trim();
+      const lastParagraph = body.split(/\r?\n\r?\n/).pop() ?? '';
+      expect(lastParagraph).toContain('<system_identity>');
+      expect(body).not.toMatch(pinkElephant);
+      expect(lastParagraph).not.toMatch(negativeRule);
+    }
+  });
+
+  it('rewinds strictly before target turn on parallel swipes (standard & paired userOnly), across External API and Director Mode, and clears handoff on delete', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-parallel-swipe-'));
+    try {
+      const storage = new TavernStorage(tmpDir);
+      const storyLog = new StoryLogStore(tmpDir);
+      const card = {
+        id: 'card-swipe-branch',
+        name: 'Lyra',
+        description: 'A quick-witted navigator.',
+        personality: 'Sharp',
+        scenario: 'Bridge deck',
+        firstMessage: 'Chart table is ready.',
+        messageExample: '',
+        systemPrompt: '',
+        postHistoryInstructions: '',
+        creatorNotes: '',
+        tags: [],
+        importedAt: new Date().toISOString(),
+      };
+      storage.saveCard(card);
+      storage.saveConfig({
+        enabled: true,
+        activeCardId: card.id,
+        userName: 'Alex',
+        userPersona: 'Captain',
+        directorMode: true,
+        writerCommitMode: 'plain_text_stop_hook',
+      });
+
+      // 1) Standard combined turn swipe: Swipe 1 MUST NOT see Swipe 0 or duplicate userMessage, and appends to swipes[]
+      const t1 = storyLog.appendTurn(card.id, { userMessage: 'Check radar.', narrative: 'Radar is clear.' });
+      const t2 = storyLog.appendTurn(card.id, {
+        userMessage: 'SWIPE_TARGET_USER_LINE',
+        narrative: 'SWIPE_ZERO_ORIGINAL_PROSE',
+      });
+
+      // External API bundle via assembleDirectGenerationBundle
+      const extSwipeBundle = await assembleDirectGenerationBundle(storage, storyLog, {
+        pendingInput: t2.userMessage,
+        targetTurnId: t2.turnId,
+        omitDeliveryBlock: true,
+      });
+      expect(extSwipeBundle!.bundle.systemMessage).toContain('Radar is clear.');
+      expect(extSwipeBundle!.bundle.systemMessage).not.toContain('SWIPE_ZERO_ORIGINAL_PROSE');
+      expect(extSwipeBundle!.bundle.systemMessage.split('SWIPE_TARGET_USER_LINE').length - 1).toBe(1);
+      const extHistoryTexts = extSwipeBundle!.bundle.chatCompletion.messages.map((m) => m.content).join('\n');
+      expect(extHistoryTexts).not.toContain('SWIPE_ZERO_ORIGINAL_PROSE');
+      expect(extHistoryTexts.split('SWIPE_TARGET_USER_LINE').length - 1).toBe(1);
+
+      // Commit External API swipe onto t2 -> appends Swipe 1 while keeping Swipe 0 intact
+      await commitStoryTurn(
+        {
+          userInput: t2.userMessage,
+          narrative: 'SWIPE_ONE_EXTERNAL_PROSE',
+          targetTurnId: t2.turnId,
+          isSwipe: true,
+        },
+        storage,
+        storyLog,
+      );
+      let turns = storyLog.readTurns(card.id);
+      expect(turns).toHaveLength(2);
+      expect(turns[1].turnId).toBe(t2.turnId);
+      expect(turns[1].swipes?.map((s) => s.narrative)).toEqual([
+        'SWIPE_ZERO_ORIGINAL_PROSE',
+        'SWIPE_ONE_EXTERNAL_PROSE',
+      ]);
+      expect(turns[1].swipeId).toBe(1);
+      expect(turns[1].narrative).toBe('SWIPE_ONE_EXTERNAL_PROSE');
+
+      // Director Mode (`story-writer`) swipe via SessionStart + Stop
+      const sharedDir = storage.getSession('default');
+      sharedDir.pendingDirectorInput = t2.userMessage;
+      sharedDir.pendingDirectorInputAt = Date.now();
+      sharedDir.pendingDirectorTargetTurnId = t2.turnId;
+      sharedDir.pendingDirectorIsSwipe = true;
+      sharedDir.activeTargetTurnId = t2.turnId;
+      sharedDir.activeIsSwipe = true;
+      sharedDir.lastUserInputForCommit = t2.userMessage;
+      sharedDir.lastIssuedCommitId = undefined;
+      storage.saveSession(sharedDir);
+
+      const startDir = handleSessionStart(
+        {
+          conversationId: 'conv-writer-swipe-2',
+          rootConversationId: 'conv-root',
+          lastUserInput: STATIC_WRITER_DISPATCH_STOP_HOOK,
+        },
+        storage,
+      );
+      const startText = (startDir.injectSteps ?? []).map((s) => s.systemMessage.systemMessage).join('\n\n');
+      expect(startText).toContain('Radar is clear.');
+      expect(startText).not.toContain('SWIPE_ZERO_ORIGINAL_PROSE');
+      expect(startText).not.toContain('SWIPE_ONE_EXTERNAL_PROSE');
+      expect(startText.split('SWIPE_TARGET_USER_LINE').length - 1).toBe(1);
+      expect(storage.getSession('conv-writer-swipe-2').writerIsSwipe).toBe(true);
+
+      await handleStopHook(
+        {
+          conversationId: 'conv-writer-swipe-2',
+          rootConversationId: 'conv-root',
+          lastAssistantMessage: 'SWIPE_TWO_DIRECTOR_PROSE',
+        },
+        storage,
+      );
+      turns = storyLog.readTurns(card.id);
+      expect(turns).toHaveLength(2);
+      expect(turns[1].turnId).toBe(t2.turnId);
+      expect(turns[1].swipes?.map((s) => s.narrative)).toEqual([
+        'SWIPE_ZERO_ORIGINAL_PROSE',
+        'SWIPE_ONE_EXTERNAL_PROSE',
+        'SWIPE_TWO_DIRECTOR_PROSE',
+      ]);
+      expect(turns[1].swipeId).toBe(2);
+      expect(turns[1].narrative).toBe('SWIPE_TWO_DIRECTOR_PROSE');
+
+      // 2) Paired separate userOnly turn + assistant-only turn (e.g. SillyTavern .jsonl import):
+      //    swiping assistant-only t4 MUST exclude BOTH paired userOnly t3 and t4's Swipe 0 from history,
+      //    pass t3's userMessage strictly once, and commit Swipe 1 onto t4 without duplicating t3's userMessage!
+      const t3UserOnly = {
+        turnId: 'turn-paired-user-3',
+        index: 3,
+        userMessage: 'PAIRED_JSONL_USER_PROMPT',
+        narrative: '',
+        userOnly: true as const,
+        createdAt: new Date().toISOString(),
+      };
+      const t4AssistantOnly = {
+        turnId: 'turn-paired-asst-4',
+        index: 4,
+        narrative: 'PAIRED_SWIPE_ZERO_PROSE',
+        createdAt: new Date().toISOString(),
+      };
+      storyLog.replaceTurns(card.id, [...storyLog.readTurns(card.id), t3UserOnly, t4AssistantOnly]);
+      const turnsBeforePairedSwipe = storyLog.readTurns(card.id);
+      expect(turnsBeforePairedSwipe[2].userOnly).toBe(true);
+      expect(turnsBeforePairedSwipe[3].userMessage).toBeUndefined();
+
+      const sliced = sliceHistoryBeforeTargetTurn(storyLog.readTurns(card.id), t4AssistantOnly.turnId);
+      expect(sliced.historyTurns.map((x) => x.turnId)).toEqual([t1.turnId, t2.turnId]);
+      expect(sliced.effectiveUserInput).toBe('PAIRED_JSONL_USER_PROMPT');
+
+      const pairedBundle = await assembleDirectGenerationBundle(storage, storyLog, {
+        pendingInput: 'PAIRED_JSONL_USER_PROMPT',
+        targetTurnId: t4AssistantOnly.turnId,
+        omitDeliveryBlock: true,
+      });
+      expect(pairedBundle!.bundle.systemMessage).not.toContain('PAIRED_SWIPE_ZERO_PROSE');
+      expect(pairedBundle!.bundle.systemMessage.split('PAIRED_JSONL_USER_PROMPT').length - 1).toBe(1);
+
+      await commitStoryTurn(
+        {
+          userInput: 'PAIRED_JSONL_USER_PROMPT',
+          narrative: 'PAIRED_SWIPE_ONE_PROSE',
+          targetTurnId: t4AssistantOnly.turnId,
+          isSwipe: true,
+        },
+        storage,
+        storyLog,
+      );
+      turns = storyLog.readTurns(card.id);
+      expect(turns).toHaveLength(4);
+      expect(turns[2].turnId).toBe(t3UserOnly.turnId);
+      expect(turns[2].userOnly).toBe(true);
+      expect(turns[3].turnId).toBe(t4AssistantOnly.turnId);
+      expect(turns[3].userMessage).toBeUndefined();
+      expect(turns[3].swipes?.map((s) => s.narrative)).toEqual([
+        'PAIRED_SWIPE_ZERO_PROSE',
+        'PAIRED_SWIPE_ONE_PROSE',
+      ]);
+      expect(turns[3].swipeId).toBe(1);
+
+      // 3) clearTurnHandoff wipes stale swipe & target handoff state (used by delete handlers)
+      const dirty = storage.getSession('default');
+      dirty.pendingDirectorInput = 'STALE_INPUT';
+      dirty.stagedTargetTurnId = t4AssistantOnly.turnId;
+      dirty.stagedIsSwipe = true;
+      dirty.pendingDirectorTargetTurnId = t4AssistantOnly.turnId;
+      dirty.pendingDirectorIsSwipe = true;
+      dirty.activeTargetTurnId = t4AssistantOnly.turnId;
+      dirty.activeIsSwipe = true;
+      clearTurnHandoff(dirty);
+      expect(dirty.pendingDirectorInput).toBeUndefined();
+      expect(dirty.stagedTargetTurnId).toBeUndefined();
+      expect(dirty.stagedIsSwipe).toBeUndefined();
+      expect(dirty.pendingDirectorTargetTurnId).toBeUndefined();
+      expect(dirty.pendingDirectorIsSwipe).toBeUndefined();
+      expect(dirty.activeTargetTurnId).toBeUndefined();
+      expect(dirty.activeIsSwipe).toBeUndefined();
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
