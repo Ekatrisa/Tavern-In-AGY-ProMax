@@ -69,6 +69,12 @@ export function captureTurnPersona(config: TavernConfig, storyKey: string): NonN
 export function readTurnPersona(session: SessionRuntime, storyKey: string) {
   const persona = session.lastTurnPersona;
   // Bound abandoned turns without expiring an ordinary long generation or disk-write retry.
-  return session.lastUserInputForCommit && persona?.storyKey === storyKey && Date.now() - persona.startedAt <= 30 * 60_000
+  // Allow empty string `""` when an explicit swipe / targetTurnId handoff is active.
+  const hasHandoffInput =
+    typeof session.lastUserInputForCommit === 'string' &&
+    (session.lastUserInputForCommit.length > 0 ||
+      Boolean(session.activeTargetTurnId) ||
+      Boolean(session.activeIsSwipe));
+  return hasHandoffInput && persona?.storyKey === storyKey && Date.now() - persona.startedAt <= 30 * 60_000
     ? persona : undefined;
 }

@@ -109,7 +109,10 @@ export function handleSessionStart(
   // (after verifying rpModeActive) has promoted pendingDirectorInput within the last 5 minutes.
   // Unrelated windows or subagents never unlock from stagedSidePaneInput alone.
   const hasFreshDirectorInput =
-    Boolean(shared.pendingDirectorInput) &&
+    typeof shared.pendingDirectorInput === 'string' &&
+    (shared.pendingDirectorInput.length > 0 ||
+      Boolean(shared.pendingDirectorTargetTurnId) ||
+      Boolean(shared.pendingDirectorIsSwipe)) &&
     Date.now() - (shared.pendingDirectorInputAt ?? 0) <= 300_000;
   const pendingForkPeek = storage.peekPendingFork();
   const hasMatchingPendingFork = Boolean(pendingForkPeek && pendingForkPeek.cardId === card.id);
@@ -181,13 +184,23 @@ export function handleSessionStart(
 
   if (config.directorMode) {
     if (!hasFreshDirectorInput) {
-      if (shared.pendingDirectorInput || shared.pendingDirectorScriptPrompts) {
-        if (shared.pendingDirectorInput && shared.pendingDirectorInput === shared.lastUserInputForCommit) {
+      if (
+        shared.pendingDirectorInput !== undefined ||
+        shared.pendingDirectorTargetTurnId ||
+        shared.pendingDirectorIsSwipe ||
+        shared.pendingDirectorScriptPrompts
+      ) {
+        if (
+          shared.pendingDirectorInput !== undefined &&
+          shared.pendingDirectorInput === shared.lastUserInputForCommit
+        ) {
           shared.lastUserInputForCommit = undefined;
           shared.lastTurnPersona = undefined;
         }
         shared.pendingDirectorInput = undefined;
         shared.pendingDirectorInputAt = undefined;
+        shared.pendingDirectorTargetTurnId = undefined;
+        shared.pendingDirectorIsSwipe = undefined;
         shared.pendingDirectorScriptPrompts = undefined;
         storage.saveSession(shared);
       }
@@ -210,15 +223,17 @@ export function handleSessionStart(
     if (rootId && originId && (rootId !== originId || convId === rootId)) return {};
     if (markerTurnId && markerTurnId !== id) return {};
     if (session.isWriterSubagent) return {};
-    pendingDirectorInput = shared.pendingDirectorInput!;
+    pendingDirectorInput = shared.pendingDirectorInput ?? '';
     pendingTargetTurnId = shared.pendingDirectorTargetTurnId ?? shared.activeTargetTurnId;
     const pendingIsSwipe = Boolean(shared.pendingDirectorIsSwipe ?? shared.activeIsSwipe);
     if (pendingTargetTurnId) {
       session.writerTargetTurnId = pendingTargetTurnId;
       session.writerIsSwipe = pendingIsSwipe || undefined;
     }
-    const dispatchedPersona = pendingDirectorInput === shared.lastUserInputForCommit
-      ? readTurnPersona(shared, resolveStoryKey(card.id, config.activeChatSlots?.[card.id])) : undefined;
+    const dispatchedPersona =
+      pendingDirectorInput === (shared.lastUserInputForCommit ?? '') || Boolean(pendingTargetTurnId)
+        ? readTurnPersona(shared, resolveStoryKey(card.id, config.activeChatSlots?.[card.id]))
+        : undefined;
     if (dispatchedPersona) {
       turnId = shared.lastIssuedCommitId;
       if (turnId) {

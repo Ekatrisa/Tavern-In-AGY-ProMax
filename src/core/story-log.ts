@@ -85,6 +85,20 @@ function applySwipeList(t: StoryTurn, swipes: StorySwipe[], idx: number): StoryT
   return next;
 }
 
+function normalizeTurnMatchText(text?: string): string {
+  return (text ?? '').trim().replace(/\r\n/g, '\n');
+}
+
+function findLastVisibleTurnIndex(turns: StoryTurn[]): number {
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const t = turns[i];
+    const userVis = Boolean(t.userMessage?.trim()) && !t.userHidden;
+    const aiVis = !t.userOnly && !t.hidden;
+    if (userVis || aiVis) return i;
+  }
+  return -1;
+}
+
 /**
  * Slices `turns` strictly prior to an active target turn `T` (swipe, regenerate, edit-regen, or
  * trailing `userOnly` continuation) so `T.userMessage`, `T.narrative` / all existing swipes of `T`,
@@ -104,45 +118,68 @@ export function sliceHistoryBeforeTargetTurn(
   if (turns.length === 0) {
     return { historyTurns: turns, targetIndex: -1 };
   }
+  const explicitUser = normalizeTurnMatchText(pendingInput);
   const trimmedTargetId = targetTurnId?.trim();
   if (trimmedTargetId) {
     const idx = turns.findIndex((t) => t.turnId === trimmedTargetId);
     if (idx !== -1) {
+      const before = turns.slice(0, idx);
       const target = turns[idx];
-      const targetUser = (target.userMessage ?? '').trim();
-      // If target is an assistant-only turn (no userMessage on target itself, e.g. ST .jsonl import
-      // or /adduser + /addas pair) and the turn right before it is a paired `userOnly` turn,
-      // exclude BOTH the paired `userOnly` turn and `target` so the user message is never duplicated.
-      if (!targetUser && idx > 0 && turns[idx - 1].userOnly) {
-        const paired = turns[idx - 1];
+      const targetUser = normalizeTurnMatchText(target.userMessage);
+      const lastVisIdx = findLastVisibleTurnIndex(before);
+      const lastVisBefore = lastVisIdx >= 0 ? before[lastVisIdx] : undefined;
+
+      // Case 1: Split floor layout (e.g. SillyTavern .jsonl import or /adduser + /addas pair) where
+      // `target` is an assistant-only turn (`userMessage` empty) and the preceding visible turn is a
+      // paired `userOnly: true` turn. Always strip that paired `userOnly` turn and infer its prompt
+      // even when `explicitUser` was omitted/empty!
+      if (!targetUser && lastVisBefore?.userOnly) {
+        const pairedText = normalizeTurnMatchText(lastVisBefore.userMessage);
+        if (pairedText && (!explicitUser || pairedText === explicitUser)) {
+          const cleanedBefore = [...before.slice(0, lastVisIdx), ...before.slice(lastVisIdx + 1)];
+          return {
+            historyTurns: cleanedBefore,
+            effectiveUserInput: explicitUser || pairedText,
+            targetIndex: idx,
+            pairedUserTurn: lastVisBefore,
+          };
+        }
+      }
+
+      // Case 2: Combined turn (or explicit input): also strip any matching paired `userOnly` turn
+      // sitting right before `target` so the player's text is never duplicated in prior history.
+      const matchRef = explicitUser || targetUser;
+      if (matchRef && lastVisBefore?.userOnly && normalizeTurnMatchText(lastVisBefore.userMessage) === matchRef) {
+        const cleanedBefore = [...before.slice(0, lastVisIdx), ...before.slice(lastVisIdx + 1)];
         return {
-          historyTurns: turns.slice(0, idx - 1),
-          effectiveUserInput: (paired.userMessage ?? '').trim() || undefined,
+          historyTurns: cleanedBefore,
+          effectiveUserInput: matchRef,
           targetIndex: idx,
-          pairedUserTurn: paired,
+          pairedUserTurn: lastVisBefore,
         };
       }
+
       return {
-        historyTurns: turns.slice(0, idx),
-        effectiveUserInput: targetUser || undefined,
+        historyTurns: before,
+        effectiveUserInput: explicitUser || targetUser || undefined,
         targetIndex: idx,
       };
     }
   }
 
-  const trimmedPending = pendingInput?.trim() ?? '';
-  const lastTurn = turns[turns.length - 1];
-  if (
-    trimmedPending &&
-    lastTurn?.userOnly &&
-    ((lastTurn.userMessage ?? '').trim() === trimmedPending ||
-      (!(lastTurn.userMessage ?? '').trim() && trimmedPending === 'Continue.'))
-  ) {
-    return {
-      historyTurns: turns.slice(0, -1),
-      effectiveUserInput: (lastTurn.userMessage ?? '').trim() || undefined,
-      targetIndex: turns.length - 1,
-    };
+  // Fallback safety net (no `targetTurnId`, or `targetTurnId` not found in `turns`):
+  // strip a trailing visible `userOnly` turn whose text matches `pendingInput`.
+  const lastVisIdx = findLastVisibleTurnIndex(turns);
+  const lastTurn = lastVisIdx >= 0 ? turns[lastVisIdx] : undefined;
+  if (explicitUser && lastTurn?.userOnly) {
+    const lastText = normalizeTurnMatchText(lastTurn.userMessage);
+    if (lastText === explicitUser || (!lastText && explicitUser === 'Continue.')) {
+      return {
+        historyTurns: [...turns.slice(0, lastVisIdx), ...turns.slice(lastVisIdx + 1)],
+        effectiveUserInput: lastText || undefined,
+        targetIndex: lastVisIdx,
+      };
+    }
   }
 
   return { historyTurns: turns, targetIndex: -1 };
@@ -364,8 +401,9 @@ export class StoryLogStore {
       const targetIdx = existing.findIndex((t) => t.turnId === opts.targetTurnId);
       if (targetIdx !== -1) {
         const target = existing[targetIdx];
+        const prevVisIdx = findLastVisibleTurnIndex(existing.slice(0, targetIdx));
         const hasPairedPriorUserOnly =
-          !target.userMessage?.trim() && targetIdx > 0 && Boolean(existing[targetIdx - 1].userOnly);
+          !target.userMessage?.trim() && prevVisIdx >= 0 && Boolean(existing[prevVisIdx]?.userOnly);
         // On a swipe of an assistant-only turn paired with a separate prior userOnly turn, keep
         // `userMessage: undefined` on the assistant turn so the user bubble is never duplicated.
         const nextUserMsg =

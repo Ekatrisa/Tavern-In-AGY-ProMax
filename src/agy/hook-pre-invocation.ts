@@ -221,8 +221,17 @@ export function handlePreInvocation(
   // so sending the same short message (e.g. "继续") across consecutive turns never drops pendingDirectorInput.
   const placeholder = SIDE_PANE_PLACEHOLDER_RE.exec(lastUserInput);
   const submissionId = placeholder?.[1];
-  const hasFreshStagedInput = Boolean(placeholder && shared.stagedSidePaneInput &&
-    shared.stagedSubmissionId === submissionId && Date.now() - (shared.stagedSidePaneInputAt ?? 0) <= 300_000);
+  const hasStagedValue =
+    typeof shared.stagedSidePaneInput === 'string' &&
+    (shared.stagedSidePaneInput.length > 0 ||
+      Boolean(shared.stagedTargetTurnId) ||
+      Boolean(shared.stagedIsSwipe));
+  const hasFreshStagedInput = Boolean(
+    placeholder &&
+      hasStagedValue &&
+      shared.stagedSubmissionId === submissionId &&
+      Date.now() - (shared.stagedSidePaneInputAt ?? 0) <= 300_000,
+  );
   // A late or canceled sidebar wakeup must never pick up a newer staged message.
   if (submissionId && (!config.directorMode || !hasFreshStagedInput)) return {};
   const inputHash = hashText(lastUserInput);
@@ -377,7 +386,7 @@ export function handlePreInvocation(
     // SessionStart is the sole consumer of stagedSidePaneInput/pendingDirectorInput, and
     // story_commit_turn is the sole consumer of lastUserInputForCommit.
     if (hasFreshStagedInput) {
-      const staged = shared.stagedSidePaneInput!;
+      const staged = shared.stagedSidePaneInput ?? '';
       shared.pendingDirectorInput = staged;
       shared.pendingDirectorInputAt = shared.stagedSidePaneInputAt ?? Date.now();
       shared.pendingDirectorTargetTurnId = shared.stagedTargetTurnId;
@@ -394,7 +403,12 @@ export function handlePreInvocation(
       return {};
     } else {
       // User typed a real message directly in the main chatbox: never let stale stagedSidePaneInput hijack it
-      if (shared.stagedSidePaneInput || shared.stagedSidePaneInputAt || shared.stagedScriptPrompts || shared.stagedScriptPromptsAt) {
+      if (
+        shared.stagedSidePaneInput !== undefined ||
+        shared.stagedSidePaneInputAt ||
+        shared.stagedScriptPrompts ||
+        shared.stagedScriptPromptsAt
+      ) {
         shared.stagedSidePaneInput = undefined;
         shared.stagedSidePaneInputAt = undefined;
         shared.stagedSubmissionId = undefined;

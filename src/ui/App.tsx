@@ -1526,7 +1526,8 @@ export function AppView() {
     const text = replyingToTrailingUser
       ? ((trailingUserTurn?.userMessage ?? '').trim() || 'Continue.')
       : rawTrimmed;
-    if (!text || sendingRef.current || pendingSend) return;
+    const pendingDisplayLabel = text || (isSwipeGen ? 'Regenerating swipe...' : '');
+    if ((!text && !isSwipeGen) || sendingRef.current || pendingSend) return;
     // SillyTavern `/addas <text>` and `/adduser <text>` manual insertion (zero AI call)
     if (/^\/(addas|adduser)(\s|$)/i.test(text)) {
       try {
@@ -1617,7 +1618,7 @@ export function AppView() {
       setComposerValue('');
       pendingIsTrailingReplyRef.current = replyingToTrailingUser || isSwipeGen;
       pendingUserPersistedRef.current = replyingToTrailingUser || isSwipeGen;
-      setPendingSend(text);
+      setPendingSend(pendingDisplayLabel);
       const wantLiveStreaming = (data?.chatCompletion?.streaming ?? true) !== false;
       if (wantLiveStreaming) {
         setStatusMsg(`Streaming via ${activeConn.name}${activeConn.modelId ? ` (${activeConn.modelId})` : ''}...`);
@@ -1757,7 +1758,7 @@ export function AppView() {
     pendingUserPersistedRef.current = replyingToTrailingUser || isSwipeGen;
     pendingUserTextRef.current = text;
     let submissionId: string | null = null;
-    setPendingSend(text);
+    setPendingSend(pendingDisplayLabel);
     try {
       if (useDirector) {
         // getRandomValues also works in restricted/non-secure iframe contexts where randomUUID is absent.
@@ -1788,11 +1789,17 @@ export function AppView() {
       );
       let outboundText = text;
       if (submissionId) {
+        const explicitTargetTurnId = isSwipeGen
+          ? origin?.targetSwipeTurnId
+          : replyingToTrailingUser
+            ? trailingUserTurn?.turnId
+            : undefined;
         const stageRes = await callAppTool(app, 'story_app_stage_director_input', {
           text,
           submissionId,
-          persistUserTurn: !isSwipeGen,
-          ...(isSwipeGen ? { targetTurnId: origin?.targetSwipeTurnId, isSwipe: true } : {}),
+          persistUserTurn: !explicitTargetTurnId && !isSwipeGen,
+          ...(explicitTargetTurnId ? { targetTurnId: explicitTargetTurnId } : {}),
+          ...(isSwipeGen ? { isSwipe: true } : {}),
           source: origin?.source ?? 'ui',
           ...(origin?.imTarget ? { imTarget: origin.imTarget } : {}),
           injectedPrompts,
@@ -2086,11 +2093,20 @@ export function AppView() {
     // without destructively deleting Swipe 0 from disk (parallel swipe branches cleanly from T - 1).
     const turnsNow = data?.storyTurns ?? [];
     const idx = turnsNow.findIndex((t) => t.turnId === turn.turnId);
-    const pairedPrevUser =
-      !turn.userMessage?.trim() && idx > 0 && turnsNow[idx - 1]?.userOnly
-        ? turnsNow[idx - 1].userMessage?.trim()
-        : undefined;
-    const prompt = turn.userMessage?.trim() || pairedPrevUser || 'Continue.';
+    let pairedPrevUser: string | undefined;
+    if (!turn.userMessage?.trim() && idx > 0) {
+      for (let i = idx - 1; i >= 0; i--) {
+        const prev = turnsNow[i];
+        const userVis = Boolean(prev.userMessage?.trim()) && !prev.userHidden;
+        const aiVis = !prev.userOnly && !prev.hidden;
+        if (!userVis && !aiVis) continue;
+        if (prev.userOnly && prev.userMessage?.trim()) {
+          pairedPrevUser = prev.userMessage.trim();
+        }
+        break;
+      }
+    }
+    const prompt = turn.userMessage?.trim() || pairedPrevUser || '';
     await sendTextToChat(prompt, { targetSwipeTurnId: turn.turnId, isSwipe: true });
   }
 

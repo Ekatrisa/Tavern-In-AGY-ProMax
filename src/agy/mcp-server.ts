@@ -3742,22 +3742,23 @@ registerAppAction(
     inputSchema: {
       userMessage: z.string().optional(),
       replyToTrailingUser: z.boolean().optional(),
+      targetTurnId: z.string().optional(),
       targetSwipeTurnId: z.string().optional(),
       isSwipe: z.boolean().optional(),
       profileId: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ userMessage, replyToTrailingUser, targetSwipeTurnId, isSwipe, profileId }) => {
+  async ({ userMessage, replyToTrailingUser, targetTurnId, targetSwipeTurnId, isSwipe, profileId }) => {
     const configNow = storage.getConfig();
     const storyKeyNow = getActiveStoryKey(configNow);
     const allTurnsNow = storyLog.readTurns(storyKeyNow);
     const lastTurnNow = allTurnsNow.length > 0 ? allTurnsNow[allTurnsNow.length - 1] : undefined;
     const rawTrimmed = (userMessage ?? '').trim();
-    const activeSwipeId = targetSwipeTurnId?.trim() || undefined;
-    const isSwipeGen = Boolean(activeSwipeId && (isSwipe ?? true));
-    const swipeSlice = activeSwipeId
-      ? sliceHistoryBeforeTargetTurn(allTurnsNow, activeSwipeId, rawTrimmed)
+    const activeTargetId = (targetSwipeTurnId ?? targetTurnId)?.trim() || undefined;
+    const isSwipeGen = Boolean(activeTargetId && (isSwipe ?? Boolean(targetSwipeTurnId)));
+    const swipeSlice = activeTargetId
+      ? sliceHistoryBeforeTargetTurn(allTurnsNow, activeTargetId, rawTrimmed)
       : null;
     const isTrailingReply = Boolean(
       !isSwipeGen &&
@@ -3765,25 +3766,25 @@ registerAppAction(
         (replyToTrailingUser || !rawTrimmed || rawTrimmed === (lastTurnNow.userMessage ?? '').trim()),
     );
     const trimmed = isSwipeGen
-      ? (swipeSlice?.effectiveUserInput || rawTrimmed || 'Continue.')
+      ? (swipeSlice?.effectiveUserInput ?? rawTrimmed)
       : isTrailingReply
         ? ((lastTurnNow?.userMessage ?? '').trim() || 'Continue.')
         : rawTrimmed;
-    if (!trimmed) throw new Error('Message text cannot be empty.');
+    if (!trimmed && !isSwipeGen) throw new Error('Message text cannot be empty.');
     const target = resolveTargetProfile(profileId);
     if (target.type === 'antigravity_native') {
       throw new Error('Antigravity Native uses the host chat window; select an external or local profile for direct generation.');
     }
-    const priorTurnsForPrompt = isSwipeGen
+    const priorTurnsForPrompt = activeTargetId
       ? (swipeSlice?.historyTurns ?? allTurnsNow)
       : isTrailingReply
         ? allTurnsNow.slice(0, -1)
         : allTurnsNow;
     // Persist the submitted user message immediately (`userOnly: true`) BEFORE calling the external API
     // so timeouts, 429/503 errors, or cancellations never lose the user's message.
-    // On a parallel swipe, the target turn (with Swipe 0) is already safely on disk.
-    let commitTargetTurnId = activeSwipeId;
-    if (!isSwipeGen && !isTrailingReply) {
+    // NEVER create a new `userOnly` turn when `activeTargetId` is provided (swipe, edit-regen, or retry).
+    let commitTargetTurnId = activeTargetId;
+    if (!activeTargetId && !isSwipeGen && !isTrailingReply) {
       const persisted = storyLog.appendTurn(storyKeyNow, {
         userMessage: trimmed,
         userName: configNow.userName || 'User',
@@ -3791,11 +3792,11 @@ registerAppAction(
         userOnly: true,
       });
       commitTargetTurnId = persisted.turnId;
-    } else if (isTrailingReply && lastTurnNow) {
+    } else if (!commitTargetTurnId && isTrailingReply && lastTurnNow) {
       commitTargetTurnId = lastTurnNow.turnId;
     }
     const assembled = await assembleDirectGenerationBundle(storage, storyLog, {
-      pendingInput: trimmed,
+      pendingInput: trimmed || undefined,
       overrideTurns: priorTurnsForPrompt,
       omitDeliveryBlock: true,
     });
@@ -3806,7 +3807,7 @@ registerAppAction(
     const cc = assembled.bundle.tokenReport.settings;
     const generated = await generateWithProfile(target, {
       systemPrompt: assembled.bundle.systemMessage,
-      userPrompt: trimmed,
+      userPrompt: trimmed || 'Continue.',
       structuredPayload: assembled.bundle.chatCompletion,
       promptPostProcessing: target.promptPostProcessing ?? cc.promptPostProcessing ?? 'semi',
       maxTokens: cc.maxResponseTokens,
@@ -3905,23 +3906,24 @@ registerAppAction(
     inputSchema: {
       userMessage: z.string().optional(),
       replyToTrailingUser: z.boolean().optional(),
+      targetTurnId: z.string().optional(),
       targetSwipeTurnId: z.string().optional(),
       isSwipe: z.boolean().optional(),
       profileId: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ userMessage, replyToTrailingUser, targetSwipeTurnId, isSwipe, profileId }) => {
+  async ({ userMessage, replyToTrailingUser, targetTurnId, targetSwipeTurnId, isSwipe, profileId }) => {
     pruneStaleExternalStreams();
     const configNow = storage.getConfig();
     const storyKeyNow = getActiveStoryKey(configNow);
     const allTurnsNow = storyLog.readTurns(storyKeyNow);
     const lastTurnNow = allTurnsNow.length > 0 ? allTurnsNow[allTurnsNow.length - 1] : undefined;
     const rawTrimmed = (userMessage ?? '').trim();
-    const activeSwipeId = targetSwipeTurnId?.trim() || undefined;
-    const isSwipeGen = Boolean(activeSwipeId && (isSwipe ?? true));
-    const swipeSlice = activeSwipeId
-      ? sliceHistoryBeforeTargetTurn(allTurnsNow, activeSwipeId, rawTrimmed)
+    const activeTargetId = (targetSwipeTurnId ?? targetTurnId)?.trim() || undefined;
+    const isSwipeGen = Boolean(activeTargetId && (isSwipe ?? Boolean(targetSwipeTurnId)));
+    const swipeSlice = activeTargetId
+      ? sliceHistoryBeforeTargetTurn(allTurnsNow, activeTargetId, rawTrimmed)
       : null;
     const isTrailingReply = Boolean(
       !isSwipeGen &&
@@ -3929,25 +3931,25 @@ registerAppAction(
         (replyToTrailingUser || !rawTrimmed || rawTrimmed === (lastTurnNow.userMessage ?? '').trim()),
     );
     const trimmed = isSwipeGen
-      ? (swipeSlice?.effectiveUserInput || rawTrimmed || 'Continue.')
+      ? (swipeSlice?.effectiveUserInput ?? rawTrimmed)
       : isTrailingReply
         ? ((lastTurnNow?.userMessage ?? '').trim() || 'Continue.')
         : rawTrimmed;
-    if (!trimmed) throw new Error('Message text cannot be empty.');
+    if (!trimmed && !isSwipeGen) throw new Error('Message text cannot be empty.');
     const target = resolveTargetProfile(profileId);
     if (target.type === 'antigravity_native') {
       throw new Error('Antigravity Native uses the host chat window; select an external or local profile for streaming.');
     }
-    const priorTurnsForPrompt = isSwipeGen
+    const priorTurnsForPrompt = activeTargetId
       ? (swipeSlice?.historyTurns ?? allTurnsNow)
       : isTrailingReply
         ? allTurnsNow.slice(0, -1)
         : allTurnsNow;
     // SillyTavern-style immediate user turn persistence: write the user's message to storage
     // (`userOnly: true`) BEFORE starting external SSE generation so Cancel/Abort/429/503/timeout never loses it.
-    // On a parallel swipe, the target turn (with Swipe 0) stays safely on disk.
-    let commitTargetTurnId = activeSwipeId;
-    if (!isSwipeGen && !isTrailingReply) {
+    // NEVER create a new `userOnly` turn when `activeTargetId` is provided (swipe, edit-regen, or retry).
+    let commitTargetTurnId = activeTargetId;
+    if (!activeTargetId && !isSwipeGen && !isTrailingReply) {
       const persisted = storyLog.appendTurn(storyKeyNow, {
         userMessage: trimmed,
         userName: configNow.userName || 'User',
@@ -3955,11 +3957,11 @@ registerAppAction(
         userOnly: true,
       });
       commitTargetTurnId = persisted.turnId;
-    } else if (isTrailingReply && lastTurnNow) {
+    } else if (!commitTargetTurnId && isTrailingReply && lastTurnNow) {
       commitTargetTurnId = lastTurnNow.turnId;
     }
     const assembled = await assembleDirectGenerationBundle(storage, storyLog, {
-      pendingInput: trimmed,
+      pendingInput: trimmed || undefined,
       overrideTurns: priorTurnsForPrompt,
       omitDeliveryBlock: true,
     });
@@ -3988,7 +3990,7 @@ registerAppAction(
       try {
         const generated = await generateWithProfile(target, {
           systemPrompt: assembled.bundle.systemMessage,
-          userPrompt: trimmed,
+          userPrompt: trimmed || 'Continue.',
           structuredPayload: assembled.bundle.chatCompletion,
           promptPostProcessing: target.promptPostProcessing ?? cc.promptPostProcessing ?? 'semi',
           maxTokens: cc.maxResponseTokens,
@@ -6608,12 +6610,16 @@ registerAppAction(
     // Stage ONLY into stagedSidePaneInput (never pendingDirectorInput directly) so unbound / failed sends
     // can never hijack unrelated sessions or subagents; PreInvocation promotes it only after verifying rpModeActive.
     if (!promptsOnly) {
-      session.stagedSidePaneInput = trimmed || undefined;
-      session.stagedSidePaneInputAt = trimmed ? now : undefined;
-      session.stagedSubmissionId = trimmed ? submissionId : undefined;
+      // Allow empty `""` staged input when swiping/continuing an existing `targetTurnId`
+      // so standalone assistant/greeting swipes are never dropped by PreInvocation.
+      const hasStagePayload = Boolean(trimmed || resolvedTargetTurnId || resolvedIsSwipe);
+      session.stagedSidePaneInput = hasStagePayload ? trimmed : undefined;
+      session.stagedSidePaneInputAt = hasStagePayload ? now : undefined;
+      session.stagedSubmissionId = hasStagePayload ? submissionId : undefined;
       session.lastTurnSource = source ?? 'ui';
       session.lastTurnImTarget = source === 'im' ? imTarget : undefined;
-      if (persistUserTurn && !resolvedIsSwipe && trimmed) {
+      // Only persist a brand-new `userOnly` turn when submitting a brand-new turn (`!resolvedTargetTurnId`).
+      if (persistUserTurn && !resolvedTargetTurnId && !resolvedIsSwipe && trimmed) {
         const cfgNow = storage.getConfig();
         const storyKeyNow = getActiveStoryKey(cfgNow);
         const existingTurns = storyLog.readTurns(storyKeyNow);

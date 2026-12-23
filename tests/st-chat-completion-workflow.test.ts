@@ -9,6 +9,7 @@ import {
 } from '../src/core/prompt-assembler.js';
 import { assembleDirectGenerationBundle } from '../src/agy/prompt-report.js';
 import { resolveChatCompletionSettings } from '../src/core/chat-completion.js';
+import { handlePreInvocation } from '../src/agy/hook-pre-invocation.js';
 import { handlePreToolUse } from '../src/agy/hook-pre-tool-use.js';
 import { handlePostToolUse } from '../src/agy/hook-post-tool-use.js';
 import { handleStopHook } from '../src/agy/hook-stop.js';
@@ -3042,6 +3043,372 @@ describe('SillyTavern Chat Completion workflow', () => {
       expect(dirty.pendingDirectorIsSwipe).toBeUndefined();
       expect(dirty.activeTargetTurnId).toBeUndefined();
       expect(dirty.activeIsSwipe).toBeUndefined();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('executes full Swipe 0 -> Swipe 1 -> Swipe 2 & Canceled Swipe lifecycles across Layout A (Combined), Layout B (ST Split Floors), Layout C (Empty-Input Swipe), and safety-net fallback on both External API and Director Mode', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-swipe-e2e-'));
+    try {
+      const storage = new TavernStorage(tmpDir);
+      const storyLog = new StoryLogStore(tmpDir);
+      const card = {
+        id: 'card-swipe-e2e',
+        name: 'Rias',
+        description: 'Club president.',
+        personality: 'Composed',
+        scenario: 'Clubroom',
+        firstMessage: 'Welcome back to the clubroom.',
+        messageExample: '',
+        systemPrompt: '',
+        postHistoryInstructions: '',
+        creatorNotes: '',
+        tags: [],
+        importedAt: new Date().toISOString(),
+      };
+      storage.saveCard(card);
+      storage.saveConfig({
+        enabled: true,
+        activeCardId: card.id,
+        userName: 'Issei',
+        userPersona: 'Student',
+        directorMode: true,
+        writerCommitMode: 'plain_text_stop_hook',
+      });
+      const rootConvId = 'director-root-swipe-e2e';
+      const rootSession = storage.getSession(rootConvId);
+      rootSession.rpModeActive = true;
+      storage.saveSession(rootSession);
+
+      const countOccurrences = (haystack: string, needle: string) =>
+        needle ? haystack.split(needle).length - 1 : 0;
+
+      // =========================================================================
+      // LAYOUT A: Combined Turn ({ userMessage: 'Asking for money...', narrative: 'Swipe 0 Germany->Kuoh' })
+      // =========================================================================
+      storyLog.replaceTurns(card.id, [
+        {
+          turnId: 't1',
+          index: 1,
+          userMessage: 'Earlier check-in.',
+          narrative: 'Earlier reply stays in history.',
+          createdAt: new Date().toISOString(),
+        },
+        {
+          turnId: 't2',
+          index: 2,
+          userMessage: 'Asking for money...',
+          narrative: 'Swipe 0 Germany->Kuoh',
+          createdAt: new Date().toISOString(),
+        },
+      ]);
+
+      // A1) External API Swipe 1: Swipe 0 absent from prompt, user prompt appears strictly ONCE, turn count unchanged
+      const extA1 = await assembleDirectGenerationBundle(storage, storyLog, {
+        pendingInput: 'Asking for money...',
+        targetTurnId: 't2',
+        omitDeliveryBlock: true,
+      });
+      const extA1Chat = extA1!.bundle.chatCompletion.messages.map((m) => m.content).join('\n');
+      expect(extA1!.bundle.systemMessage).toContain('Earlier reply stays in history.');
+      expect(extA1!.bundle.systemMessage).not.toContain('Swipe 0 Germany->Kuoh');
+      expect(extA1Chat).not.toContain('Swipe 0 Germany->Kuoh');
+      expect(countOccurrences(extA1!.bundle.systemMessage, 'Asking for money...')).toBe(1);
+      expect(countOccurrences(extA1Chat, 'Asking for money...')).toBe(1);
+
+      const resA1 = await commitStoryTurn(
+        {
+          userMessage: 'Asking for money...',
+          narrative: 'Swipe 1 alt branch',
+          targetTurnId: 't2',
+          isSwipe: true,
+        },
+        storage,
+        storyLog,
+      );
+      expect(resA1.ok).toBe(true);
+      let turnsA = storyLog.readTurns(card.id);
+      expect(turnsA).toHaveLength(2);
+      expect(turnsA[1].turnId).toBe('t2');
+      expect(turnsA[1].swipes?.map((s) => s.narrative)).toEqual([
+        'Swipe 0 Germany->Kuoh',
+        'Swipe 1 alt branch',
+      ]);
+      expect(turnsA[1].swipeId).toBe(1);
+
+      // A2) Director Mode Swipe 2 (PreInvocation staged handoff -> SessionStart -> Stop)
+      const subIdA2 = '11111111-1111-4111-8111-111111111111';
+      const sharedA2 = storage.getSession('default');
+      sharedA2.stagedSidePaneInput = 'Asking for money...';
+      sharedA2.stagedSidePaneInputAt = Date.now();
+      sharedA2.stagedSubmissionId = subIdA2;
+      sharedA2.stagedTargetTurnId = 't2';
+      sharedA2.stagedIsSwipe = true;
+      storage.saveSession(sharedA2);
+
+      const preA2 = handlePreInvocation(
+        { conversationId: rootConvId, lastUserInput: `Message #2 • Generating... [${subIdA2}]` },
+        storage,
+      );
+      expect(preA2.injectSteps?.[0]?.systemMessage?.systemMessage).toContain('Write the next turn directly in prose.');
+
+      const startA2 = handleSessionStart(
+        {
+          conversationId: 'writer-layout-a2',
+          rootConversationId: rootConvId,
+          lastUserInput: STATIC_WRITER_DISPATCH_STOP_HOOK,
+        },
+        storage,
+      );
+      const startA2Text = (startA2.injectSteps ?? []).map((s) => s.systemMessage.systemMessage).join('\n\n');
+      expect(startA2Text).toContain('Earlier reply stays in history.');
+      expect(startA2Text).not.toContain('Swipe 0 Germany->Kuoh');
+      expect(startA2Text).not.toContain('Swipe 1 alt branch');
+      expect(countOccurrences(startA2Text, 'Asking for money...')).toBe(1);
+
+      await handleStopHook(
+        {
+          conversationId: 'writer-layout-a2',
+          rootConversationId: rootConvId,
+          lastAssistantMessage: 'Swipe 2 director branch',
+        },
+        storage,
+      );
+      turnsA = storyLog.readTurns(card.id);
+      expect(turnsA).toHaveLength(2);
+      expect(turnsA[1].swipes?.map((s) => s.narrative)).toEqual([
+        'Swipe 0 Germany->Kuoh',
+        'Swipe 1 alt branch',
+        'Swipe 2 director branch',
+      ]);
+      expect(turnsA[1].swipeId).toBe(2);
+
+      // A3) Canceled Swipe mid-flight: Swipe 0..2 stay 100% intact with zero extra userOnly turns
+      const sharedCancelA = storage.getSession('default');
+      sharedCancelA.stagedSidePaneInput = 'Asking for money...';
+      sharedCancelA.stagedSidePaneInputAt = Date.now();
+      sharedCancelA.stagedSubmissionId = '22222222-2222-4222-8222-222222222222';
+      sharedCancelA.stagedTargetTurnId = 't2';
+      sharedCancelA.stagedIsSwipe = true;
+      storage.saveSession(sharedCancelA);
+      clearTurnHandoff(sharedCancelA);
+      storage.saveSession(sharedCancelA);
+      turnsA = storyLog.readTurns(card.id);
+      expect(turnsA).toHaveLength(2);
+      expect(turnsA[1].swipes?.map((s) => s.narrative)).toEqual([
+        'Swipe 0 Germany->Kuoh',
+        'Swipe 1 alt branch',
+        'Swipe 2 director branch',
+      ]);
+
+      // =========================================================================
+      // LAYOUT B: Imported ST Split Floors (userOnly turn + optional hidden note + assistant-only turn)
+      // =========================================================================
+      storyLog.replaceTurns(card.id, [
+        {
+          turnId: 'b1',
+          index: 1,
+          userMessage: 'Earlier split user.',
+          narrative: 'Earlier split reply.',
+          createdAt: new Date().toISOString(),
+        },
+        {
+          turnId: 't2-user',
+          index: 2,
+          userOnly: true,
+          userMessage: 'Asking for money...',
+          narrative: '',
+          createdAt: new Date().toISOString(),
+        },
+        {
+          turnId: 't2-hidden',
+          index: 3,
+          hidden: true,
+          userHidden: true,
+          narrative: 'Hidden ST system note',
+          createdAt: new Date().toISOString(),
+        },
+        {
+          turnId: 't2-asst',
+          index: 4,
+          userMessage: '',
+          narrative: 'Swipe 0 Germany->Kuoh',
+          createdAt: new Date().toISOString(),
+        },
+      ]);
+
+      // B0) Direct unit verification of sliceHistoryBeforeTargetTurn with EMPTY explicitUserInput
+      const splitSliceEmptyInput = sliceHistoryBeforeTargetTurn(storyLog.readTurns(card.id), 't2-asst', '');
+      expect(splitSliceEmptyInput.historyTurns.map((t) => t.turnId)).not.toContain('t2-user');
+      expect(splitSliceEmptyInput.historyTurns.map((t) => t.turnId)).not.toContain('t2-asst');
+      expect(splitSliceEmptyInput.effectiveUserInput).toBe('Asking for money...');
+      expect(splitSliceEmptyInput.pairedUserTurn?.turnId).toBe('t2-user');
+
+      // B1) External API Swipe 1 with OMITTED pendingInput (must infer from t2-user and strip t2-user from history!)
+      const extB1 = await assembleDirectGenerationBundle(storage, storyLog, {
+        targetTurnId: 't2-asst',
+        omitDeliveryBlock: true,
+      });
+      const extB1Chat = extB1!.bundle.chatCompletion.messages.map((m) => m.content).join('\n');
+      expect(extB1!.bundle.systemMessage).toContain('Earlier split reply.');
+      expect(extB1!.bundle.systemMessage).not.toContain('Swipe 0 Germany->Kuoh');
+      expect(extB1Chat).not.toContain('Swipe 0 Germany->Kuoh');
+      expect(countOccurrences(extB1!.bundle.systemMessage, 'Asking for money...')).toBe(1);
+      expect(countOccurrences(extB1Chat, 'Asking for money...')).toBe(1);
+
+      // Clear Director Mode commit lock just like story_app_generate_turn / story_app_start_stream_turn do
+      const sharedExtB1 = storage.getSession('default');
+      sharedExtB1.lastIssuedCommitId = undefined;
+      storage.saveSession(sharedExtB1);
+
+      const resB1 = await commitStoryTurn(
+        {
+          userMessage: '',
+          narrative: 'Swipe 1 alt branch',
+          targetTurnId: 't2-asst',
+          isSwipe: true,
+        },
+        storage,
+        storyLog,
+      );
+      expect(resB1.ok).toBe(true);
+      let turnsB = storyLog.readTurns(card.id);
+      expect(turnsB).toHaveLength(4);
+      expect(turnsB[1].turnId).toBe('t2-user');
+      expect(turnsB[1].userOnly).toBe(true);
+      expect(turnsB[3].turnId).toBe('t2-asst');
+      expect(turnsB[3].userMessage).toBeUndefined();
+      expect(turnsB[3].swipes?.map((s) => s.narrative)).toEqual([
+        'Swipe 0 Germany->Kuoh',
+        'Swipe 1 alt branch',
+      ]);
+      expect(turnsB[3].swipeId).toBe(1);
+
+      // B2) Director Mode Swipe 2 with empty stagedSidePaneInput (PreInvocation -> SessionStart -> Stop)
+      const subIdB2 = '33333333-3333-4333-8333-333333333333';
+      const sharedB2 = storage.getSession('default');
+      sharedB2.stagedSidePaneInput = '';
+      sharedB2.stagedSidePaneInputAt = Date.now();
+      sharedB2.stagedSubmissionId = subIdB2;
+      sharedB2.stagedTargetTurnId = 't2-asst';
+      sharedB2.stagedIsSwipe = true;
+      storage.saveSession(sharedB2);
+
+      const preB2 = handlePreInvocation(
+        { conversationId: rootConvId, lastUserInput: `Message #4 • Generating... [${subIdB2}]` },
+        storage,
+      );
+      expect(preB2.injectSteps?.[0]?.systemMessage?.systemMessage).toContain('story-writer');
+
+      const startB2 = handleSessionStart(
+        {
+          conversationId: 'writer-layout-b2',
+          rootConversationId: rootConvId,
+          lastUserInput: STATIC_WRITER_DISPATCH_STOP_HOOK,
+        },
+        storage,
+      );
+      const startB2Text = (startB2.injectSteps ?? []).map((s) => s.systemMessage.systemMessage).join('\n\n');
+      expect(startB2Text).toContain('Earlier split reply.');
+      expect(startB2Text).not.toContain('Swipe 0 Germany->Kuoh');
+      expect(startB2Text).not.toContain('Swipe 1 alt branch');
+      expect(countOccurrences(startB2Text, 'Asking for money...')).toBe(1);
+
+      await handleStopHook(
+        {
+          conversationId: 'writer-layout-b2',
+          rootConversationId: rootConvId,
+          lastAssistantMessage: 'Swipe 2 split director branch',
+        },
+        storage,
+      );
+      turnsB = storyLog.readTurns(card.id);
+      expect(turnsB).toHaveLength(4);
+      expect(turnsB[3].userMessage).toBeUndefined();
+      expect(turnsB[3].swipes?.map((s) => s.narrative)).toEqual([
+        'Swipe 0 Germany->Kuoh',
+        'Swipe 1 alt branch',
+        'Swipe 2 split director branch',
+      ]);
+      expect(turnsB[3].swipeId).toBe(2);
+
+      // =========================================================================
+      // LAYOUT C: Standalone Assistant Turn with empty "" userMessage & NO prior userOnly
+      // =========================================================================
+      storyLog.replaceTurns(card.id, [
+        {
+          turnId: 'c1',
+          index: 1,
+          narrative: 'Standalone assistant turn swipe 0.',
+          createdAt: new Date().toISOString(),
+        },
+      ]);
+      const subIdC1 = '44444444-4444-4444-8444-444444444444';
+      const sharedC1 = storage.getSession('default');
+      sharedC1.stagedSidePaneInput = '';
+      sharedC1.stagedSidePaneInputAt = Date.now();
+      sharedC1.stagedSubmissionId = subIdC1;
+      sharedC1.stagedTargetTurnId = 'c1';
+      sharedC1.stagedIsSwipe = true;
+      storage.saveSession(sharedC1);
+
+      const preC1 = handlePreInvocation(
+        { conversationId: rootConvId, lastUserInput: `Message #1 • Generating... [${subIdC1}]` },
+        storage,
+      );
+      expect(preC1.injectSteps?.length).toBeGreaterThan(0);
+
+      const startC1 = handleSessionStart(
+        {
+          conversationId: 'writer-layout-c1',
+          rootConversationId: rootConvId,
+          lastUserInput: STATIC_WRITER_DISPATCH_STOP_HOOK,
+        },
+        storage,
+      );
+      const startC1Text = (startC1.injectSteps ?? []).map((s) => s.systemMessage.systemMessage).join('\n\n');
+      expect(startC1Text).not.toContain('Standalone assistant turn swipe 0.');
+
+      await handleStopHook(
+        {
+          conversationId: 'writer-layout-c1',
+          rootConversationId: rootConvId,
+          lastAssistantMessage: 'Standalone assistant turn swipe 1.',
+        },
+        storage,
+      );
+      const turnsC = storyLog.readTurns(card.id);
+      expect(turnsC).toHaveLength(1);
+      expect(turnsC[0].swipes?.map((s) => s.narrative)).toEqual([
+        'Standalone assistant turn swipe 0.',
+        'Standalone assistant turn swipe 1.',
+      ]);
+      expect(turnsC[0].swipeId).toBe(1);
+
+      // =========================================================================
+      // SAFETY NET: Missing targetTurnId still deduplicates matching trailing userOnly turn
+      // =========================================================================
+      const safetyTurns = [
+        {
+          turnId: 's1',
+          index: 1,
+          userMessage: 'Hello',
+          narrative: 'Hi there.',
+          createdAt: new Date().toISOString(),
+        },
+        {
+          turnId: 's2-user',
+          index: 2,
+          userOnly: true as const,
+          userMessage: 'Retry me once',
+          narrative: '',
+          createdAt: new Date().toISOString(),
+        },
+      ];
+      const fallbackSlice = sliceHistoryBeforeTargetTurn(safetyTurns, 'non-existent-id', 'Retry me once');
+      expect(fallbackSlice.historyTurns.map((t) => t.turnId)).toEqual(['s1']);
+      expect(fallbackSlice.effectiveUserInput).toBe('Retry me once');
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
