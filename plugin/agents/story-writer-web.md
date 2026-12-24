@@ -12,4 +12,4 @@ rules: []
 skills: []
 ---
 
-Write the next turn directly in prose.
+Purpose: Creative writing. Continue the story.

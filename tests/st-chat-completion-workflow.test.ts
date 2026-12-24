@@ -2811,7 +2811,7 @@ describe('SillyTavern Chat Completion workflow', () => {
 
   it('uses a completely neutral, tag-agnostic writer dispatch and minimal agent framing', () => {
     const dispatch = formatStaticWriterDispatch('plain_text_stop_hook');
-    expect(dispatch).toBe('Write the next turn directly in prose.');
+    expect(dispatch).toBe('Purpose: Creative writing. Continue the story.');
     expect(dispatch).toBe(STATIC_WRITER_DISPATCH_STOP_HOOK);
 
     const xmlTag = /<[a-z_][a-z0-9_-]*>/i;
@@ -2838,7 +2838,7 @@ describe('SillyTavern Chat Completion workflow', () => {
     for (const relPath of pureAgentFiles) {
       const raw = fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf8');
       const body = raw.replace(/^---[\s\S]*?---\s*/, '').trim();
-      expect(body).toBe('Write the next turn directly in prose.');
+      expect(body).toBe('Purpose: Creative writing. Continue the story.');
       expect(body).not.toMatch(xmlTag);
       expect(body).not.toMatch(pinkElephant);
       expect(body).not.toMatch(negativeRule);
@@ -2847,7 +2847,7 @@ describe('SillyTavern Chat Completion workflow', () => {
       const raw = fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf8');
       const body = raw.replace(/^---[\s\S]*?---\s*/, '').trim();
       const lastParagraph = body.split(/\r?\n\r?\n/).pop() ?? '';
-      expect(lastParagraph).toBe('Write the next turn directly in prose.');
+      expect(lastParagraph).toBe('Purpose: Creative writing. Continue the story.');
       expect(body).not.toMatch(xmlTag);
       expect(body).not.toMatch(pinkElephant);
       expect(lastParagraph).not.toMatch(negativeRule);
@@ -3151,7 +3151,7 @@ describe('SillyTavern Chat Completion workflow', () => {
         { conversationId: rootConvId, lastUserInput: `Message #2 • Generating... [${subIdA2}]` },
         storage,
       );
-      expect(preA2.injectSteps?.[0]?.systemMessage?.systemMessage).toContain('Write the next turn directly in prose.');
+      expect(preA2.injectSteps?.[0]?.systemMessage?.systemMessage).toContain('Purpose: Creative writing. Continue the story.');
 
       const startA2 = handleSessionStart(
         {

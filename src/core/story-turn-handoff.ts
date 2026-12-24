@@ -43,7 +43,7 @@ export function clearTurnHandoff(session: SessionRuntime): void {
 
 export const STATIC_WRITER_ROLE = 'Narrator';
 
-export const STATIC_WRITER_DISPATCH_STOP_HOOK = 'Write the next turn directly in prose.';
+export const STATIC_WRITER_DISPATCH_STOP_HOOK = 'Purpose: Creative writing. Continue the story.';
 
 export const STATIC_WRITER_DISPATCH_MCP =
   'Begin the turn and submit the complete output via story_commit_turn.';
@@ -62,6 +62,7 @@ export function isStaticWriterDispatch(text?: string): boolean {
   const trimmed = (text ?? '').trim();
   return (
     trimmed === STATIC_WRITER_DISPATCH_STOP_HOOK ||
+    trimmed === 'Write the next turn directly in prose.' ||
     trimmed === 'Continue.' ||
     trimmed === 'Continue the story.' ||
     trimmed === STATIC_WRITER_DISPATCH_MCP
