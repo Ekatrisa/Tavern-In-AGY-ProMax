@@ -130,9 +130,10 @@ export function commitStoryTurnSync(
   }
   st.updatedAt = new Date().toISOString();
 
-  // Intercept <scratchpad_update>...</scratchpad_update> across all backends BEFORE MVU/prose persistence
-  // so Chat History remains 100% immutable clean prose and KV-cache prefix stays untouched.
-  const scratchpadExtracted = extractScratchpadUpdate(args.narrative);
+  // Intercept <scratchpad_update> / <scratchpad_delete> / <scratchpad_append> / <scratchpad_clear>
+  // across all backends BEFORE MVU/prose persistence so Chat History remains 100% immutable clean prose.
+  const existingNotebookContent = storage.getBranchLoreNotebook(storyKey).content;
+  const scratchpadExtracted = extractScratchpadUpdate(args.narrative, existingNotebookContent);
   // Close any dangling CoT tags before MVU/memory extraction so mentions inside CoT never bridge across prose
   const healedNarrativeInput = closeDanglingCotTags(scratchpadExtracted.cleaned);
   // Apply generic MVU JSONPatch / _.set / _.add / _.insert / _.remove updates if present in narrative

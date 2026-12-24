@@ -21,10 +21,39 @@ export function AiLoreNotebookPanel({
 }: Props) {
   const [draft, setDraft] = useState(notebook.content);
   const [saving, setSaving] = useState(false);
+  const [budgetDraft, setBudgetDraft] = useState(String(config.targetTokenBudget));
+  const [savingBudget, setSavingBudget] = useState(false);
 
   useEffect(() => {
     setDraft(notebook.content);
   }, [notebook.content]);
+
+  useEffect(() => {
+    setBudgetDraft(String(config.targetTokenBudget));
+  }, [config.targetTokenBudget]);
+
+  const parsedBudget = parseInt(budgetDraft.trim(), 10);
+  const clampedBudget = Number.isFinite(parsedBudget)
+    ? Math.max(200, Math.min(32000, parsedBudget))
+    : config.targetTokenBudget;
+  const budgetDirty = budgetDraft.trim() !== String(config.targetTokenBudget);
+
+  const commitBudget = async () => {
+    const raw = parseInt(budgetDraft.trim(), 10);
+    if (!Number.isFinite(raw)) {
+      setBudgetDraft(String(config.targetTokenBudget));
+      return;
+    }
+    const nextVal = Math.max(200, Math.min(32000, Math.floor(raw)));
+    setBudgetDraft(String(nextVal));
+    if (nextVal === config.targetTokenBudget) return;
+    setSavingBudget(true);
+    try {
+      await onUpdateConfig({ targetTokenBudget: nextVal });
+    } finally {
+      setSavingBudget(false);
+    }
+  };
 
   const tokens = estimateTokens(draft);
   const dirty = draft !== notebook.content;
@@ -72,7 +101,7 @@ export function AiLoreNotebookPanel({
           />
           <span>Allow AI Self-Updates {config.allowAiSelfUpdates ? '(Auto-Curate)' : '(Read-Only Manual)'}</span>
         </label>
-        <label className="st-setting-inline" title="Target token budget guidance for AI self-curation">
+        <label className="st-setting-inline" title="Target token budget guidance for AI self-curation (200–32,000)">
           <span>Target Budget (tokens)</span>
           <input
             type="number"
@@ -81,14 +110,33 @@ export function AiLoreNotebookPanel({
             min={200}
             max={32000}
             step={250}
-            disabled={busy}
-            value={config.targetTokenBudget}
-            onChange={(e) =>
-              void onUpdateConfig({
-                targetTokenBudget: Math.max(200, Math.min(32000, parseInt(e.target.value, 10) || 2000)),
-              })
-            }
+            disabled={busy || savingBudget}
+            value={budgetDraft}
+            onChange={(e) => setBudgetDraft(e.target.value)}
+            onBlur={() => void commitBudget()}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                void commitBudget();
+                e.currentTarget.blur();
+              } else if (e.key === 'Escape') {
+                setBudgetDraft(String(config.targetTokenBudget));
+                e.currentTarget.blur();
+              }
+            }}
           />
+          {budgetDirty && (
+            <button
+              type="button"
+              className="btn btn-xs btn-primary"
+              disabled={busy || savingBudget}
+              title={`Save target budget (${clampedBudget} tokens)`}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => void commitBudget()}
+            >
+              {savingBudget ? '…' : 'Apply'}
+            </button>
+          )}
         </label>
       </div>
 
@@ -96,11 +144,11 @@ export function AiLoreNotebookPanel({
         {config.enabled && config.allowAiSelfUpdates ? (
           webSearchEnabled ? (
             <>
-              🌐 <strong>Web Search + Self-Curation active:</strong> When an upcoming volume/arc feels uncertain, the AI searches broadly once, saves a dense cheat-sheet inside <code>&lt;scratchpad_update&gt;</code> (auto-stripped from chat prose), prunes completed arcs, and leaves the notebook untouched on 90%+ of routine turns to protect the Chat History KV prefix cache.
+              🌐 <strong>Web Search + Self-Curation active:</strong> The AI can replace/clear via <code>&lt;scratchpad_update&gt;</code> (empty to clear), remove outdated sections/lines via <code>&lt;scratchpad_delete&gt;</code>, or add notes via <code>&lt;scratchpad_append&gt;</code> (all auto-stripped from chat prose).
             </>
           ) : (
             <>
-              ✨ <strong>Self-Curation active:</strong> The AI may emit <code>&lt;scratchpad_update&gt;</code> on milestone arc turns (auto-stripped from chat prose) and prune resolved facts, while leaving the notebook untouched on 90%+ of routine turns to protect KV cache.
+              ✨ <strong>Self-Curation active:</strong> The AI can replace/clear via <code>&lt;scratchpad_update&gt;</code> (empty to clear), remove outdated sections/lines via <code>&lt;scratchpad_delete&gt;</code>, or add notes via <code>&lt;scratchpad_append&gt;</code> (all auto-stripped from chat prose).
             </>
           )
         ) : config.enabled ? (

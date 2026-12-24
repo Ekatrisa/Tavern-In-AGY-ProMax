@@ -4973,7 +4973,7 @@ registerAppAction(
         .object({
           enabled: z.boolean().optional(),
           allowAiSelfUpdates: z.boolean().optional(),
-          targetTokenBudget: z.number().int().min(200).max(20_000).optional(),
+          targetTokenBudget: z.number().int().min(200).max(32_000).optional(),
         })
         .optional(),
       uiStudio: z

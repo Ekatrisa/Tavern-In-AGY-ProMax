@@ -3413,4 +3413,115 @@ describe('SillyTavern Chat Completion workflow', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('supports AI Lore Notebook deletion (<scratchpad_delete>), incremental append (<scratchpad_append>), and full clear (<scratchpad_update/> / <scratchpad_clear/> / empty tag)', async () => {
+    const baseNotebook = [
+      '## Volume 4 Arc',
+      '- Kokabiel plans to destroy Kuoh Academy.',
+      '- Vali intervenes at the climax.',
+      '',
+      '## Sacred Gear Mechanics',
+      '- Boosted Gear doubles power every 10 seconds.',
+      '- Juggernaut Drive drains lifespan.',
+    ].join('\n');
+
+    // 1) Surgical section deletion by heading without rewriting the rest
+    const delSection = extractScratchpadUpdate(
+      'Story prose continues cleanly.\n\n<scratchpad_delete>## Volume 4 Arc</scratchpad_delete>',
+      baseNotebook,
+    );
+    expect(delSection.cleaned).toBe('Story prose continues cleanly.');
+    expect(delSection.updatedNotebook).not.toContain('Volume 4 Arc');
+    expect(delSection.updatedNotebook).not.toContain('Kokabiel');
+    expect(delSection.updatedNotebook).toContain('## Sacred Gear Mechanics');
+    expect(delSection.updatedNotebook).toContain('Boosted Gear');
+
+    // 2) Single-line delete + incremental append in the same reply
+    const delAndAppend = extractScratchpadUpdate(
+      'The battle settles.\n\n<scratchpad_delete>Juggernaut Drive drains lifespan.</scratchpad_delete>\n<scratchpad_append>## Volume 5 Notes\n- Rating Game vs Sona.</scratchpad_append>',
+      delSection.updatedNotebook,
+    );
+    expect(delAndAppend.cleaned).toBe('The battle settles.');
+    expect(delAndAppend.updatedNotebook).not.toContain('Juggernaut Drive');
+    expect(delAndAppend.updatedNotebook).toContain('Boosted Gear');
+    expect(delAndAppend.updatedNotebook).toContain('## Volume 5 Notes');
+    expect(delAndAppend.updatedNotebook).toContain('Rating Game vs Sona.');
+
+    // 3) Full clear via empty <scratchpad_update></scratchpad_update>, self-closing <scratchpad_update/>, and <scratchpad_clear/>
+    expect(extractScratchpadUpdate('Done.\n<scratchpad_update></scratchpad_update>', baseNotebook)).toEqual({
+      updatedNotebook: '',
+      cleaned: 'Done.',
+    });
+    expect(extractScratchpadUpdate('Done.\n<scratchpad_update/>', baseNotebook)).toEqual({
+      updatedNotebook: '',
+      cleaned: 'Done.',
+    });
+    expect(extractScratchpadUpdate('Done.\n<scratchpad_clear/>', baseNotebook)).toEqual({
+      updatedNotebook: '',
+      cleaned: 'Done.',
+    });
+
+    // 4) History scrubber strips all scratchpad tags including dangling ones
+    expect(
+      stripScratchpadUpdateTags(
+        'Prose.\n<scratchpad_delete>old</scratchpad_delete>\n<scratchpad_append>new</scratchpad_append>\n<scratchpad_clear/>',
+      ),
+    ).toBe('Prose.');
+
+    // 5) End-to-end commitStoryTurn applies <scratchpad_delete> then <scratchpad_clear/> on disk
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-notebook-del-'));
+    try {
+      const storage = new TavernStorage(tmpDir);
+      const storyLog = new StoryLogStore(tmpDir);
+      storage.saveCard({
+        id: 'card-nb-del',
+        name: 'Asia',
+        description: 'Healer.',
+        personality: 'Kind',
+        scenario: 'Church',
+        firstMessage: 'Hello.',
+        messageExample: '',
+        systemPrompt: '',
+        postHistoryInstructions: '',
+        creatorNotes: '',
+        tags: [],
+        importedAt: new Date().toISOString(),
+      });
+      storage.saveConfig({
+        enabled: true,
+        activeCardId: 'card-nb-del',
+        userName: 'Issei',
+        aiLoreNotebook: { enabled: true, allowAiSelfUpdates: true, targetTokenBudget: 6000 },
+      });
+      storage.saveBranchLoreNotebook('card-nb-del', { content: baseNotebook });
+
+      const r1 = await commitStoryTurn(
+        {
+          userMessage: 'Prune vol 4.',
+          narrative: 'She nods gently.\n\n<scratchpad_delete>## Volume 4 Arc</scratchpad_delete>',
+        },
+        storage,
+        storyLog,
+      );
+      expect(r1.ok).toBe(true);
+      expect(storyLog.readTurns('card-nb-del')[0].narrative).toBe('She nods gently.');
+      const nbAfterDel = storage.getBranchLoreNotebook('card-nb-del');
+      expect(nbAfterDel.content).not.toContain('Kokabiel');
+      expect(nbAfterDel.content).toContain('Boosted Gear');
+
+      const r2 = await commitStoryTurn(
+        {
+          userMessage: 'Clear notebook.',
+          narrative: 'All clear now.\n\n<scratchpad_clear/>',
+        },
+        storage,
+        storyLog,
+      );
+      expect(r2.ok).toBe(true);
+      expect(storyLog.readTurns('card-nb-del')[1].narrative).toBe('All clear now.');
+      expect(storage.getBranchLoreNotebook('card-nb-del').content).toBe('');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
