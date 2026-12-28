@@ -2892,10 +2892,11 @@ registerAppAction(
   async ({ presetId, identifier, content, role }) => {
     const preset = storage.getPreset(presetId);
     if (!preset) throw new Error(`Preset not found: ${presetId}`);
-    const idx = preset.prompts.findIndex((p) => p.identifier === identifier);
+    const basePrompts = ensureSystemMarkers(preset.prompts);
+    const idx = basePrompts.findIndex((p) => p.identifier === identifier);
     if (idx >= 0) {
-      const current = preset.prompts[idx];
-      const nextPrompts = [...preset.prompts];
+      const current = basePrompts[idx];
+      const nextPrompts = [...basePrompts];
       nextPrompts[idx] = {
         ...current,
         content,
@@ -2953,10 +2954,11 @@ registerAppAction(
   async ({ presetId, identifier, name, role, injectionPosition, injectionDepth, injectionOrder }) => {
     const preset = storage.getPreset(presetId);
     if (!preset) throw new Error(`Preset not found: ${presetId}`);
-    const idx = preset.prompts.findIndex((p) => p.identifier === identifier);
+    const basePrompts = ensureSystemMarkers(preset.prompts);
+    const idx = basePrompts.findIndex((p) => p.identifier === identifier);
     if (idx < 0) throw new Error(`Prompt item not found: ${identifier}`);
-    const current = preset.prompts[idx];
-    const nextPrompts = [...preset.prompts];
+    const current = basePrompts[idx];
+    const nextPrompts = [...basePrompts];
     nextPrompts[idx] = {
       ...current,
       ...(name !== undefined && name.trim() ? { name: name.trim() } : {}),

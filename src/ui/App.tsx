@@ -5808,6 +5808,7 @@ export function AppView() {
                         if (!contentOk) return false;
                       }
                       setStatusMsg(`Saved prompt "${payload.name || payload.identifier}"`);
+                      void refreshTokenReport();
                       return true;
                     }}
                     onAddPrompt={async (payload) => {

@@ -308,6 +308,9 @@ function classifyDepthBlock(blk: PositionedPromptBlock): {
   if (blk.source === 'world_info') {
     return { category: 'world_info', subCategory: 'worldInfoDepth' };
   }
+  if (blk.identifier === 'worldInfoBefore' || blk.identifier === 'worldInfoAfter') {
+    return { category: 'world_info', subCategory: blk.identifier };
+  }
   if (blk.isOutletOnly) {
     return { category: 'world_info', subCategory: 'worldInfoOutlet' };
   }

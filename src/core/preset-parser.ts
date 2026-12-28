@@ -36,7 +36,7 @@ function makeSystemMarkerItem(identifier: string, enabled = true): PresetPromptI
     enabled,
     marker: true,
     injectionPosition: 0,
-    injectionDepth: 4,
+    injectionDepth: identifier === 'aiLoreNotebook' ? 1 : 4,
     injectionOrder: 100,
     isSectionHeader: false,
   };
@@ -526,19 +526,34 @@ export function compilePreset(
         const renderedSlot = renderBlock(slotValue);
         if (renderedSlot) {
           blockTokens[item.identifier] = estimateTokens(renderedSlot);
-          const slotEntry: CompiledPresetEntry = {
-            identifier: item.identifier,
-            name: item.name || SYSTEM_MARKER_MAP.get(item.identifier) || item.identifier,
-            role: 'system',
-            text: renderedSlot,
-            marker: true,
-          };
-          if (afterChatHistory) {
-            trailingPostBlocks.push(renderedSlot);
-            trailingPostEntries.push(slotEntry);
+          const markerRole: 'system' | 'user' | 'assistant' = item.role || 'system';
+          const markerName = item.name || SYSTEM_MARKER_MAP.get(item.identifier) || item.identifier;
+          if (item.injectionPosition === 1) {
+            depthBlocks.push({
+              text: formatRoleTaggedBlock(markerRole, renderedSlot, false),
+              depth: item.injectionDepth ?? 0,
+              role: markerRole,
+              order: item.injectionOrder ?? 100,
+              seq: seq++,
+              identifier: item.identifier,
+              name: markerName,
+              source: 'preset',
+            });
           } else {
-            staticBlocks.push(renderedSlot);
-            staticEntries.push(slotEntry);
+            const slotEntry: CompiledPresetEntry = {
+              identifier: item.identifier,
+              name: markerName,
+              role: markerRole,
+              text: renderedSlot,
+              marker: true,
+            };
+            if (afterChatHistory) {
+              trailingPostBlocks.push(renderedSlot);
+              trailingPostEntries.push(slotEntry);
+            } else {
+              staticBlocks.push(renderedSlot);
+              staticEntries.push(slotEntry);
+            }
           }
         }
       }

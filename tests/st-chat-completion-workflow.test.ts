@@ -3524,4 +3524,171 @@ describe('SillyTavern Chat Completion workflow', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('honors custom Role, Injection Position (In-Chat @ Depth), Depth, and Order on aiLoreNotebook and system markers without teleporting to the bottom', () => {
+    const presetBase = parsePresetJson(
+      {
+        prompts: [
+          { identifier: 'main', name: 'Main', role: 'system', content: 'Main system prompt.' },
+          { identifier: 'chatHistory', name: 'Chat History', marker: true },
+          {
+            identifier: 'aiLoreNotebook',
+            name: 'AI Lore Notebook',
+            marker: true,
+            role: 'user',
+            injection_position: 1,
+            injection_depth: 1,
+            injection_order: 50,
+          },
+          {
+            identifier: 'worldInfoAfter',
+            name: 'Lorebook After',
+            marker: true,
+            role: 'user',
+            injection_position: 1,
+            injection_depth: 1,
+            injection_order: 60,
+          },
+          {
+            identifier: 'tailD0',
+            name: 'Tail D0 Prompt',
+            role: 'system',
+            content: 'TAIL_D0_BLOCK',
+            injection_position: 1,
+            injection_depth: 0,
+            injection_order: 100,
+          },
+        ],
+        prompt_order: [
+          {
+            character_id: 100001,
+            order: [
+              { identifier: 'main', enabled: true },
+              { identifier: 'chatHistory', enabled: true },
+              { identifier: 'aiLoreNotebook', enabled: true },
+              { identifier: 'worldInfoAfter', enabled: true },
+              { identifier: 'tailD0', enabled: true },
+            ],
+          },
+        ],
+      },
+      'marker-depth-preset',
+    );
+
+    const card = {
+      id: 'card-marker-depth',
+      name: 'Akeno',
+      description: 'Vice president.',
+      personality: 'Warm',
+      scenario: 'Tea room',
+      firstMessage: 'Tea is ready.',
+      messageExample: '',
+      systemPrompt: '',
+      postHistoryInstructions: '',
+      creatorNotes: '',
+      tags: [],
+      importedAt: new Date().toISOString(),
+    };
+    const wiAfterBook = parseLorebookJson(
+      {
+        entries: {
+          0: {
+            uid: 0,
+            key: ['tea'],
+            content: 'WI_AFTER_CUSTOM_DEPTH_ENTRY',
+            constant: true,
+            position: 1, // after_char
+            order: 10,
+            disable: false,
+          },
+        },
+      },
+      'wi-after-book',
+    );
+    const config = {
+      enabled: true,
+      activeCardId: card.id,
+      userName: 'Issei',
+      userPersona: 'Student',
+      enablePostHistoryInjection: true,
+      aiLoreNotebook: { enabled: true, allowAiSelfUpdates: true, targetTokenBudget: 4000 },
+    };
+
+    // 1) Depth 1 + Role user: AI Lore Notebook & WI After sit right BEFORE Latest User Message (and before Tail D0), in role 'user'!
+    const bundleD1 = assembleSessionStart({
+      card,
+      preset: presetBase,
+      lorebooks: [wiAfterBook],
+      session: {
+        conversationId: 'conv-marker-d1',
+        state: { location: '', timeOfDay: '', mood: '', outfit: '', affection: 0, inventory: [], activeGoals: [], summary: '', customFields: {}, updatedAt: '' },
+        variables: {},
+        statData: {},
+        turnCount: 1,
+        injectedLorebookTurns: {},
+      },
+      config,
+      loreNotebookText: 'NOTEBOOK_CUSTOM_DEPTH_CONTENT',
+      historyItemsBuilder: () => [
+        { role: 'user', content: 'PRIOR_HISTORY_USER', messageId: 1, name: 'Issei' },
+        { role: 'assistant', content: 'PRIOR_HISTORY_AI', messageId: 2, name: 'Akeno' },
+      ],
+      currentUserInput: 'LATEST_PLAYER_TURN',
+      omitDeliveryBlock: true,
+    });
+
+    const msgs1 = bundleD1.chatCompletion.messages;
+    const nbIdx1 = msgs1.findIndex((m) => m.content.includes('NOTEBOOK_CUSTOM_DEPTH_CONTENT'));
+    const wiIdx1 = msgs1.findIndex((m) => m.content.includes('WI_AFTER_CUSTOM_DEPTH_ENTRY'));
+    const userIdx1 = msgs1.findIndex((m) => m.content.includes('LATEST_PLAYER_TURN'));
+    const tailIdx1 = msgs1.findIndex((m) => m.content.includes('TAIL_D0_BLOCK'));
+
+    expect(nbIdx1).toBeGreaterThan(-1);
+    expect(wiIdx1).toBeGreaterThan(-1);
+    expect(msgs1[nbIdx1].role).toBe('user');
+    expect(msgs1[wiIdx1].role).toBe('user');
+    // Order: prior history -> AI Lore Notebook (D1, order 50) -> WI After (D1, order 60) -> Latest User -> Tail D0
+    expect(nbIdx1).toBeLessThan(wiIdx1);
+    expect(wiIdx1).toBeLessThan(userIdx1);
+    expect(userIdx1).toBeLessThan(tailIdx1);
+    // Must NOT be duplicated at the bottom
+    expect(msgs1.filter((m) => m.content.includes('NOTEBOOK_CUSTOM_DEPTH_CONTENT'))).toHaveLength(1);
+
+    // 2) Depth 0 + low Order (10) + Role user: sits right AFTER Latest User Message and BEFORE Tail D0 (Order 100)
+    const presetD0 = {
+      ...presetBase,
+      prompts: presetBase.prompts.map((p) =>
+        p.identifier === 'aiLoreNotebook'
+          ? { ...p, injectionPosition: 1, injectionDepth: 0, injectionOrder: 10, role: 'user' as const }
+          : p,
+      ),
+    };
+    const bundleD0 = assembleSessionStart({
+      card,
+      preset: presetD0,
+      lorebooks: [],
+      session: {
+        conversationId: 'conv-marker-d0',
+        state: { location: '', timeOfDay: '', mood: '', outfit: '', affection: 0, inventory: [], activeGoals: [], summary: '', customFields: {}, updatedAt: '' },
+        variables: {},
+        statData: {},
+        turnCount: 1,
+        injectedLorebookTurns: {},
+      },
+      config,
+      loreNotebookText: 'NOTEBOOK_D0_ORDER_10',
+      historyItemsBuilder: () => [
+        { role: 'assistant', content: 'PRIOR_HISTORY_AI', messageId: 1, name: 'Akeno' },
+      ],
+      currentUserInput: 'LATEST_PLAYER_TURN',
+      omitDeliveryBlock: true,
+    });
+    const msgs0 = bundleD0.chatCompletion.messages;
+    const userIdx0 = msgs0.findIndex((m) => m.content.includes('LATEST_PLAYER_TURN'));
+    const nbIdx0 = msgs0.findIndex((m) => m.content.includes('NOTEBOOK_D0_ORDER_10'));
+    const tailIdx0 = msgs0.findIndex((m) => m.content.includes('TAIL_D0_BLOCK'));
+    expect(msgs0[nbIdx0].role).toBe('user');
+    expect(userIdx0).toBeLessThan(nbIdx0);
+    expect(nbIdx0).toBeLessThan(tailIdx0);
+  });
 });

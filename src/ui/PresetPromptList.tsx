@@ -161,8 +161,8 @@ export function PresetPromptList({
     }
   }
 
-  async function openEditor(item: PresetPromptRowItem) {
-    if (item.marker) {
+  async function openEditor(item: PresetPromptRowItem, forceSettings = false) {
+    if (item.marker && !forceSettings) {
       await openInspectModal(item);
       return;
     }
@@ -177,7 +177,7 @@ export function PresetPromptList({
     setEditContent(full.content);
     setEditRole(full.role);
     setEditPosition(full.injectionPosition ?? 0);
-    setEditDepth(full.injectionDepth ?? 4);
+    setEditDepth(full.injectionDepth ?? (full.identifier === 'aiLoreNotebook' ? 1 : 4));
     setEditOrder(full.injectionOrder ?? 100);
   }
 
@@ -370,7 +370,8 @@ export function PresetPromptList({
                 : item.charLength > 0
                   ? Math.max(1, Math.round(item.charLength / 3.8))
                   : 0;
-          const isInChat = !item.marker && item.injectionPosition === 1;
+          const isEditableMarker = item.marker && item.identifier !== 'chatHistory';
+          const isInChat = item.identifier !== 'chatHistory' && item.injectionPosition === 1;
           const displayName = item.marker
             ? (item.name?.trim() || DEFAULT_MARKER_LABELS[item.identifier] || item.identifier)
             : item.name;
@@ -498,13 +499,15 @@ export function PresetPromptList({
                     className="st-star"
                     title={
                       item.marker
-                        ? 'Pinned System Marker (click to Inspect)'
+                        ? isInChat
+                          ? `Pinned Marker · In-Chat @ Depth (${item.role} @ ${item.injectionDepth ?? 1}, Order ${item.injectionOrder ?? 100})`
+                          : 'Pinned System Marker (click 🔍 to Inspect or ⚙ to set Role / Depth / Order)'
                         : isInChat
                           ? `In-Chat @ Depth (${item.role} @ ${item.injectionDepth ?? 4})`
                           : 'Relative Prompt'
                     }
                   >
-                    {item.marker ? '📌' : isInChat ? '💉' : '✳'}
+                    {item.marker ? (isInChat ? '💉' : '📌') : isInChat ? '💉' : '✳'}
                   </span>
                   <span className="st-prompt-name">
                     {displayName}
@@ -517,20 +520,32 @@ export function PresetPromptList({
                       {item.role} @ {item.injectionDepth ?? 4}
                     </span>
                   )}
-                  {!item.marker && !isInChat && item.role !== 'system' && (
+                  {item.identifier !== 'chatHistory' && !isInChat && item.role !== 'system' && (
                     <span className="badge">{item.role}</span>
                   )}
                 </div>
                 <div className="st-prompt-right" style={{ gap: 6 }}>
                   {item.marker ? (
-                    <button
-                      type="button"
-                      className="pencil-btn"
-                      title={`Inspect active ${displayName} prompt list`}
-                      onClick={() => void openInspectModal(item)}
-                    >
-                      🔍
-                    </button>
+                    <>
+                      {isEditableMarker && (
+                        <button
+                          type="button"
+                          className="pencil-btn"
+                          title={`Configure Role, Injection Position (Relative vs In-Chat @ Depth), Depth & Order for ${displayName}`}
+                          onClick={() => void openEditor(item, true)}
+                        >
+                          ⚙
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="pencil-btn"
+                        title={`Inspect active ${displayName} prompt list`}
+                        onClick={() => void openInspectModal(item)}
+                      >
+                        🔍
+                      </button>
+                    </>
                   ) : isConfirmingDel ? (
                     <span className="st-del-confirm">
                       <button
@@ -586,17 +601,19 @@ export function PresetPromptList({
                 </div>
               </div>
 
-              {isEditing && !item.marker && (
+              {isEditing && (!item.marker || isEditableMarker) && (
                 <div className="prompt-inline-editor">
                   <div className="st-prompt-meta-grid">
-                    <label className="st-setting-field" style={{ gridColumn: '1 / -1' }}>
-                      <span>Name</span>
-                      <input
-                        className="input"
-                        value={editName}
-                        onChange={(e) => setEditName(e.target.value)}
-                      />
-                    </label>
+                    {!item.marker && (
+                      <label className="st-setting-field" style={{ gridColumn: '1 / -1' }}>
+                        <span>Name</span>
+                        <input
+                          className="input"
+                          value={editName}
+                          onChange={(e) => setEditName(e.target.value)}
+                        />
+                      </label>
+                    )}
                     <label className="st-setting-field">
                       <span>Role</span>
                       <select
@@ -647,20 +664,28 @@ export function PresetPromptList({
                       </>
                     )}
                   </div>
-                  <div className="row">
-                    <span className="muted">
-                      Prompt Content (supports <code>{'{{user}}'}</code>, <code>{'{{char}}'}</code>, <code>{'{{persona}}'}</code>, <code>{'{{outlet::Name}}'}</code>, <code>{'{{setvar::k::v}}'}</code>, <code>{'{{getvar::k}}'}</code>)
-                    </span>
-                    <span className="muted" style={{ flexShrink: 0 }}>
-                      ~{estimateTokens(editContent)}t
-                    </span>
-                  </div>
-                  <textarea
-                    className="textarea"
-                    style={{ minHeight: 130 }}
-                    value={editContent}
-                    onChange={(e) => setEditContent(e.target.value)}
-                  />
+                  {item.marker ? (
+                    <div className="muted" style={{ fontSize: 11, lineHeight: 1.45 }}>
+                      <strong>Placement tip:</strong> <em>Relative</em> items placed below <code>📌 Chat History</code> append at the very bottom after all Depth-0 prompts. Switch to <strong>In-Chat @ Depth</strong> to place <strong>{displayName}</strong> at an exact Role, Depth (e.g. <code>Depth 1</code> right before the latest user message, or <code>Depth 0</code> right after it), and Order.
+                    </div>
+                  ) : (
+                    <>
+                      <div className="row">
+                        <span className="muted">
+                          Prompt Content (supports <code>{'{{user}}'}</code>, <code>{'{{char}}'}</code>, <code>{'{{persona}}'}</code>, <code>{'{{outlet::Name}}'}</code>, <code>{'{{setvar::k::v}}'}</code>, <code>{'{{getvar::k}}'}</code>)
+                        </span>
+                        <span className="muted" style={{ flexShrink: 0 }}>
+                          ~{estimateTokens(editContent)}t
+                        </span>
+                      </div>
+                      <textarea
+                        className="textarea"
+                        style={{ minHeight: 130 }}
+                        value={editContent}
+                        onChange={(e) => setEditContent(e.target.value)}
+                      />
+                    </>
+                  )}
                   <div className="row" style={{ justifyContent: 'space-between' }}>
                     <div style={{ display: 'flex', gap: 4 }}>
                       {canDrag && (
@@ -702,8 +727,7 @@ export function PresetPromptList({
                           try {
                             const ok = await onSaveEdit({
                               identifier: item.identifier,
-                              name: editName,
-                              content: editContent,
+                              ...(item.marker ? {} : { name: editName, content: editContent }),
                               role: editRole,
                               injectionPosition: editPosition,
                               injectionDepth: editDepth,
@@ -715,7 +739,7 @@ export function PresetPromptList({
                           }
                         }}
                       >
-                        {saving ? 'Saving…' : 'Save Prompt'}
+                        {saving ? 'Saving…' : item.marker ? 'Save Placement' : 'Save Prompt'}
                       </button>
                     </div>
                   </div>
