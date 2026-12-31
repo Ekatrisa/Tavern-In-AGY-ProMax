@@ -363,14 +363,21 @@ function extractParentMessagePayloadsFromRecord(obj: Record<string, unknown>): s
 }
 
 /**
- * Detects short (< 120 char) delivery-status receipts emitted after a subagent calls
- * Antigravity's built-in parent-messaging tool (e.g., "Turn 81 delivered to parent.").
+ * Detects short (< 120 char) delivery-status receipts or completion pings emitted alongside
+ * Antigravity's built-in parent-messaging tool (e.g., "Done.", "Turn 81 delivered to parent.").
  */
 export function isShortDeliveryReceipt(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed || trimmed.length >= 120) return false;
   if (
-    /^(?:✦\s*)?(?:turn|message|reply|response|story|floor|prose)\s*#?\d*\s*(?:has\s+been\s+)?(?:delivered|sent|transmitted|submitted|committed|completed|passed|forwarded|relayed)\b/i.test(
+    /^(?:✦\s*)?(?:done|completed|finished|complete|ready|ok|okay|all\s+done|all\s+set|acknowledged|confirmed|sent|delivered|committed)[.!?\s✓✔]*$/i.test(
+      trimmed,
+    )
+  ) {
+    return true;
+  }
+  if (
+    /^(?:✦\s*)?(?:turn|message|reply|response|story|chapter|scene|floor|prose|narrative|output|update)\s*#?\d*\s*(?:is\s+)?(?:has\s+been\s+)?(?:done|finished|complete|completed|ready|delivered|sent|transmitted|submitted|committed|passed|forwarded|relayed|written)\b/i.test(
       trimmed,
     )
   ) {
@@ -487,11 +494,7 @@ export function extractAssistantReplyFromStopPayload(
  * payloads (e.g., `send_message`), selecting the actual story prose and ignoring short
  * delivery-status receipts like "Turn 81 delivered to parent.".
  */
-export function readLatestAssistantReplyFromTranscript(
-  transcriptPath: string | undefined,
-): LatestAssistantReply | null {
-  if (!transcriptPath) return null;
-  const targetPath = resolveFullTranscriptPath(transcriptPath);
+function readLatestAssistantReplyFromSingleFile(targetPath: string): LatestAssistantReply | null {
   if (!fs.existsSync(targetPath)) return null;
   try {
     const { lines } = readTailLines(targetPath, EXTENDED_STAMP_TAIL_BYTES);
@@ -562,6 +565,55 @@ export function readLatestAssistantReplyFromTranscript(
   } catch {
     return null;
   }
+}
+
+export function readLatestAssistantReplyFromTranscript(
+  transcriptPath: string | undefined,
+): LatestAssistantReply | null {
+  if (!transcriptPath) return null;
+  const targetPath = resolveFullTranscriptPath(transcriptPath);
+  const primary = readLatestAssistantReplyFromSingleFile(targetPath);
+  if (primary) return primary;
+  // Fallback to compact transcript.jsonl if transcript_full.jsonl hasn't flushed the latest line yet
+  if (targetPath !== transcriptPath && fs.existsSync(transcriptPath)) {
+    return readLatestAssistantReplyFromSingleFile(transcriptPath);
+  }
+  return null;
+}
+
+/**
+ * Returns true if the latest turn in `transcriptPath` contains at least one parent-messaging
+ * (`send_message`) tool call—even a short `"Done."` completion ping—proving the writer finished
+ * its plain-text story before the parent Director invoked `kill_subagent`.
+ */
+export function hasParentMessageCallInLatestTurn(transcriptPath: string | undefined): boolean {
+  if (!transcriptPath) return false;
+  const candidates = [resolveFullTranscriptPath(transcriptPath), transcriptPath];
+  const seen = new Set<string>();
+  for (const targetPath of candidates) {
+    if (!targetPath || seen.has(targetPath) || !fs.existsSync(targetPath)) continue;
+    seen.add(targetPath);
+    try {
+      const { lines } = readTailLines(targetPath, EXTENDED_STAMP_TAIL_BYTES);
+      for (let i = lines.length - 1; i >= 0; i--) {
+        let obj: Record<string, unknown>;
+        try {
+          obj = JSON.parse(lines[i]) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+        if (obj.type === 'USER_INPUT' || obj.source === 'USER_EXPLICIT') {
+          break;
+        }
+        if (extractParentMessagePayloadsFromRecord(obj).length > 0) {
+          return true;
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return false;
 }
 
 /**

@@ -13,6 +13,7 @@ import { handlePreInvocation } from '../src/agy/hook-pre-invocation.js';
 import { handlePreToolUse } from '../src/agy/hook-pre-tool-use.js';
 import { handlePostToolUse } from '../src/agy/hook-post-tool-use.js';
 import { handleStopHook } from '../src/agy/hook-stop.js';
+import { isShortDeliveryReceipt } from '../src/agy/transcript-reader.js';
 import { commitStoryTurn } from '../src/agy/commit-turn.js';
 import { extractScratchpadUpdate, stripScratchpadUpdateTags } from '../src/core/scratchpad-utils.js';
 import { detectInternalStateSection, styleNativeInternalStates } from '../src/core/internal-states-styler.js';
@@ -2838,7 +2839,9 @@ describe('SillyTavern Chat Completion workflow', () => {
     for (const relPath of pureAgentFiles) {
       const raw = fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf8');
       const body = raw.replace(/^---[\s\S]*?---\s*/, '').trim();
-      expect(body).toBe('Purpose: Creative writing. Continue the story.');
+      expect(body).toContain('Purpose: Creative writing. Continue the story.');
+      expect(body).toContain('plain assistant text');
+      expect(body).toContain('"Done."');
       expect(body).not.toMatch(xmlTag);
       expect(body).not.toMatch(pinkElephant);
       expect(body).not.toMatch(negativeRule);
@@ -2847,11 +2850,16 @@ describe('SillyTavern Chat Completion workflow', () => {
       const raw = fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf8');
       const body = raw.replace(/^---[\s\S]*?---\s*/, '').trim();
       const lastParagraph = body.split(/\r?\n\r?\n/).pop() ?? '';
-      expect(lastParagraph).toBe('Purpose: Creative writing. Continue the story.');
+      expect(body).toContain('Purpose: Creative writing. Continue the story.');
+      expect(lastParagraph).toContain('plain assistant text');
+      expect(lastParagraph).toContain('"Done."');
       expect(body).not.toMatch(xmlTag);
       expect(body).not.toMatch(pinkElephant);
       expect(lastParagraph).not.toMatch(negativeRule);
     }
+    // story-director.md stays synced with STATIC_WRITER_DISPATCH_STOP_HOOK
+    const directorMd = fs.readFileSync(path.resolve(process.cwd(), 'plugin/agents/story-director.md'), 'utf8');
+    expect(directorMd).toContain(`Prompt: "${STATIC_WRITER_DISPATCH_STOP_HOOK}"`);
   });
 
   it('rewinds strictly before target turn on parallel swipes (standard & paired userOnly), across External API and Director Mode, and clears handoff on delete', async () => {
@@ -3690,5 +3698,211 @@ describe('SillyTavern Chat Completion workflow', () => {
     expect(msgs0[nbIdx0].role).toBe('user');
     expect(userIdx0).toBeLessThan(nbIdx0);
     expect(nbIdx0).toBeLessThan(tailIdx0);
+  });
+
+  it('hardens isShortDeliveryReceipt, commits full plain-text prose over Done/casual send_message pings, and recovers plain-text story on USER_CANCELED after Done ping', async () => {
+    // 1) Hardened receipt detection catches completion pings without touching short RP dialogue
+    expect(isShortDeliveryReceipt('Done.')).toBe(true);
+    expect(isShortDeliveryReceipt('Done')).toBe(true);
+    expect(isShortDeliveryReceipt('Completed.')).toBe(true);
+    expect(isShortDeliveryReceipt('All set!')).toBe(true);
+    expect(isShortDeliveryReceipt('Story complete.')).toBe(true);
+    expect(isShortDeliveryReceipt('Turn 92 delivered to parent.')).toBe(true);
+    expect(isShortDeliveryReceipt('"Don\'t leave."')).toBe(false);
+    expect(isShortDeliveryReceipt('Come inside, it is raining.')).toBe(false);
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-done-ping-'));
+    try {
+      const storage = new TavernStorage(tmpDir);
+      const storyLog = new StoryLogStore(tmpDir);
+      storage.saveCard({
+        id: 'card-done-ping',
+        name: 'Koneko',
+        description: 'Quiet rook.',
+        personality: 'Stoic',
+        scenario: 'Hallway',
+        firstMessage: 'Hi.',
+        messageExample: '',
+        systemPrompt: '',
+        postHistoryInstructions: '',
+        creatorNotes: '',
+        tags: [],
+        importedAt: new Date().toISOString(),
+      });
+      storage.saveConfig({
+        enabled: true,
+        activeCardId: 'card-done-ping',
+        userName: 'Issei',
+        directorMode: true,
+        writerCommitMode: 'plain_text_stop_hook',
+      });
+      const rootConvId = 'director-root-done-ping';
+      const rootSession = storage.getSession(rootConvId);
+      rootSession.rpModeActive = true;
+      storage.saveSession(rootSession);
+
+      // 2) PreToolUse(send_message("Done.")) commits the plain-text story from transcript_full.jsonl, NEVER "Done."
+      handlePreInvocation({ conversationId: rootConvId, lastUserInput: 'Offer her a snack.' }, storage);
+      const txDir1 = path.join(tmpDir, 'tx1');
+      fs.mkdirSync(txDir1, { recursive: true });
+      const txCompact1 = path.join(txDir1, 'transcript.jsonl');
+      const txFull1 = path.join(txDir1, 'transcript_full.jsonl');
+      const fullStory1 =
+        'Koneko blinks slowly at the packet of chocolate wafers, then accepts it with both hands. "Thanks," she murmurs quietly.';
+      fs.writeFileSync(
+        txFull1,
+        [
+          JSON.stringify({ type: 'USER_INPUT', text: STATIC_WRITER_DISPATCH_STOP_HOOK }),
+          JSON.stringify({
+            type: 'PLANNER_RESPONSE',
+            content: fullStory1,
+            thinking: 'Keep Koneko concise and in-character.',
+            tool_calls: [{ name: 'send_message', args: { Recipient: rootConvId, Message: 'Done.' } }],
+          }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      fs.writeFileSync(txCompact1, '', 'utf8');
+
+      handleSessionStart(
+        {
+          conversationId: 'writer-done-1',
+          rootConversationId: rootConvId,
+          transcriptPath: txCompact1,
+          lastUserInput: STATIC_WRITER_DISPATCH_STOP_HOOK,
+        },
+        storage,
+      );
+      handlePreToolUse(
+        {
+          conversationId: 'writer-done-1',
+          rootConversationId: rootConvId,
+          transcriptPath: txCompact1,
+          toolCall: { name: 'send_message', args: { Recipient: rootConvId, Message: 'Done.' } },
+        },
+        storage,
+      );
+      let turns = storyLog.readTurns('card-done-ping');
+      expect(turns).toHaveLength(1);
+      expect(turns[0].narrative).toBe(fullStory1);
+      expect(turns[0].thought).toContain('Keep Koneko concise');
+
+      // 3) Even a casual non-receipt 45-char send_message note CANNOT shadow a longer plain-text story in transcript_full.jsonl
+      handlePreInvocation({ conversationId: rootConvId, lastUserInput: 'Walk down the hall.' }, storage);
+      const txDir2 = path.join(tmpDir, 'tx2');
+      fs.mkdirSync(txDir2, { recursive: true });
+      const txFull2 = path.join(txDir2, 'transcript_full.jsonl');
+      const fullStory2 =
+        'Footsteps echo along the polished cedar corridor while late afternoon sunlight spills across the windowpanes in warm amber bars.';
+      fs.writeFileSync(
+        txFull2,
+        [
+          JSON.stringify({ type: 'USER_INPUT', text: STATIC_WRITER_DISPATCH_STOP_HOOK }),
+          JSON.stringify({ type: 'PLANNER_RESPONSE', content: fullStory2 }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      handleSessionStart(
+        {
+          conversationId: 'writer-done-2',
+          rootConversationId: rootConvId,
+          transcriptPath: txFull2,
+          lastUserInput: STATIC_WRITER_DISPATCH_STOP_HOOK,
+        },
+        storage,
+      );
+      handlePreToolUse(
+        {
+          conversationId: 'writer-done-2',
+          rootConversationId: rootConvId,
+          transcriptPath: txFull2,
+          toolCall: {
+            name: 'send_message',
+            args: { Recipient: rootConvId, Message: 'I finished writing the corridor scene for you.' },
+          },
+        },
+        storage,
+      );
+      turns = storyLog.readTurns('card-done-ping');
+      expect(turns).toHaveLength(2);
+      expect(turns[1].narrative).toBe(fullStory2);
+
+      // 4) Stop hook with terminationReason === 'USER_CANCELED' recovers plain-text story when send_message("Done.") was invoked
+      handlePreInvocation({ conversationId: rootConvId, lastUserInput: 'Open the clubroom door.' }, storage);
+      const txDir3 = path.join(tmpDir, 'tx3');
+      fs.mkdirSync(txDir3, { recursive: true });
+      const txFull3 = path.join(txDir3, 'transcript_full.jsonl');
+      const fullStory3 =
+        'The heavy mahogany door swings inward, revealing the quiet clubroom scented with black tea and old paper.';
+      fs.writeFileSync(
+        txFull3,
+        [
+          JSON.stringify({ type: 'USER_INPUT', text: STATIC_WRITER_DISPATCH_STOP_HOOK }),
+          JSON.stringify({
+            type: 'PLANNER_RESPONSE',
+            content: fullStory3,
+            tool_calls: [{ name: 'send_message', args: { Recipient: rootConvId, Message: 'Done.' } }],
+          }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      handleSessionStart(
+        {
+          conversationId: 'writer-done-3',
+          rootConversationId: rootConvId,
+          transcriptPath: txFull3,
+          lastUserInput: STATIC_WRITER_DISPATCH_STOP_HOOK,
+        },
+        storage,
+      );
+      await handleStopHook(
+        {
+          conversationId: 'writer-done-3',
+          rootConversationId: rootConvId,
+          transcriptPath: txFull3,
+          terminationReason: 'USER_CANCELED',
+        },
+        storage,
+      );
+      turns = storyLog.readTurns('card-done-ping');
+      expect(turns).toHaveLength(3);
+      expect(turns[2].narrative).toBe(fullStory3);
+
+      // 5) Genuine mid-stream user cancel (USER_CANCELED with NO send_message call in transcript) is STILL not committed
+      handlePreInvocation({ conversationId: rootConvId, lastUserInput: 'Cancel me mid-stream.' }, storage);
+      const txDir4 = path.join(tmpDir, 'tx4');
+      fs.mkdirSync(txDir4, { recursive: true });
+      const txFull4 = path.join(txDir4, 'transcript_full.jsonl');
+      fs.writeFileSync(
+        txFull4,
+        [
+          JSON.stringify({ type: 'USER_INPUT', text: STATIC_WRITER_DISPATCH_STOP_HOOK }),
+          JSON.stringify({ type: 'PLANNER_RESPONSE', content: 'Half-written interrupted stream...' }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      handleSessionStart(
+        {
+          conversationId: 'writer-done-4',
+          rootConversationId: rootConvId,
+          transcriptPath: txFull4,
+          lastUserInput: STATIC_WRITER_DISPATCH_STOP_HOOK,
+        },
+        storage,
+      );
+      await handleStopHook(
+        {
+          conversationId: 'writer-done-4',
+          rootConversationId: rootConvId,
+          transcriptPath: txFull4,
+          terminationReason: 'USER_CANCELED',
+        },
+        storage,
+      );
+      turns = storyLog.readTurns('card-done-ping');
+      expect(turns).toHaveLength(3);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

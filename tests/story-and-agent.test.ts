@@ -157,7 +157,9 @@ describe('Built-in story-writer & story-director Custom Agent manifests', () => 
     expect(md).toContain('agents: []');
     expect(md).toContain('rules: []');
     expect(md).toContain('skills: []');
-    expect(body).not.toMatch(/tool|parent-messaging|send_message|story_commit_turn|Stop hook|MCP|side-pane|subagent/i);
+    expect(body).toContain('plain assistant text');
+    expect(body).toContain('"Done."');
+    expect(body).not.toMatch(/parent-messaging|story_commit_turn|Stop hook|MCP|side-pane|subagent/i);
 
     const webAgentPath = path.resolve(process.cwd(), 'plugin', 'agents', 'story-writer-web.md');
     expect(fs.existsSync(webAgentPath)).toBe(true);

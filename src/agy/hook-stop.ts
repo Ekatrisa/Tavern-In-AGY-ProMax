@@ -3,6 +3,7 @@ import { commitStoryTurn } from './commit-turn.js';
 import {
   extractAssistantReplyFromStopPayload,
   extractWaveOptions,
+  hasParentMessageCallInLatestTurn,
   readLatestAssistantReplyFromTranscript,
   readLatestParentMessageFromTranscript,
 } from './transcript-reader.js';
@@ -104,12 +105,16 @@ export async function handleStopHook(
   }
 
   const resolvedTranscriptPath = payload.transcriptPath ?? payload.transcript_path;
-  // When the parent Director calls `kill_subagent` right after `story-writer` delivers via
-  // `send_message`, Antigravity logs `terminationReason === 'USER_CANCELED'`.
-  // Recover any completed `send_message` payload (ignoring partial plain-text streams).
+  // When the parent Director calls `kill_subagent` right after `story-writer` signals completion
+  // via `send_message` (whether with `"Done."` after plain-text prose OR with prose inside `send_message`),
+  // Antigravity logs `terminationReason === 'USER_CANCELED'`.
+  // If `send_message` was invoked in this turn, recover the full plain-text/message story;
+  // if NO `send_message` call occurred, ignore partial mid-stream user cancels cleanly.
   const isCanceledByKill = payload.terminationReason === 'USER_CANCELED';
   const transcriptReply = isCanceledByKill
-    ? readLatestParentMessageFromTranscript(resolvedTranscriptPath)
+    ? hasParentMessageCallInLatestTurn(resolvedTranscriptPath)
+      ? readLatestAssistantReplyFromTranscript(resolvedTranscriptPath)
+      : readLatestParentMessageFromTranscript(resolvedTranscriptPath)
     : readLatestAssistantReplyFromTranscript(resolvedTranscriptPath);
   const payloadReply = isCanceledByKill
     ? null

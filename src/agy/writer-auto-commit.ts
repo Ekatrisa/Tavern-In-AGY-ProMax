@@ -98,6 +98,18 @@ function isAlreadyCommittedForWriter(
  * Safe to invoke from `PreToolUse(send_message)`, `PostToolUse(send_message)`,
  * `PreToolUse(kill_subagent | manage_subagents)`, `PostToolUse(invoke_subagent)`, and `Stop`.
  */
+function sleepSyncMs(ms: number): void {
+  if (ms <= 0) return;
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const until = Date.now() + ms;
+    while (Date.now() < until) {
+      // bounded fallback
+    }
+  }
+}
+
 export function tryCommitWriterTurnSync(
   storage: TavernStorage,
   opts: {
@@ -106,6 +118,8 @@ export function tryCommitWriterTurnSync(
     thoughtOverride?: string;
     transcriptPath?: string;
     parentTranscriptPath?: string;
+    /** When true, briefly waits (up to 150ms) if transcript_full.jsonl is still flushing plain-text prose */
+    waitForTranscriptFlush?: boolean;
   },
 ): WriterCommitAttemptResult {
   const config = storage.getConfig();
@@ -152,14 +166,26 @@ export function tryCommitWriterTurnSync(
   let nativeThought = opts.thoughtOverride?.trim() || undefined;
 
   if (resolvedTranscript) {
-    if (!narrative) {
-      const fromTranscript = readLatestAssistantReplyFromTranscript(resolvedTranscript);
-      if (fromTranscript?.content && !isShortDeliveryReceipt(fromTranscript.content)) {
-        narrative = fromTranscript.content;
+    // Always inspect the transcript even when `validOverride` is non-empty so a short casual
+    // `send_message` notification can NEVER shadow a longer plain-text story already written to disk.
+    let fromTranscript = readLatestAssistantReplyFromTranscript(resolvedTranscript);
+    if (!fromTranscript?.content && !narrative && opts.waitForTranscriptFlush) {
+      // Bounded flush-wait (up to 3 × 50ms = 150ms) when `PreToolUse(send_message)` or parent `kill`
+      // fires milliseconds before Antigravity finishes flushing `transcript_full.jsonl` to disk.
+      for (let attempt = 0; attempt < 3 && !fromTranscript?.content; attempt++) {
+        sleepSyncMs(50);
+        fromTranscript = readLatestAssistantReplyFromTranscript(resolvedTranscript);
       }
-      if (!nativeThought && fromTranscript?.thinking) {
-        nativeThought = fromTranscript.thinking;
-      }
+    }
+    const transcriptProse =
+      fromTranscript?.content && !isShortDeliveryReceipt(fromTranscript.content)
+        ? fromTranscript.content.trim()
+        : '';
+    if (transcriptProse && transcriptProse.length >= narrative.length) {
+      narrative = transcriptProse;
+    }
+    if (!nativeThought && fromTranscript?.thinking) {
+      nativeThought = fromTranscript.thinking;
     } else if (!nativeThought) {
       nativeThought = readLatestThinkingFromTranscript(resolvedTranscript);
     }

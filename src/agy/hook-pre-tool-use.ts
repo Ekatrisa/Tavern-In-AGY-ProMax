@@ -150,6 +150,7 @@ export function handlePreToolUse(payload: PreToolUseInput, storage = new TavernS
       tryCommitWriterTurnSync(storage, {
         writerConversationId: targetConvId,
         parentTranscriptPath: resolvedTranscriptPath,
+        waitForTranscriptFlush: true,
       });
     }
     return ALLOW;
@@ -168,6 +169,7 @@ export function handlePreToolUse(payload: PreToolUseInput, storage = new TavernS
       writerConversationId: conversationId,
       narrativeOverride: storyText || undefined,
       transcriptPath: resolvedTranscriptPath,
+      waitForTranscriptFlush: true,
     });
     return ALLOW;
   }
